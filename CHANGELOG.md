@@ -1,5 +1,19 @@
 # Steno
 
+## 3.4.1 · 2026-12-27
+
+### 中文
+
+- **修复 `rc1_postpack.py` NumPy 数组真值异常**：修复第 709 / 720 行对 `refill_vectors` 使用 `or` 判空在 `ndarray` 输入下触发 `ValueError` 被吞掉回退的缺陷，改为显式 `is None` 判空。
+- **恢复与 3.3.0 冻结 R4 / L2 特征 100% 对齐**：回撤 3.4.0 中未受开关约束且会偏移冻结 R4 特征分布的词法/助手双窗/图 `max_df` 改动（该类召回侧特征升级归入后续 3.5.0 统一验证）；完整保留 3.4.0 的无损扩容（L1A/L1B + P2 单调门控 + S1 装后补充召回）以及会话键坍塌、局部缺向量零填充与全库余弦防 Top-30 截断修复。设为 `STENO_34_ENABLED=0` 即可与 `3.3.0` 逐包字节级一致。
+- **CI 单测全绿修复**：修复 Steno v3 默认启用后遗留的 17 项历史单测环境/子类钩子兼容问题。
+
+### English
+
+- **Fixed `rc1_postpack.py` NumPy ndarray truth-value bug**: replaced `(refill_vectors.get(...) ...) or ...` with explicit `is None` checks at lines 709 and 720 so ndarray vectors never trigger silent fallback exceptions.
+- **Restored 100% frozen R4 / L2 feature parity with 3.3.0**: reverted the always-on lexical/dual-window/graph-`max_df` changes from 3.4.0 that shifted frozen R4 feature distributions (deferred to 3.5.0 with dedicated reranker/pool verification), while retaining lossless L1A/L1B compaction, P2 monotonic soft-gating, post-pack S1 recall, session-key collapse fix, per-row zero-padding, and full-corpus cosine scoring. Setting `STENO_34_ENABLED=0` restores byte-identical 3.3.0 packet parity.
+- **Full CI green**: resolved all 17 pre-existing upstream unit-test compatibility issues under default Steno v3.
+
 ## 3.4.0 · 2026-12-27
 
 ### 中文

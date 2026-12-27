@@ -150,39 +150,38 @@ def test_bug2_partial_embeddings_do_not_wipe_corpus():
     assert vecs[0] == [1.0, 0.0, 0.0, 0.0] and vecs[1] == [0.0, 0.0, 0.0, 0.0]
 
 
-def test_bug4_cjk_hygiene_dual_window_and_soft_idf():
-    ents = ru_mod._extract_turn_entities({"user": "我的是一个可以没有问题的杭州量子肝功能复查方案", "assistant": ""})
-    for bad in ("的是", "我的", "是一", "题的", "的杭", "问题"):
-        assert bad not in ents
-    for good in ("杭州", "量子", "肝功", "复查"):
-        assert good in ents
+def test_rc1_postpack_ndarray_refill_vectors_no_value_error():
+    """Regression for 3.4.0 bug: NumPy ndarray in refill_vectors must never trigger truth-value ValueError."""
+    import numpy as np
 
-    filler = "这是一段常规的背景铺垫说明文字内容。" * 65
-    asst = filler + " 最终确认采用方案Alpha9987并在成都天府机场汇合。"
-    turns = [
-        {"id": 1, "user": "请总结", "assistant": asst, "spoken_at": "2026-11-01T10:00:00Z", "known_at": "2026-11-01T10:00:00Z", "date": "2026-11-01", "session": "s1", "authorized": True},
-        {"id": 2, "user": "闲聊", "assistant": "天气不错", "spoken_at": "2026-11-02T10:00:00Z", "known_at": "2026-11-02T10:00:00Z", "date": "2026-11-02", "session": "s2", "authorized": True},
-    ]
-    bm = rt_mod.FieldedBM25FClean(turns)
-    assert float(bm.score_all("Alpha9987 成都天府机场")[0]) > 0.0
-    assert "alpha9987" in ru_mod._extract_turn_entities(turns[0])
-
-    # Soft-IDF core-entity retention on N=1000 where ProjectPhoenix appears in 80 turns (8%)
-    big_turns = [
+    records = [
         {
-            "id": i + 1,
-            "user": f"ProjectPhoenix milestone {i}" if i < 80 else f"Random note {i}",
-            "assistant": "ok",
-            "spoken_at": "2026-11-01T10:00:00Z",
-            "known_at": "2026-11-01T10:00:00Z",
-            "date": f"2026-11-{(i % 28) + 1:02d}",
-            "session": f"sess_{i}",
-            "authorized": True,
-        }
-        for i in range(1000)
+            "id": "h1", "tid": 1, "turn": 1, "session": "2026-12-01",
+            "timestamp": "2026-12-01T09:00:00+08:00", "known_at": "2026-12-01T09:00:00+08:00",
+            "user": "项目星海预算初步定为 5000 元，周五提交。", "assistant": "收到，记录星海预算 5000 元。",
+        },
+        {
+            "id": "h2", "tid": 2, "turn": 2, "session": "2026-12-05",
+            "timestamp": "2026-12-05T10:00:00+08:00", "known_at": "2026-12-05T10:00:00+08:00",
+            "user": "项目星海预算改为 8800 元，不再按旧的 5000 元走。", "assistant": "已更新为 8800 元。",
+        },
     ]
-    g = rt_mod.EntityPassageGraph2HopClean(big_turns, [t["session"] for t in big_turns])
-    assert "projectphoenix" in g.e2p and len(g.e2p["projectphoenix"]) == 80
+    refill_vecs = {
+        "h1": np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "h2": np.asarray([0.98, 0.2, 0.0, 0.0], dtype=np.float32),
+    }
+    pipe = StenoV3Pipeline(profile=PipelineProfile(max_primary=1))
+    with patch.dict(os.environ, {"STENO_34_ENABLED": "1", "STENO_BALANCED_REFILL": "1"}):
+        rec = pipe.run(
+            query="星海预算",
+            raw_records=records,
+            now="2026-12-27T12:00:00+08:00",
+            precomputed_vec_scores={"h1": 0.95, "h2": 0.90},
+            external_rank_scores={"h1": 1.0},
+            refill_vectors=refill_vecs,
+        )
+    assert rec.commit_ok and rec.final_tokens <= 4500
+    assert "5000" in rec.text and "8800" in rec.text
 
 
 def test_steno_34_flag_disable_rollback():

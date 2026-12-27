@@ -2,7 +2,7 @@
 
 **第一次复现，先别跑整张卷子。** 给同一套检索代码五条虚构记录，问两次同一个问题，只把时间往后拨一天。周二应看不到周三的暂停通知；周三应能看到它；两次都不能读到已撤回的记录。如果这一步就不对，先查输入和准入，不必花钱请模型答题。
 
-本文配套 [Steno v3.4.0](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.4.0) 插件和检索核心。ReMe Python 包版本仍为 **0.4.3**，请使用发布页的 SHA-256 区分构建。文末历史实验的环境和成绩不代表本版重测。
+本文配套 [Steno v3.4.1](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.4.1) 插件和检索核心。ReMe Python 包版本仍为 **0.4.3**，请使用发布页的 SHA-256 区分构建。文末历史实验的环境和成绩不代表本版重测。
 
 [查实现：架构手册](architecture.md) · [查取舍：读取方法论](methodology.md) · [查实验解释：评价与复盘](evaluation.md) · [安装插件](../../integrations/dsh/README_ZH.md)
 
@@ -29,7 +29,7 @@
 ~~~powershell
 git clone https://github.com/YueNing0327/dsh-yn-steno.git steno-repro
 Set-Location steno-repro
-git switch --detach v3.4.0
+git switch --detach v3.4.1
 git rev-parse HEAD
 $env:PYTHONUTF8 = "1"
 python --version
@@ -197,13 +197,13 @@ if ((Get-FileHash -Algorithm SHA256 $weight).Hash -ne $expected) { throw 'Model 
 
 ### 5.2 单独验收用户实际安装的包
 
-在干净的测试桌面或隔离虚拟机中，按[安装说明](../../integrations/dsh/README_ZH.md)准备后端和桌面端。不要在日用配置里做卸载试验。源码目录、源码压缩包和 [v3.4.0 发布附件](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.4.0) 不是同一件东西。前两者不保证含构建好的 Python wheel。
+在干净的测试桌面或隔离虚拟机中，按[安装说明](../../integrations/dsh/README_ZH.md)准备后端和桌面端。不要在日用配置里做卸载试验。源码目录、源码压缩包和 [v3.4.1 发布附件](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.4.1) 不是同一件东西。前两者不保证含构建好的 Python wheel。
 
 下例只下载、验包，不安装。固定发布版本，用同一版校验清单核对插件包。
 
 ~~~powershell
-$release = 'https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.4.0'
-$name = 'yuening0327-dsh-steno-plugin-3.4.0.tgz'
+$release = 'https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.4.1'
+$name = 'yuening0327-dsh-steno-plugin-3.4.1.tgz'
 $pkg = Join-Path $run $name
 Invoke-WebRequest "$release/$name" -OutFile $pkg
 $checksums = (Invoke-RestMethod "$release/SHA256SUMS.txt") -split '\r?\n'

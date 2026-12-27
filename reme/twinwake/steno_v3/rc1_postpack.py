@@ -706,7 +706,9 @@ def apply_rc1_postpack(
                 if ct is None or ct <= cutoff:
                     continue
                 c_toks = set(l1.bilingual_tokens(c_item.user_text or ""))
-                c_vec = (refill_vectors.get(c_item.item_id) if refill_vectors else None) or c_item.embedding
+                c_vec = refill_vectors.get(c_item.item_id) if refill_vectors is not None else None
+                if c_vec is None:
+                    c_vec = c_item.embedding
                 best_lex = best_cos = 0.0
                 for s_toks, s_item in seed_toks:
                     if c_item.span.root_id == s_item.span.root_id:
@@ -717,7 +719,9 @@ def apply_rc1_postpack(
                         jac = len(c_toks & s_toks) / max(1, min(len(c_toks), len(s_toks)))
                         if jac > best_lex:
                             best_lex = jac
-                    s_vec = (refill_vectors.get(s_item.item_id) if refill_vectors else None) or s_item.embedding
+                    s_vec = refill_vectors.get(s_item.item_id) if refill_vectors is not None else None
+                    if s_vec is None:
+                        s_vec = s_item.embedding
                     cos = l1.cosine_sim(c_vec, s_vec)
                     if cos > best_cos:
                         best_cos = cos
