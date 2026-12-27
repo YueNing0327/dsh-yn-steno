@@ -45,8 +45,11 @@ _EVENT_UPDATE_RE = re.compile(
 )
 
 
+from ..nextgen_v12._recall_utils import _is_cjk_stop_token
+
+
 def bilingual_tokens(text: str) -> list[str]:
-    """Fast bilingual tokenizer (EN words + CJK unigrams/bigrams + dates)."""
+    """Fast bilingual tokenizer (EN words + CJK unigrams/bigrams with CJK stopword hygiene + dates)."""
     if not text:
         return []
     lower = text.lower()
@@ -55,12 +58,16 @@ def bilingual_tokens(text: str) -> list[str]:
     for seq in _CJK_SEQ_RE.findall(text):
         n = len(seq)
         if n == 1:
-            tokens.append(seq)
+            if not _is_cjk_stop_token(seq):
+                tokens.append(seq)
         else:
             for i in range(n):
-                tokens.append(seq[i])
+                if not _is_cjk_stop_token(seq[i]):
+                    tokens.append(seq[i])
                 if i + 1 < n:
-                    tokens.append(seq[i : i + 2])
+                    bg = seq[i : i + 2]
+                    if not _is_cjk_stop_token(bg):
+                        tokens.append(bg)
     return tokens
 
 

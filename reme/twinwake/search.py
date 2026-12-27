@@ -766,6 +766,41 @@ async def _run_steno_v3_branch(
     r4_model_version = "disabled" if not r4_enabled else "none"
     r4_scored_count = 0
 
+    def _compute_full_corpus_vec_scores(
+        evidence_map: dict,
+        q_vec_in: object,
+        fallback_vec_hits: list,
+    ) -> dict[str, float] | None:
+        """Compute cosine scores across ALL visible chunks so records beyond HYBRID_CANDIDATES=30 are not clamped to 0.0."""
+        fallback = {c.id: float(c.score) for c in fallback_vec_hits if c.id in evidence_map}
+        if q_vec_in is None or not evidence_map:
+            return fallback or None
+        try:
+            import math as _m
+
+            q_list = [float(x) for x in q_vec_in]
+            qn = _m.sqrt(sum(x * x for x in q_list))
+            if qn <= 1e-12 or not _m.isfinite(qn):
+                return fallback or None
+            q_dim = len(q_list)
+            out = dict(fallback)
+            for cid, entry in evidence_map.items():
+                if cid in out:
+                    continue
+                chunk = getattr(entry, "chunk", None)
+                emb = getattr(chunk, "embedding", None) if chunk is not None else None
+                if emb is None or len(emb) != q_dim:
+                    continue
+                dn = _m.sqrt(sum(float(x) * float(x) for x in emb))
+                if dn <= 1e-12 or not _m.isfinite(dn):
+                    continue
+                dot = sum(float(a) * b for a, b in zip(emb, q_list)) / (dn * qn)
+                if _m.isfinite(dot):
+                    out[cid] = max(0.0, min(1.0, dot))
+            return out or None
+        except Exception:
+            return fallback or None
+
     if multi_mode:
         async def _retrieve_one(q_i: str):
             if q_i == query:
@@ -797,7 +832,7 @@ async def _run_steno_v3_branch(
             *(_fetch_one(idx, q_i) for idx, q_i in enumerate(active_queries))
         )
 
-        per_query_raw: list[tuple[list, list, dict[str, float]]] = []
+        per_query_raw: list[tuple[dict, list, list, dict[str, float]]] = []
         query_embs: list = []
 
         # Aggregate strictly in active_queries order so result is 100% deterministic
@@ -823,15 +858,19 @@ async def _run_steno_v3_branch(
                 for cid, ev_obj in ev_i.items():
                     union_evidence.setdefault(cid, ev_obj)
 
-            per_query_raw.append((vec_i, fused_i, r4_scores_i))
+            per_query_raw.append((ev_i, vec_i, fused_i, r4_scores_i))
             query_embs.append(emb_i)
 
         vec_scores_list = [
-            ({c.id: float(c.score) for c in vec_i if c.id in union_evidence} or None)
-            for vec_i, _, _ in per_query_raw
+            _compute_full_corpus_vec_scores(
+                {cid: ev_i[cid] for cid in ev_i if cid in union_evidence},
+                emb_i,
+                vec_i,
+            )
+            for (ev_i, vec_i, _, _), emb_i in zip(per_query_raw, query_embs)
         ]
         ext_scores_list: list[dict[str, float] | None] = []
-        for _, fused_i, r4_scores_i in per_query_raw:
+        for _, _, fused_i, r4_scores_i in per_query_raw:
             filtered_r4 = {cid: float(sc) for cid, sc in r4_scores_i.items() if cid in union_evidence}
             if filtered_r4:
                 ext_scores_list.append(filtered_r4)
@@ -863,7 +902,7 @@ async def _run_steno_v3_branch(
             precomputed_vec_scores_list=vec_scores_list,
             external_rank_scores_list=ext_scores_list,
             # Fused fallback scores are valid native input, not R4 provenance.
-            r4_ids=(key for _, _, r4 in per_query_raw for key in r4),
+            r4_ids=(key for _, _, _, r4 in per_query_raw for key in r4),
             request_id=request_id,
         )
     else:
@@ -897,7 +936,7 @@ async def _run_steno_v3_branch(
             r4_model_version = str(r4_meta_s["r4_model_version"])
         r4_scored_count = int(r4_meta_s.get("r4_scored_count") or 0)
 
-        vec_scores = {c.id: float(c.score) for c in vec_s if c.id in union_evidence} or None
+        vec_scores = _compute_full_corpus_vec_scores(union_evidence, q_vec, vec_s)
         trace_embedding_active = q_vec is not None
         trace_vector_hits = len(vec_scores) if vec_scores else 0
         filtered_r4_s = {cid: float(sc) for cid, sc in r4_scores_s.items() if cid in union_evidence}

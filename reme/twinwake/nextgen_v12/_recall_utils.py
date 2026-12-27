@@ -711,12 +711,52 @@ def compute_turn_content_fingerprint(turn_id: int, user_text: str, asst_text: st
     return h.hexdigest()
 
 
-def tokenize_lexical(text: Any) -> list[str]:
-    """Bilingual lexical tokenizer: EN lowercased words + within-run CJK unigrams & bigrams.
+_CJK_BOUNDARY_PARTICLES = frozenset("的了吗呢吧啊哦嗯呀嘛啦哇地得着")
+_CJK_FUNC_UNIGRAMS = frozenset(
+    "的了是在我有不这人也和就都而及与着把被给让向从到对于等吗呢吧啊哦嗯呀嘛啦哇哈哟"
+    "他她它你您们个很会要能可去来上中下里内外出过起地得之其但且或因若把仍又再太最挺"
+    "更较比每各某那哪谁么什怎为啥"
+)
+_CJK_FUNC_BIGRAMS = frozenset({
+    "的是", "了我", "在这", "是我", "是一", "一个", "什么", "怎么", "可以", "没有", "不是",
+    "就是", "还是", "或者", "因为", "所以", "如果", "但是", "不过", "而且", "虽然",
+    "已经", "现在", "然后", "其实", "应该", "需要", "觉得", "知道", "看到", "时候",
+    "这个", "那个", "这些", "那些", "这样", "那样", "这里", "那里", "自己", "我们",
+    "你们", "他们", "她们", "它们", "一些", "一下", "一点", "一样", "一直", "一起",
+    "非常", "比较", "可能", "大概", "基本", "主要", "一般", "通常", "目前", "之前",
+    "之后", "以后", "以前", "问题", "方面", "情况", "建议", "帮助", "谢谢", "好的",
+    "不错", "确实", "当然", "还有", "另外", "以及", "关于", "对于", "通过", "进行",
+    "使用", "方式", "内容", "信息", "记录", "地方", "时间", "今天", "昨天", "明天",
+    "最近", "刚才", "马上", "正在", "曾经", "总是", "经常", "有时", "的话", "来说",
+    "来看", "而言", "比如", "例如", "总之", "此外", "同时", "首先", "其次", "最后",
+    "第一", "第二", "第三", "大家", "所有", "任何", "每个", "很多", "不少", "较多",
+    "更加", "特别", "尤其", "几乎", "完全", "直接", "简单", "具体",
+})
 
-    Punctuation and whitespace break CJK runs so "北京，上海" emits
-    ["北", "京", "北京", "上", "海", "上海"] without cross-punctuation pseudo-bigrams ("京上").
-    """
+
+def _is_cjk_stop_token(tok: str) -> bool:
+    if not tok:
+        return True
+    if len(tok) == 1:
+        return tok in _CJK_FUNC_UNIGRAMS
+    if len(tok) == 2:
+        return (
+            tok in _CJK_FUNC_BIGRAMS
+            or (tok[0] in _CJK_FUNC_UNIGRAMS and tok[1] in _CJK_FUNC_UNIGRAMS)
+            or tok[0] in _CJK_BOUNDARY_PARTICLES
+            or tok[1] in _CJK_BOUNDARY_PARTICLES
+        )
+    return False
+
+
+def _dual_window_assistant(text: str, head_cap: int = 900, tail_cap: int = 600) -> str:
+    if not text or len(text) <= head_cap + 100:
+        return text
+    return text[:head_cap] + "\n" + text[-tail_cap:]
+
+
+def tokenize_lexical(text: Any) -> list[str]:
+    """Bilingual lexical tokenizer: EN lowercased words + within-run CJK unigrams & bigrams (with CJK stopword hygiene)."""
     s = _safe_str(text)
     if not s:
         return []
@@ -724,9 +764,12 @@ def tokenize_lexical(text: Any) -> list[str]:
     for run in _RUN_RE.findall(s.lower()):
         if "\u4e00" <= run[0] <= "\u9fff":
             for ch in run:
-                tokens.append(ch)
+                if not _is_cjk_stop_token(ch):
+                    tokens.append(ch)
             for k in range(len(run) - 1):
-                tokens.append(run[k : k + 2])
+                bg = run[k : k + 2]
+                if not _is_cjk_stop_token(bg):
+                    tokens.append(bg)
         else:
             if (len(run) >= 2 and run not in EN_STOPWORDS) or run.isdigit():
                 tokens.append(run)
@@ -906,7 +949,7 @@ def _extract_head_tokens(turn: dict[str, Any]) -> list[str]:
 def _extract_turn_entities(turn: dict[str, Any]) -> dict[str, float]:
     ents: dict[str, float] = {}
     u = _safe_str(turn.get("user"))
-    a = _safe_str(turn.get("assistant"))[:800]
+    a = _dual_window_assistant(_safe_str(turn.get("assistant")), head_cap=900, tail_cap=600)
 
     def _add(key: str, w: float) -> None:
         k = key.strip().lower()

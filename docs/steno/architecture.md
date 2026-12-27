@@ -1,6 +1,6 @@
 # Steno v3 架构手册：一条记忆怎样走到回答里
 
-适用范围：[Steno v3.3.0](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.3.0) 的 DSH 桌面插件和检索核心。上游 Python 包仍为 `reme-ai 0.4.3`，请按发行附件的 SHA-256 区分构建，并核实运行中服务实际加载的代码。
+适用范围：[Steno v3.4.0](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.4.0) 的 DSH 桌面插件和检索核心。上游 Python 包仍为 `reme-ai 0.4.3`，请按发行附件的 SHA-256 区分构建，并核实运行中服务实际加载的代码。
 
 [安装与配置](../../integrations/dsh/README_ZH.md) · [设计取舍与评测方法](methodology.md) · [追踪一条证据](#trace) · [故障排查](#debug)
 
@@ -291,6 +291,16 @@ R4 给适配层的是排序信号，头部条目会按名次重新编码，所�
 开发者可向 [L3](../../reme/twinwake/steno_v3/l3_arbiter.py) 的 `arbitrate_and_pack` 传入 `pruner(query, spans, *, same_turn_user)` 返回逐句分数，以及 `observer(item, observation)` 观察最终采纳且可逆的 P1 折叠。额度与锚点仍由 L3 管理。流水线构造器接受 `pruner`，由流水线内部收集观察结果。
 
 `STENO_BALANCED_REFILL` 默认为 `1`。设为 `0` 后，读取进程在下一次结算时跳过注入的剪枝器、观察和回填；不需要改索引。启动后另开终端设置环境变量不会改变运行中的进程。
+
+### 3.4.0 无损扩容、补充召回与召回侧修复
+
+在 3.3.0 均衡回填的基础上，3.4.0 默认启用三项环境开关受控的增量能力（均受 `STENO_34_ENABLED=1` 总开关控制，设为 `0` 即可回退 3.3.0 行为）：
+
+- **严格双射 L1A/L1B 头压缩**（`STENO_34_L1_MODE=bijective`）：在原话、来源、偏移与 L4 `(timestamp, turn, item_id)` 时序锚点零失真的前提下压缩重复时间戳前缀与冗余标签。
+- **P2 严格单调软门控**（`STENO_34_P2_MONOTONE=1`）：消除 3.3.0 阶跃门控在候选数 `17..offers-1` 处的断崖，平滑回收余量。
+- **装后 S1 补充召回**（[rc1_postpack.py](../../reme/twinwake/steno_v3/rc1_postpack.py)）：使用释放的预算执行双审补召回，严格保留 `BaseDelivered`、撤权优先与 4,500 硬预算上限。
+
+此外，3.4.0 在多路召回热路径修复了会话键坍塌（`v12_bridge.py` / `startup.py` / `multipath_recall.py`）、单条缺向量触发整库清零与 `HYBRID_CANDIDATES=30` 之外向量分归零（`v12_bridge.py` / `search.py`），以及中文虚词净化、助手首尾双窗索引（`head[:900] + tail[-600:]`）与核心实体软 IDF 保留。
 
 <a id="trace"></a>
 

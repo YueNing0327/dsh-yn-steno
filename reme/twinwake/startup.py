@@ -61,21 +61,48 @@ def _prepare_tracks(evidence, dimensions):
     ceiling = datetime.max.replace(tzinfo=timezone.utc)
     turns = []
     vectors = [] if dimensions else None
+    valid_vec_count = 0
     for tid, entry in enumerate(evidence.values(), 1):
-        stamp = entry.first_time or entry.last_time or _extract_path_date_utc(entry.source["path"], ceiling)
+        source = getattr(entry, "source", None)
+        path = str(source.get("path", "")) if isinstance(source, dict) else ""
+        sess_val = ""
+        if isinstance(source, dict):
+            for _sk in ("session", "session_id", "conversation_id"):
+                _sv = source.get(_sk)
+                if isinstance(_sv, str) and _sv.strip():
+                    sess_val = _sv.strip()
+                    break
+        if not sess_val:
+            sess_val = path.strip() if path and path.strip() else f"chunk_{tid}"
+        stamp = entry.first_time or entry.last_time or _extract_path_date_utc(path, ceiling)
         day = (_to_utc(stamp).date() if stamp else today).isoformat()
         user, assistant = _extract_turn_texts(entry)
-        turns.append(dict(id=tid, user=user, assistant=assistant, date=day, spoken_at=day))
+        turns.append(
+            dict(
+                id=tid,
+                user=user,
+                assistant=assistant,
+                date=day,
+                spoken_at=day,
+                session=sess_val,
+                session_id=sess_val,
+            )
+        )
         if vectors is not None:
             vector = _coerce_finite_vec_fast(entry.chunk.embedding, dimensions)
-            if vector is None:
-                vectors = None
-            else:
+            if vector is not None:
                 vectors.append(vector)
-    if vectors is not None:
+                valid_vec_count += 1
+            else:
+                import numpy as np
+
+                vectors.append(np.zeros(dimensions, dtype=np.float64))
+    if vectors is not None and valid_vec_count > 0:
         import numpy as np
 
         vectors = np.asarray(vectors, dtype=np.float64)
+    else:
+        vectors = None
     return _PreparedTracks(turns, vectors)
 
 

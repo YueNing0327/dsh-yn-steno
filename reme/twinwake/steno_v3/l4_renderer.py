@@ -69,21 +69,30 @@ _STATUS_LABELS = {
 
 
 class DisplayOverrides(dict[str, str]):
-    """Keep the existing folded-text mapping separate from the compact header mask.
+    """Keep the existing folded-text mapping separate from compact header & bijective timestamp masks.
 
     Only IDs present at the native commit may be marked. A later insertion
     always gets a full header, even if it precedes every original turn.
     """
 
-    def __init__(self, folded: Mapping[str, str], compact_ids: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        folded: Mapping[str, str],
+        compact_ids: frozenset[str] = frozenset(),
+        ts_overrides: Mapping[str, str] | None = None,
+    ) -> None:
         super().__init__(folded)
         self.compact_ids = compact_ids
+        self.ts_overrides: dict[str, str] = dict(ts_overrides) if ts_overrides else {}
 
 
 def _format_item_block(item: EvidenceItem, text_overrides: Mapping[str, str]) -> str:
     st_tag = item.metadata.get("status_tag") if isinstance(item.metadata, Mapping) else None
     st_suffix = f" | {_STATUS_LABELS[st_tag]}" if st_tag in _STATUS_LABELS else ""
-    ts = item.timestamp or ""
+    if isinstance(text_overrides, DisplayOverrides) and item.item_id in text_overrides.ts_overrides:
+        ts = text_overrides.ts_overrides[item.item_id]
+    else:
+        ts = item.timestamp or ""
 
     if item.channel.value in ("dialogue", "neighbor", "recent"):
         if item.item_id in text_overrides:

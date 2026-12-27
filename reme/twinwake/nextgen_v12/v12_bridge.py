@@ -322,6 +322,7 @@ def project_evidence_to_v12_turns(
     clean_q_vec = _coerce_finite_vec(q_vec)
     q_dim = len(clean_q_vec) if clean_q_vec is not None else None
     candidate_vecs: list[list[float]] | None = [] if q_dim is not None else None
+    valid_vec_count = 0
 
     for tid, (cid, entry) in enumerate(evidence.items(), start=1):
         tid_to_cid[tid] = cid
@@ -329,6 +330,15 @@ def project_evidence_to_v12_turns(
 
         source = getattr(entry, "source", None)
         path = str(source.get("path", "")) if isinstance(source, Mapping) else ""
+        sess_val = ""
+        if isinstance(source, Mapping):
+            for _sk in ("session", "session_id", "conversation_id"):
+                _sv = source.get(_sk)
+                if isinstance(_sv, str) and _sv.strip():
+                    sess_val = _sv.strip()
+                    break
+        if not sess_val:
+            sess_val = path.strip() if path and path.strip() else f"chunk_{tid}"
         first_time = getattr(entry, "first_time", None)
         last_time = getattr(entry, "last_time", None)
 
@@ -357,7 +367,8 @@ def project_evidence_to_v12_turns(
                 "known_at": known_str,
                 "time": spoken_str,
                 "date": spoken_str[:10],
-                "session_id": path or f"chunk_{tid}",
+                "session": sess_val,
+                "session_id": sess_val,
                 "authorized": True,
             },
         )
@@ -367,10 +378,12 @@ def project_evidence_to_v12_turns(
             emb = _coerce_finite_vec(getattr(chunk, "embedding", None))
             if emb is not None and len(emb) == q_dim:
                 candidate_vecs.append(emb)
+                valid_vec_count += 1
             else:
-                candidate_vecs = None
+                # Per-row zero-pad instead of wiping all corpus dense vectors on 1 unembedded chunk
+                candidate_vecs.append([0.0] * q_dim)
 
-    if candidate_vecs is None or len(candidate_vecs) != len(turns):
+    if candidate_vecs is None or len(candidate_vecs) != len(turns) or valid_vec_count == 0:
         turn_vecs: list[list[float]] | None = None
         eff_q_vec: list[float] | None = None
     else:
@@ -395,6 +408,7 @@ def _project_evidence_for_snapshot(
 
     q_dim = len(clean_q_vec) if clean_q_vec is not None else None
     candidate_vecs: list[Any] | None = [] if q_dim is not None else None
+    valid_vec_count = 0
     has_clamped_time = False
 
     for tid, (cid, entry) in enumerate(evidence.items(), start=1):
@@ -403,6 +417,15 @@ def _project_evidence_for_snapshot(
 
         source = getattr(entry, "source", None)
         path = str(source.get("path", "")) if isinstance(source, Mapping) else ""
+        sess_val = ""
+        if isinstance(source, Mapping):
+            for _sk in ("session", "session_id", "conversation_id"):
+                _sv = source.get(_sk)
+                if isinstance(_sv, str) and _sv.strip():
+                    sess_val = _sv.strip()
+                    break
+        if not sess_val:
+            sess_val = path.strip() if path and path.strip() else f"chunk_{tid}"
         first_time = getattr(entry, "first_time", None)
         last_time = getattr(entry, "last_time", None)
 
@@ -440,7 +463,8 @@ def _project_evidence_for_snapshot(
                 "known_at": known_str,
                 "time": spoken_str,
                 "date": spoken_str[:10],
-                "session_id": path or f"chunk_{tid}",
+                "session": sess_val,
+                "session_id": sess_val,
                 "authorized": True,
             },
         )
@@ -450,10 +474,11 @@ def _project_evidence_for_snapshot(
             emb = _coerce_finite_vec_fast(getattr(chunk, "embedding", None), q_dim)
             if emb is not None:
                 candidate_vecs.append(emb)
+                valid_vec_count += 1
             else:
-                candidate_vecs = None
+                candidate_vecs.append(np.zeros(q_dim, dtype=np.float64) if _HAS_NUMPY else [0.0] * q_dim)
 
-    if candidate_vecs is None or len(candidate_vecs) != len(turns):
+    if candidate_vecs is None or len(candidate_vecs) != len(turns) or valid_vec_count == 0:
         turn_vecs: Any = None
         eff_q_vec: list[float] | None = None
     elif _HAS_NUMPY:

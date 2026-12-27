@@ -77,7 +77,8 @@ class FieldedBM25FClean:
             user = _safe_str(t.get("user"))
             u_toks = tokenize_lexical(user)
             h_toks = _extract_head_tokens(t)
-            assistant = _safe_str(t.get("assistant"))[:asst_char_cap]
+            a_raw = _safe_str(t.get("assistant"))
+            assistant = (a_raw[:asst_char_cap] + "\n" + a_raw[-600:]) if len(a_raw) > asst_char_cap + 100 else a_raw[:asst_char_cap]
             a_toks = tokenize_lexical(assistant)
             flat_fields.append((user, assistant))
 
@@ -264,9 +265,9 @@ class EntityPassageGraph2HopClean:
         turn_sessions: Sequence[str],
         turn_vecs: Any = None,
         *,
-        max_df_ratio: float = 0.08,
+        max_df_ratio: float = 0.25,
         max_df_abs: int = 55,
-        degree_gamma: float = 0.7,
+        degree_gamma: float = 0.85,
         passage_norm_beta: float = 0.5,
     ) -> None:
         self.n_docs = len(turns)
@@ -274,7 +275,7 @@ class EntityPassageGraph2HopClean:
         self.degree_gamma = float(degree_gamma)
         self.passage_norm_beta = float(passage_norm_beta)
 
-        max_df = min(max_df_abs, max(4, int(max_df_ratio * self.n_docs)))
+        max_df = max(max_df_abs, int(max_df_ratio * self.n_docs)) if self.n_docs >= 200 else min(max_df_abs, max(4, int(max_df_ratio * self.n_docs)))
         raw_e2p: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
         for idx, t in enumerate(turns):

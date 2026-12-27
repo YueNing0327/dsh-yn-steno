@@ -1303,7 +1303,7 @@ class _VerifiedVisibleSnapshot(MultiPathRecallIndexClean):
             dup_tids = sorted({tid for tid in self.turn_ids if tid in seen_tids or seen_tids.add(tid)})
             raise ValueError(f"[R5-N01] Duplicate turn_id detected in visible turns: {dup_tids}")
         self.turn_sessions = [
-            _safe_str(t.get("session") or t.get("date") or _safe_str(t.get("time"))[:10] or f"t{i}")
+            _safe_str(t.get("session") or t.get("session_id") or t.get("date") or _safe_str(t.get("time"))[:10] or f"t{i}")
             for i, t in enumerate(self.turns)
         ]
         # This is deliberately *after* all the ordinary eligibility, vector and duplicate-ID checks.
@@ -1359,7 +1359,10 @@ class _PreparedTracks:
     """Store-local raw index material, not a verified snapshot or a list of eligible IDs."""
 
     def __init__(self, turns, vectors):
-        sessions = [t["date"] for t in turns]
+        sessions = [
+            _safe_str(t.get("session") or t.get("session_id") or t.get("date") or f"t{i}")
+            for i, t in enumerate(turns)
+        ]
         self.inputs = _track_inputs(turns, sessions)
         self.vectors = _sanitize_vec_2d(vectors, len(turns))
         self.tracks = _build_tracks(turns, sessions, self.vectors, 0.5)

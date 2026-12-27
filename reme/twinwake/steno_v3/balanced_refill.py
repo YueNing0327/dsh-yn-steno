@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import islice
 from math import isfinite
+import os
 from typing import Literal, Mapping
 
 from ..rb_v10_distill_bala.bala_packer import render_kept_spans, verify_substring_fidelity
@@ -34,11 +35,37 @@ _MAX_ADDED = 8
 _PREFILTER_SLACK = 8
 
 
+_PARTIAL_MAX = 16
+_PARTIAL_DENOM = 32
+
+
+def _p2_monotone_enabled() -> bool:
+    en34 = os.getenv("STENO_34_ENABLED", "1").strip().lower()
+    if en34 in {"0", "off", "false", "no"}:
+        return False
+    p2 = os.getenv("STENO_34_P2_MONOTONE", "1").strip().lower()
+    return p2 not in {"0", "off", "false", "no"}
+
+
+def target_s3_count(raw_fit: int, offers: int) -> int:
+    """Strictly monotonic S3 target: clamps `16 < raw_fit < offers` to 16 instead of cliff-discarding to 0."""
+    if not 0 <= raw_fit <= offers:
+        raise ValueError("Invalid sentence counts")
+    if raw_fit == 0 or raw_fit == offers:
+        return raw_fit
+    if offers > _PARTIAL_DENOM * _PARTIAL_MAX:
+        return 0
+    min_needed = (offers + _PARTIAL_DENOM - 1) // _PARTIAL_DENOM
+    if raw_fit < min_needed:
+        return 0
+    return min(raw_fit, _PARTIAL_MAX)
+
+
 def approve_sentences(count: int, offers: int) -> bool:
     """A rejected partial S3 prefix voids the entire transaction, including S2."""
     if not 0 <= count <= offers:
         raise ValueError("Invalid sentence counts")
-    return count in (0, offers) or (count <= 16 and 32 * count >= offers)
+    return count in (0, offers) or (count <= _PARTIAL_MAX and _PARTIAL_DENOM * count >= offers)
 
 
 def dialogue_mode(pool_size: int, positives: int, offers: int) -> Literal["off", "frontier", "all"]:
@@ -245,9 +272,15 @@ class _Transaction:
     def restore(
         self, offers: list[tuple[float, int, int]], observations: Mapping[str, CompressionObservation]
     ) -> int:
-        """Pack-A: extend the original sentence coordinates; stop on the first failure."""
+        """Pack-A: extend the original sentence coordinates; stop on the first failure.
+
+        Under Steno 3.4 P2 monotone soft-gating (`STENO_34_P2_MONOTONE=1`), checkpoints
+        `self.current` at `_PARTIAL_MAX` (16) so that fitting `17..offers-1` cleanly clamps
+        to 16 and returns surplus room to S2 rather than cliff-rolling back the whole packet to 0.
+        """
         selected = {key: proposal.kept_indices for key, proposal in observations.items()}
         count = 0
+        ckpt_16: RenderReceipt | None = None
         for _, rank, index in offers:
             if not self.room:
                 break
@@ -258,7 +291,7 @@ class _Transaction:
             overrides = plan.text_overrides
             updated = {**overrides, key: _fold(item, observations[key], indices)}
             if isinstance(overrides, DisplayOverrides):
-                updated = DisplayOverrides(updated, overrides.compact_ids)
+                updated = DisplayOverrides(updated, overrides.compact_ids, overrides.ts_overrides)
             result = self.trial(replace(plan, text_overrides=updated))
             if result is None or result.text.count("【作答契约】") != 1:
                 break
@@ -267,6 +300,16 @@ class _Transaction:
             self.current = result
             selected[key] = indices
             count += 1
+            if count == _PARTIAL_MAX:
+                ckpt_16 = result
+        if (
+            _p2_monotone_enabled()
+            and ckpt_16 is not None
+            and _PARTIAL_MAX < count < len(offers)
+            and target_s3_count(count, len(offers)) == _PARTIAL_MAX
+        ):
+            self.current = ckpt_16
+            count = _PARTIAL_MAX
         self.sentence_tokens = self.current.final_tokens - self.compacted_tokens
         return count
 

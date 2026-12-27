@@ -282,6 +282,7 @@ class StenoV3Pipeline:
         head_map: Mapping[str, tuple[str, ...]],
         r4_ids: Iterable[str],
         refill_vectors: Mapping[str, Sequence[float]] | None,
+        vec_scores_map: Mapping[str, float] | None = None,
     ) -> RenderReceipt:
         """Share one native arbitration and commit for both single and fused queries."""
         enabled = os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"}
@@ -357,7 +358,16 @@ class StenoV3Pipeline:
             vectors=refill_vectors,
             head=view.profile.max_primary,
         )
-        return refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
+        refilled = refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
+        from .rc1_postpack import apply_rc1_postpack
+
+        return apply_rc1_postpack(
+            view,
+            refilled,
+            vec_scores=vec_scores_map or {},
+            native_r4=external_rank_scores,
+            refill_vectors=refill_vectors,
+        )
 
     def run_view(
         self,
@@ -460,6 +470,7 @@ class StenoV3Pipeline:
             should_trigger=broad_trigger,
         )
 
+        vec_scores_map = {r.record_id: sc for r, sc in zip(view.records, vec_scores)}
         return self._finish(
             view,
             t0,
@@ -473,6 +484,7 @@ class StenoV3Pipeline:
             head_map=head_map,
             r4_ids=r4_ids,
             refill_vectors=refill_vectors,
+            vec_scores_map=vec_scores_map,
         )
 
     def run(
@@ -574,6 +586,7 @@ class StenoV3Pipeline:
         rec_dicts: list[dict[str, Any]] | None = None
 
         per_query_dialogue: list[tuple[list[EvidenceItem], Mapping[str, float] | None]] = []
+        merged_vec_scores: dict[str, float] = {}
         all_verbatim: list[list[EvidenceItem]] = []
         all_events: list[list[EvidenceItem]] = []
         all_broad: list[list[EvidenceItem]] = []
@@ -610,6 +623,10 @@ class StenoV3Pipeline:
                     else 0.0
                     for r in view.records
                 ]
+
+            for r_rec, v_sc in zip(view.records, vec_i):
+                if v_sc > merged_vec_scores.get(r_rec.record_id, -1.0):
+                    merged_vec_scores[r_rec.record_id] = v_sc
 
             date_window_note_i: str | None = None
             eff_ext_i = ext_map_i
@@ -722,6 +739,7 @@ class StenoV3Pipeline:
             head_map=head_map,
             r4_ids=r4_ids,
             refill_vectors=refill_vectors,
+            vec_scores_map=merged_vec_scores,
         )
 
     def run_multi_query(
