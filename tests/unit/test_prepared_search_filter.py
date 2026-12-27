@@ -184,8 +184,10 @@ async def test_search_entrypoints_filter_list_valued_metadata():
 
 
 @pytest.mark.asyncio
-async def test_search_step_returns_list_valued_metadata_matches():
+async def test_search_step_returns_list_valued_metadata_matches(monkeypatch):
     """The search Step returns the list-valued metadata match instead of failing."""
+    monkeypatch.setenv("REME_TWINWAKE", "0")
+    monkeypatch.setenv("REME_STENO_V3", "0")
     store = make_store()
     store.file_chunks["7"].metadata["tags"] = ["python", "notes"]
     index = BM25Index()

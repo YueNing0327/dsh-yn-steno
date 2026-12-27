@@ -64,14 +64,16 @@ def test_resolve_app_config_can_suppress_config_log(monkeypatch):
             messages.append(message)
 
     monkeypatch.setattr("reme.utils.logger_utils.get_logger", lambda **_kwargs: FakeLogger())
+    monkeypatch.setattr("reme.config.config_parser._has_local_hf_runtime", lambda: True)
 
     resolve_app_config(log_config=False)
 
     assert not messages
 
 
-def test_resolve_app_config_layers_plugins_over_default():
+def test_resolve_app_config_layers_plugins_over_default(monkeypatch):
     """A plugin-only start keeps the ordinary default application config."""
+    monkeypatch.setattr("reme.config.config_parser._has_local_hf_runtime", lambda: True)
     config = resolve_app_config(log_config=False, plugins=["auto-fin"])
 
     assert config == {**_load_config("default"), "plugins": ["auto-fin"]}

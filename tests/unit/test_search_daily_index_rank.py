@@ -113,6 +113,7 @@ async def test_day_index_link_rows_rank_below_the_note_they_point_at(monkeypatch
 async def test_twinwake_fallback_demotes_daily_index_at_limit_1_and_preserves_scores(monkeypatch):
     """Under REME_TWINWAKE=1 fallback path, daily index link rows rank below notes without score mutation."""
     monkeypatch.setenv("REME_TWINWAKE", "1")
+    monkeypatch.setenv("REME_STENO_V3", "0")
     monkeypatch.setattr(twinwake_search, "build_selector", lambda *args, **kwargs: None)
 
     index = _chunk("index", "daily/2026-12-10.md", "- [[daily/2026-12-10/alpha-note.md]] name: alpha", 9.0)
@@ -141,6 +142,7 @@ async def test_twinwake_fallback_demotes_daily_index_at_limit_1_and_preserves_sc
 async def test_twinwake_model_selection_demotes_daily_index_at_limit_1_and_preserves_scores(monkeypatch):
     """Under REME_TWINWAKE=1 model selection path, notes beat daily index link rows at limit=1 and limit=2."""
     monkeypatch.setenv("REME_TWINWAKE", "1")
+    monkeypatch.setenv("REME_STENO_V3", "0")
 
     seen_calls: list[dict] = []
 
@@ -182,6 +184,7 @@ async def test_twinwake_model_selection_demotes_daily_index_at_limit_1_and_prese
 async def test_twinwake_large_store_snapshot_signature_invalidates_on_path_change(monkeypatch):
     """Astra #2: >256 chunks fast snapshot signature must invalidate when a chunk's path changes A -> B."""
     monkeypatch.setenv("REME_TWINWAKE", "1")
+    monkeypatch.setenv("REME_STENO_V3", "0")
     monkeypatch.setattr(twinwake_search, "build_selector", lambda *args, **kwargs: None)
 
     chunks = [

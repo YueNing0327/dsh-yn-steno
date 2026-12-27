@@ -1045,6 +1045,7 @@ class TestD12PDesktopServiceAdapter(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {ENV_STENO_V3: "0"}, clear=False),
+            patch.object(d12p_service, "count_tokens", side_effect=count_tokens),
             patch.object(d12p_service, "open_reader", return_value=_FakeMgr()) as m_open,
             patch.object(d12p_service, "read_packet", return_value=fake_result) as m_read,
         ):
@@ -1116,6 +1117,7 @@ class TestD12PDesktopServiceAdapter(unittest.TestCase):
         reader.authorize = self._authorize
         with (
             patch.dict(os.environ, {ENV_STENO_V3: "0"}, clear=False),
+            patch.object(d12p_service, "count_tokens", side_effect=count_tokens),
             patch.object(d12p_service, "open_reader", side_effect=RuntimeError("legacy_reached")),
         ):
             with self.assertRaisesRegex(RuntimeError, "legacy_reached"):

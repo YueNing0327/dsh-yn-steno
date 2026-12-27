@@ -284,6 +284,7 @@ def test_real_search_entry_ab_toggle_changes_returned_order_and_preserves_runtim
     query = "What is Project Zephyr quantum vault passphrase rotation schedule?"
 
     # Run with V12 OFF ('0')
+    monkeypatch.setenv("REME_STENO_V3", "0")
     monkeypatch.setenv(ENV_TOGGLE_NAME, "0")
     step_off = _StubStep(_StubLocalStore(q_vec=[1.0, 0.0, 0.0, 0.0]))
     resp_off = asyncio.run(tw_search.run_search(step_off, query, {}, limit=2, min_score=0.0, tool_context_id=None))
@@ -354,6 +355,7 @@ def test_isolated_mock_forced_permutation_writeback_through_search(monkeypatch: 
 
     monkeypatch.setattr(tw_search, "_scoped_retrieval", _fake_scoped_retrieval)
     monkeypatch.setattr("reme.twinwake.nextgen_v12.v12_bridge.get_v12_adapter", _ForcedPermutationAdapter)
+    monkeypatch.setenv("REME_STENO_V3", "0")
     monkeypatch.setenv(ENV_TOGGLE_NAME, "1")
 
     step = _StubStep(_StubLocalStore())
@@ -762,6 +764,7 @@ def test_search_offloads_v12_bridge_without_blocking_event_loop(monkeypatch: pyt
 
     monkeypatch.setattr(tw_search, "_scoped_retrieval", _fake_scoped_retrieval)
     monkeypatch.setattr(tw_search, "run_v12_retrieval_bridge", _slow_bridge)
+    monkeypatch.setenv("REME_STENO_V3", "0")
     monkeypatch.setenv(ENV_TOGGLE_NAME, "1")
 
     async def _scenario() -> tuple[int, int]:

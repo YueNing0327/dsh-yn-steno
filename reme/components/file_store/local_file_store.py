@@ -1557,7 +1557,7 @@ class LocalFileStore(BaseFileStore):
             q_norm = float(np.linalg.norm(q_arr))
             q_unit = (q_arr / q_norm) if q_norm > 0.0 else np.zeros_like(q_arr)
 
-            if search_filter:
+            if search_filter or self._has_custom_search_filter():
                 matches = self._prepare_search_filter(search_filter)
                 sel_indices = [i for i, ch in enumerate(chunks_tuple) if matches(ch)]
                 if not sel_indices:
@@ -1644,7 +1644,7 @@ class LocalFileStore(BaseFileStore):
             return []
 
         matches = self._prepare_search_filter(search_filter)
-        if search_filter:
+        if search_filter or self._has_custom_search_filter():
             eligible_ids = {chunk.id for chunk in self.file_chunks.values() if matches(chunk)}
             if not eligible_ids:
                 return []
@@ -1673,6 +1673,16 @@ class LocalFileStore(BaseFileStore):
 
     # -- extensions -----------------------------------------------------------
 
+    def _has_custom_search_filter(self) -> bool:
+        """Return True when a subclass or instance overrides legacy filter hooks."""
+        return any(
+            getattr(method, "__func__", method) is not getattr(base_method, "__func__", base_method)
+            for method, base_method in (
+                (self._matches_search_filter, LocalFileStore._matches_search_filter),
+                (self._value_matches, LocalFileStore._value_matches),
+            )
+        )
+
     def _prepare_search_filter(self, search_filter: dict | None) -> Callable[[FileChunk], bool]:
         """Prepare query-local membership tests; retain the dict-based compatibility path."""
 
@@ -1680,13 +1690,7 @@ class LocalFileStore(BaseFileStore):
             return self._matches_search_filter(chunk, search_filter)
 
         # Subclasses may customize matching without implementing this new helper.
-        if any(
-            getattr(method, "__func__", method) is not getattr(base_method, "__func__", base_method)
-            for method, base_method in (
-                (self._matches_search_filter, LocalFileStore._matches_search_filter),
-                (self._value_matches, LocalFileStore._value_matches),
-            )
-        ):
+        if self._has_custom_search_filter():
             return legacy
         if not search_filter:
             return lambda chunk: True
