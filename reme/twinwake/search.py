@@ -682,8 +682,29 @@ async def _run_steno_v3_branch(
     allowed_paths = vis.paths if vis is not None else None
     cutoff_turn = vis.cutoff_turn if vis is not None else None
     revoked_ids = _revocations(settings, step.context)
-    live_auth_checker = getattr(settings, "live_auth_checker", None) or _context_get(step.context, "live_auth_checker")
+    raw_live_auth_checker = getattr(settings, "live_auth_checker", None) or _context_get(step.context, "live_auth_checker")
     r4_enabled = is_steno_v3_r4_enabled()
+
+    # Coalesce L0 entry checks across R4 pre-filtering (single or multi-query) and pipeline L0
+    # so `live_auth_checker` is invoked at most ONCE per key at entry (ensuring atomic R4==L0
+    # admission) while L4 commit gate always invokes the live uncached `raw_live_auth_checker`.
+    if callable(raw_live_auth_checker):
+        _entry_auth_cache: dict[tuple[str, str, str], bool] = {}
+
+        def _r4_entry_auth_checker(root_id: str, path: str, version: str) -> bool:
+            k = (str(root_id), str(path), str(version))
+            if k not in _entry_auth_cache:
+                _entry_auth_cache[k] = bool(raw_live_auth_checker(root_id, path, version))
+            return _entry_auth_cache[k]
+
+        def live_auth_checker(root_id: str, path: str, version: str) -> bool:
+            k = (str(root_id), str(path), str(version))
+            if k in _entry_auth_cache:
+                return _entry_auth_cache.pop(k)
+            return bool(raw_live_auth_checker(root_id, path, version))
+    else:
+        _r4_entry_auth_checker = None
+        live_auth_checker = None
     due_request = None
     if due_enabled():
         cache = getattr(step.file_store, "__steno_due_cache", None)
@@ -736,6 +757,7 @@ async def _run_steno_v3_branch(
         if warm is not None and warm.generation != step.file_store._mutation_generation:
             warm.tracks = None
         token = _prepared_tracks.set(warm.tracks if warm is not None else None)
+        cal_zone = now.tzinfo if (vis is not None and now.tzinfo is not None) else now.astimezone().tzinfo
         try:
             return await asyncio.to_thread(
                 score_evidence_with_r4,
@@ -744,6 +766,11 @@ async def _run_steno_v3_branch(
                 q_vec=q_emb,
                 now=now,
                 top_k=max_primary,
+                cutoff_turn=cutoff_turn,
+                allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids,
+                live_auth_checker=_r4_entry_auth_checker,
+                calendar_zone=cal_zone,
             )
         except Exception as exc:
             step.logger.warning(

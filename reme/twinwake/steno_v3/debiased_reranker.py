@@ -193,7 +193,11 @@ class DebiasedV12Scorer:
             turns = None
             turn_vecs = None
 
-        n_vis = len(getattr(idx_obj, "_raw_turns", ()))
+        n_vis = (
+            idx_obj.count_eligible(now_str)
+            if hasattr(idx_obj, "count_eligible")
+            else len(getattr(idx_obj, "_raw_turns", ()))
+        )
         pool_sz = adaptive_pool_size(n_vis) if is_p0b1_enabled() else 120
         cfg_eff = MultiPathConfig.for_pool(pool_sz)
         q_list = np.asarray(q_vec, dtype=np.float64).tolist() if q_vec is not None else None
@@ -253,9 +257,15 @@ class DebiasedV12Scorer:
         top_k: int = 12,
         correction_protect: bool = True,
         use_r5_d2: bool | None = None,
+        cutoff_turn: int | None = None,
+        allowed_paths: Sequence[str] | None = None,
+        revoked_ids: Sequence[str] | set[str] | None = None,
+        live_auth_checker: Any = None,
     ) -> dict[str, float]:
         """Score a ReMe visible `Evidence` mapping directly, returning `{chunk_id: score}`.
 
+        When L0 restrictions (`revoked_ids`, `live_auth_checker`, `allowed_paths`, `cutoff_turn`)
+        are supplied, filters `evidence_map` strictly via L0 BEFORE adaptive pool sizing or scoring.
         When `STENO_35_R5_D2_ENABLED=1` or `STENO_35_GA_ENABLED=1` (or `use_r5_d2=True`),
         dispatches to the bundled pure-PyTorch `D2_H2` (205-d) reranker when PyTorch and
         1024-d dense embeddings are available, gracefully falling back to R4 GBDT otherwise.
@@ -263,18 +273,38 @@ class DebiasedV12Scorer:
         if not evidence_map or not isinstance(query, str) or not query.strip():
             return {}
         eff_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        eff_evidence_map = evidence_map
+        if (
+            cutoff_turn is not None
+            or allowed_paths is not None
+            or revoked_ids
+            or live_auth_checker is not None
+        ):
+            from .reme_adapter import filter_authorized_evidence_map
+
+            eff_evidence_map = filter_authorized_evidence_map(
+                evidence_map,
+                query=query,
+                now=eff_now,
+                cutoff_turn=cutoff_turn,
+                allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids,
+                live_auth_checker=live_auth_checker,
+            )
+            if not eff_evidence_map:
+                return {}
 
         want_d2 = is_r5_d2_enabled() if use_r5_d2 is None else bool(use_r5_d2)
-        if want_d2 and _can_use_r5_d2(evidence_map, q_vec):
+        if want_d2 and _can_use_r5_d2(eff_evidence_map, q_vec):
             try:
                 d2_scorer = get_default_d2_h2_scorer()
                 last_id = (
-                    latest_authorized_evidence_id(evidence_map)
+                    latest_authorized_evidence_id(eff_evidence_map)
                     if is_downstream_v2_enabled()
                     else None
                 )
                 return d2_scorer.score_evidence_map(
-                    evidence_map=evidence_map,
+                    evidence_map=eff_evidence_map,
                     query=query,
                     q_vec=q_vec,
                     now=eff_now,
@@ -286,11 +316,16 @@ class DebiasedV12Scorer:
                 _LOG.warning("R5 D2_H2 scoring unavailable (%s); falling back to R4 GBDT.", exc)
 
         snapshot, eff_q_vec, now_str, _cache_hit = v12_bridge._get_or_build_v12_snapshot(
-            evidence_map,
+            eff_evidence_map,
             now=eff_now,
             q_vec=q_vec,
         )
-        pool_sz = adaptive_pool_size(len(evidence_map)) if is_p0b1_enabled() else 120
+        n_vis = (
+            snapshot.mp_index.count_eligible(now_str)
+            if hasattr(snapshot.mp_index, "count_eligible")
+            else len(eff_evidence_map)
+        )
+        pool_sz = adaptive_pool_size(n_vis) if is_p0b1_enabled() else 120
         cfg_eff = MultiPathConfig.for_pool(pool_sz)
         mp_res = snapshot.mp_index.retrieve(query, eff_q_vec, now_str, cfg=cfg_eff)
         cands = build_reranker_candidates(mp_res, None, mp_res.elig_global_indices)

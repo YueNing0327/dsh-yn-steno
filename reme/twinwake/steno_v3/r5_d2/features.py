@@ -44,24 +44,51 @@ PAIR_VERSION: str = "four-neighbor-affirmative-v1"
 REAL_TAG: str = "authorized-positive-bags-only-1"
 
 TOKEN_RUN = re.compile(r"[\u3400-\u9fff]+|[a-z]+|[0-9]+")
-_OLD = re.compile(
-    r"最初|原本|起初|原先|先前|上次|当时|最早|草案|之前|旧|当初|一开始|original|former|previous|used to",
-    re.I,
-)
-_NEW = re.compile(
-    r"刚|后来|现在|目前|最新|调整|换成|最终|更新|改|纠正|更正|取代|替换|以.+为准|current|instead|changed|latest",
-    re.I,
-)
-_REFERENCE = re.compile(
-    r"改|上面|这件|那件|前面|他|她|这个|那个|上一|刚才|后来|更正|决定|replace|instead|actually|changed|earlier",
-    re.I,
-)
-_OFFER = re.compile(r"建议|推荐|方案|提议|主意|意见|advise|recommend|suggest|proposal", re.I)
-_UNCERTAIN = re.compile(
-    r"不确定|没问|不清楚|还没|有人问|确认一下|打听|好像|听说|似乎|待定|忘|maybe|perhaps|unsure",
-    re.I,
-)
+_OLD_ZH = re.compile(r"最初|原本|起初|原先|先前|上次|当时|最早|草案|之前|旧|当初|一开始")
+_OLD_EN = re.compile(r"original|former|previous|used to", re.I | re.ASCII)
+_NEW_ZH = re.compile(r"刚|后来|现在|目前|最新|调整|换成|最终|更新|改|纠正|更正|取代|替换")
+_NEW_EN = re.compile(r"current|instead|changed|latest", re.I | re.ASCII)
+_NEW_YI = re.compile(r"以.+为准")
+_REF_ZH = re.compile(r"改|上面|这件|那件|前面|他|她|这个|那个|上一|刚才|后来|更正|决定")
+_REF_EN = re.compile(r"replace|instead|actually|changed|earlier", re.I | re.ASCII)
+_OFFER_ZH = re.compile(r"建议|推荐|方案|提议|主意|意见")
+_OFFER_EN = re.compile(r"advise|recommend|suggest|proposal", re.I | re.ASCII)
+_UNCERTAIN_ZH = re.compile(r"不确定|没问|不清楚|还没|有人问|确认一下|打听|好像|听说|似乎|待定|忘")
+_UNCERTAIN_EN = re.compile(r"maybe|perhaps|unsure", re.I | re.ASCII)
+_NEG_CTX_ZH = re.compile(r"不|没|未|勿|无|非|否|拒|撤|弃|取消|作废")
+_NEG_CTX_EN = re.compile(r"\b(?:not|never|no)\b")
+_REJECT_ZH = re.compile(r"不|没|未|否|拒|弃|撤|删|消")
+_REJECT_EN = re.compile(r"not|never", re.I | re.ASCII)
+_SENT_SPLIT_RE = re.compile(r"[.!?。！？;；\n]+")
 _TERM = re.compile(r"[\u3400-\u9fff]+|[^\W_]+", re.UNICODE)
+
+
+def _match_old(s: str) -> bool:
+    return bool(_OLD_EN.search(s) or (not s.isascii() and _OLD_ZH.search(s)))
+
+
+def _match_new(s: str) -> bool:
+    return bool(_NEW_EN.search(s) or (not s.isascii() and (_NEW_ZH.search(s) or ("以" in s and _NEW_YI.search(s)))))
+
+
+def _match_ref(s: str) -> bool:
+    return bool(_REF_EN.search(s) or (not s.isascii() and _REF_ZH.search(s)))
+
+
+def _match_offer(s: str) -> bool:
+    return bool(_OFFER_EN.search(s) or (not s.isascii() and _OFFER_ZH.search(s)))
+
+
+def _match_uncertain(s: str) -> bool:
+    return bool(_UNCERTAIN_EN.search(s) or (not s.isascii() and _UNCERTAIN_ZH.search(s)))
+
+
+def _match_neg_ctx(s: str) -> bool:
+    return bool(_NEG_CTX_EN.search(s) or (not s.isascii() and _NEG_CTX_ZH.search(s)))
+
+
+def _match_reject(s: str) -> bool:
+    return bool(_REJECT_EN.search(s) or (not s.isascii() and _REJECT_ZH.search(s)))
 _QUERY_STOP = frozenset(
     "a an and are about as at by did do does for from had has have he her his i if in is it me my of on or "
     "she that the they this to was were what when where which who why with would you your".split()
@@ -300,57 +327,222 @@ def hash_items(value: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Per-query shared cache eliminating duplicate feature work across old_pool & new_pool
+# ---------------------------------------------------------------------------
+
+
+class QueryFeatureCache:
+    """Request-local cache shared between `old_pool` and `new_pool` for identical `(query, evidence_map, q_vec, now)`.
+
+    Strictly preserves bit-exact mathematical equivalence with uncached evaluation while avoiding
+    duplicate regex scans, tokenization, `evidence_map` graph construction, and neighbor descriptions
+    for candidates in `old_pool ∩ new_pool`.
+    """
+
+    __slots__ = (
+        "query",
+        "q_cf",
+        "q_spans",
+        "q_neg_ctx",
+        "q_ask_past",
+        "q_ask_new",
+        "q_reject",
+        "q_advice",
+        "q_bigrams",
+        "q_link_bigrams",
+        "q_grams_by_n",
+        "q_atoms",
+        "q_words",
+        "q_word_to_col",
+        "q_word_set",
+        "q_pairs",
+        "q_links",
+        "row_cf",
+        "row_neg",
+        "row_qmark",
+        "match_rows",
+        "atom_hit",
+        "body_cf",
+        "discourse_eligible",
+        "discourse_rows",
+        "linked_graph",
+        "linked_describe",
+        "linked_rows",
+        "term_rows",
+    )
+
+    def __init__(self, query: str) -> None:
+        self.query = query
+        q384_cf = query[:384].casefold()
+        self.q_cf = q384_cf
+        spans = TOKEN_RUN.findall(q384_cf)
+        self.q_spans = spans
+        self.q_neg_ctx = _match_neg_ctx(query.casefold())
+        self.q_ask_past = _match_old(query)
+        self.q_ask_new = _match_new(query)
+        self.q_reject = _match_reject(query)
+        self.q_advice = _match_offer(query)
+        self.q_bigrams = {s[i : i + 2] for s in spans for i in range(len(s) - 1)}
+        spans360 = TOKEN_RUN.findall(query[:360].casefold())
+        self.q_link_bigrams = {s[j : j + 2] for s in spans360 for j in range(len(s) - 1)}
+        self.q_grams_by_n: dict[int, list[str]] = {
+            n: sorted({s[j : j + n] for s in spans for j in range(len(s) - n + 1)})
+            for n in (1, 2, 3)
+        }
+        self.q_atoms = sorted(
+            {
+                s[j : j + n]
+                for s in spans
+                for n in range(2, min(len(s), 6) + 1)
+                for j in range(len(s) - n + 1)
+            },
+            key=lambda t: (-len(t), t),
+        )
+        qwords = tokens(query[:1024])[:100]
+        words = list(dict.fromkeys(qwords))
+        self.q_words = words
+        self.q_word_to_col = {w: i for i, w in enumerate(words)}
+        self.q_word_set = set(words)
+        self.q_pairs = set(zip(qwords, qwords[1:]))
+        self.q_links = {t for t in words if any(c.isdigit() for c in t)}
+
+        self.row_cf: dict[str, str] = {}
+        self.row_neg: dict[str, float] = {}
+        self.row_qmark: dict[str, float] = {}
+        self.match_rows: dict[tuple[int, str], list[bool]] = {}
+        self.atom_hit: dict[str, dict[str, bool]] = {}
+        self.body_cf: dict[str, str] = {}
+        self.discourse_eligible: dict[tuple[Any, int], Any] | None = None
+        self.discourse_rows: dict[str, np.ndarray] = {}
+        self.linked_graph: tuple[dict[str, tuple[tuple[Any, Any], int, int]], dict[tuple[tuple[Any, Any], int], str | None], dict[tuple[tuple[Any, Any], int], str | None]] | None = None
+        self.linked_describe: dict[str, tuple[tuple[Any, ...], set[str], np.ndarray]] = {}
+        self.linked_rows: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, list[str | None]]] = {}
+        self.term_rows: dict[str, tuple[tuple[float, ...], np.ndarray]] = {}
+
+    def get_row_cf(self, key: str, cand: Mapping[str, Any]) -> str:
+        val = self.row_cf.get(key)
+        if val is None:
+            val = (cand["user"] + "\n" + cand["assistant"][:800]).casefold()
+            self.row_cf[key] = val
+        return val
+
+    def get_body_cf(self, key: str, ev: Any) -> str:
+        val = self.body_cf.get(key)
+        if val is None:
+            val = _body(ev)
+            self.body_cf[key] = val
+        return val
+
+
+# ---------------------------------------------------------------------------
 # Base standalone feature extractors (exact port from standalone.py)
 # ---------------------------------------------------------------------------
 
 
-def matching_features(query: str, candidates: Sequence[Mapping[str, Any]]) -> np.ndarray:
-    rows = [(c["user"] + "\n" + c["assistant"][:800]).casefold() for c in candidates]
-    terms = TOKEN_RUN.findall(query[:384].casefold())
+def matching_features(
+    query: str,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    keys: Sequence[str] | None = None,
+    cache: QueryFeatureCache | None = None,
+) -> np.ndarray:
+    if cache is not None and keys is not None:
+        rows = [cache.get_row_cf(k, c) for k, c in zip(keys, candidates)]
+        grams_by_n = cache.q_grams_by_n
+    else:
+        rows = [(c["user"] + "\n" + c["assistant"][:800]).casefold() for c in candidates]
+        terms = TOKEN_RUN.findall(query[:384].casefold())
+        grams_by_n = {
+            n: sorted({s[j : j + n] for s in terms for j in range(len(s) - n + 1)})
+            for n in (1, 2, 3)
+        }
+    n_rows = len(rows)
     result = []
     for n in (1, 2, 3):
-        grams = sorted({s[j : j + n] for s in terms for j in range(len(s) - n + 1)})
-        hit = np.asarray([[g in s for g in grams] for s in rows], dtype=np.float32)
+        grams = grams_by_n[n]
+        if cache is not None and keys is not None:
+            hit_list = []
+            mcache = cache.match_rows
+            for k, s in zip(keys, rows):
+                mk = (n, k)
+                r = mcache.get(mk)
+                if r is None:
+                    r = [g in s for g in grams]
+                    mcache[mk] = r
+                hit_list.append(r)
+            hit = np.asarray(hit_list, dtype=np.float32)
+        else:
+            hit = np.asarray([[g in s for g in grams] for s in rows], dtype=np.float32)
         df = hit.sum(axis=0)
-        idf = np.log1p(len(rows) / (df + 1.0))
+        idf = np.log1p(n_rows / (df + 1.0))
         for weight in (
             np.ones_like(df),
             idf * (df > 0),
             idf * (df >= 2),
-            idf * ((df >= 2) & (df <= 0.45 * len(rows))),
+            idf * ((df >= 2) & (df <= 0.45 * n_rows)),
         ):
             result.append((hit @ weight) / max(float(weight.sum()), 1e-6))
     return np.stack(result, axis=1)
 
 
-def context_features(query: str, candidates: Sequence[Mapping[str, Any]], vectors: np.ndarray | None) -> np.ndarray:
-    rows = [(c["user"] + "\n" + c["assistant"][:800]).casefold() for c in candidates]
-    spans = TOKEN_RUN.findall(query[:384].casefold())
-    atoms = sorted(
-        {
-            s[j : j + n]
-            for s in spans
-            for n in range(2, min(len(s), 6) + 1)
-            for j in range(len(s) - n + 1)
-        },
-        key=lambda t: (-len(t), t),
-    )
+def context_features(
+    query: str,
+    candidates: Sequence[Mapping[str, Any]],
+    vectors: np.ndarray | None,
+    *,
+    keys: Sequence[str] | None = None,
+    cache: QueryFeatureCache | None = None,
+) -> np.ndarray:
+    if cache is not None and keys is not None:
+        rows = [cache.get_row_cf(k, c) for k, c in zip(keys, candidates)]
+        atoms = cache.q_atoms
+        q_neg = cache.q_neg_ctx
+    else:
+        rows = [(c["user"] + "\n" + c["assistant"][:800]).casefold() for c in candidates]
+        spans = TOKEN_RUN.findall(query[:384].casefold())
+        atoms = sorted(
+            {
+                s[j : j + n]
+                for s in spans
+                for n in range(2, min(len(s), 6) + 1)
+                for j in range(len(s) - n + 1)
+            },
+            key=lambda t: (-len(t), t),
+        )
+        q_neg = _match_neg_ctx(query.casefold())
+    n_rows = len(rows)
     keep: list[str] = []
     indicators: list[np.ndarray] = []
+    max_df = 0.85 * n_rows
     for token in atoms:
         if any(token in longer for longer in keep):
             continue
-        match = np.array([token in s for s in rows])
-        if 2 <= match.sum() <= 0.85 * len(rows):
+        if cache is not None and keys is not None:
+            per_tok = cache.atom_hit.get(token)
+            if per_tok is None:
+                per_tok = {}
+                cache.atom_hit[token] = per_tok
+            vals_b = []
+            for k, s in zip(keys, rows):
+                b = per_tok.get(k)
+                if b is None:
+                    b = token in s
+                    per_tok[k] = b
+                vals_b.append(b)
+            match = np.asarray(vals_b, dtype=bool)
+        else:
+            match = np.array([token in s for s in rows])
+        cnt = int(match.sum())
+        if 2 <= cnt <= max_df:
             keep.append(token)
             indicators.append(match)
-    hit = np.array(indicators, dtype=np.float64).reshape(len(keep), len(rows)).T
+    hit = np.array(indicators, dtype=np.float64).reshape(len(keep), n_rows).T
     df = hit.sum(axis=0)
-    z = np.zeros((len(rows), EXTRA_CONTEXT), dtype=np.float32)
+    z = np.zeros((n_rows, EXTRA_CONTEXT), dtype=np.float32)
     z[:, 0] = hit.sum(axis=1)
     z[:, 1] = z[:, 0] / max(len(keep), 1)
-    z[:, 2] = hit @ (df >= 0.08 * len(rows))
-    z[:, 3] = hit @ (df >= 0.22 * len(rows))
+    z[:, 2] = hit @ (df >= 0.08 * n_rows)
+    z[:, 3] = hit @ (df >= 0.22 * n_rows)
     z[:, 4] = hit @ np.log1p(df)
     z[:, 5] = hit @ np.array([len(t) >= 3 for t in keep], dtype=np.float64)
 
@@ -370,12 +562,26 @@ def context_features(query: str, candidates: Sequence[Mapping[str, Any]], vector
     ):
         z[:, col] = (values - values.mean()) / max(1.0e-6, values.std())
 
-    def negative(s: str) -> bool:
-        return bool(re.search(r"不|没|未|勿|无|非|否|拒|撤|弃|取消|作废|\b(?:not|never|no)\b", s))
-
-    z[:, 9] = [negative(s) for s in rows]
-    z[:, 10] = z[:, 9] * (1.0 if negative(query.casefold()) else -1.0)
-    z[:, 11] = [("?" in s or "？" in s) for s in rows]
+    if cache is not None and keys is not None:
+        neg_list = []
+        qm_list = []
+        for k, s in zip(keys, rows):
+            nv = cache.row_neg.get(k)
+            if nv is None:
+                nv = 1.0 if _match_neg_ctx(s) else 0.0
+                cache.row_neg[k] = nv
+            qv = cache.row_qmark.get(k)
+            if qv is None:
+                qv = 1.0 if ("?" in s or "？" in s) else 0.0
+                cache.row_qmark[k] = qv
+            neg_list.append(nv)
+            qm_list.append(qv)
+        z[:, 9] = neg_list
+        z[:, 11] = qm_list
+    else:
+        z[:, 9] = [_match_neg_ctx(s) for s in rows]
+        z[:, 11] = [("?" in s or "？" in s) for s in rows]
+    z[:, 10] = z[:, 9] * (1.0 if q_neg else -1.0)
     return z
 
 
@@ -390,50 +596,74 @@ def _body(ev: Any) -> str:
     return (" ".join(parts) or str(getattr(ev, "body", "") or "")).casefold()[:1600]
 
 
-def discourse(query: str, evidence: Mapping[str, Any], q: Any, keys: Sequence[str]) -> np.ndarray:
-    eligible: dict[tuple[Any, int], Any] = {}
-    for ev in evidence.values():
-        src = getattr(ev, "source", {}) or {}
-        end = src.get("end_line")
-        if not src.get("path") or not isinstance(end, int) or end < 1:
-            continue
-        key = (src["path"], end)
-        eligible[key] = ev if key not in eligible else None
-    spans = TOKEN_RUN.findall(query[:384].casefold())
-    terms = {s[i : i + 2] for s in spans for i in range(len(s) - 1)}
+def discourse(
+    query: str,
+    evidence: Mapping[str, Any],
+    q: Any,
+    keys: Sequence[str],
+    *,
+    cache: QueryFeatureCache | None = None,
+) -> np.ndarray:
+    if cache is not None and cache.discourse_eligible is not None:
+        eligible = cache.discourse_eligible
+    else:
+        eligible = {}
+        for ev in evidence.values():
+            src = getattr(ev, "source", {}) or {}
+            end = src.get("end_line")
+            if not src.get("path") or not isinstance(end, int) or end < 1:
+                continue
+            key = (src["path"], end)
+            eligible[key] = ev if key not in eligible else None
+        if cache is not None:
+            cache.discourse_eligible = eligible
+
+    if cache is not None:
+        terms = cache.q_bigrams
+        ask_past = float(cache.q_ask_past)
+        ask_new = float(cache.q_ask_new)
+    else:
+        spans = TOKEN_RUN.findall(query[:384].casefold())
+        terms = {s[i : i + 2] for s in spans for i in range(len(s) - 1)}
+        ask_past = float(_match_old(query))
+        ask_new = float(_match_new(query))
+    t_denom = max(1, len(terms))
 
     def matches(body: str) -> float:
-        return sum(t in body for t in terms) / max(1, len(terms))
+        return sum(t in body for t in terms) / t_denom
 
-    ask_past = float(bool(_OLD.search(query)))
-    ask_new = float(bool(_NEW.search(query)))
     qvec = np.asarray(q, dtype=np.float32) if q is not None else None
     out = np.zeros((len(keys), 12), dtype=np.float32)
+    drows = cache.discourse_rows if cache is not None else None
     for j, key in enumerate(keys):
+        if drows is not None and key in drows:
+            out[j] = drows[key]
+            continue
         ev = evidence[key]
-        user = _body(ev)
-        old = float(bool(_OLD.search(user)))
-        new = float(bool(_NEW.search(user)))
-        ref = float(bool(_REFERENCE.search(user)))
+        user = cache.get_body_cf(key, ev) if cache is not None else _body(ev)
+        old = float(_match_old(user))
+        new = float(_match_new(user))
+        ref = float(_match_ref(user))
         coverage = matches(user)
-        out[j, :7] = (coverage, old, new, old * ask_past, new * ask_past, new * ask_new, old * ask_new)
+        row = np.zeros(12, dtype=np.float32)
+        row[:7] = (coverage, old, new, old * ask_past, new * ask_past, new * ask_new, old * ask_new)
         src = getattr(ev, "source", {}) or {}
         start = src.get("start_line")
-        if not isinstance(start, int):
-            continue
-        prev = eligible.get((src.get("path"), start - 1))
-        if prev is None or not ref:
-            continue
-        before = getattr(prev, "last_time", None)
-        here = getattr(ev, "first_time", None)
-        if before is None or here is None or before > here:
-            continue
-        pc = matches(_body(prev))
-        vec = getattr(getattr(prev, "chunk", None), "embedding", None)
-        pcos = 0.0
-        if qvec is not None and vec is not None and qvec.ndim == 1 and len(qvec) == len(vec):
-            pcos = float(np.clip(np.dot(qvec, np.asarray(vec, dtype=np.float32)), -1.0, 1.0))
-        out[j, 7:] = (pc, pcos, pc * new, pcos * new, pc * (1.0 - coverage))
+        if isinstance(start, int):
+            prev = eligible.get((src.get("path"), start - 1))
+            if prev is not None and ref:
+                before = getattr(prev, "last_time", None)
+                here = getattr(ev, "first_time", None)
+                if before is not None and here is not None and before <= here:
+                    pc = matches(_body(prev))
+                    vec = getattr(getattr(prev, "chunk", None), "embedding", None)
+                    pcos = 0.0
+                    if qvec is not None and vec is not None and qvec.ndim == 1 and len(qvec) == len(vec):
+                        pcos = float(np.clip(np.dot(qvec, np.asarray(vec, dtype=np.float32)), -1.0, 1.0))
+                    row[7:] = (pc, pcos, pc * new, pcos * new, pc * (1.0 - coverage))
+        out[j] = row
+        if drows is not None:
+            drows[key] = row
     return out
 
 
@@ -452,33 +682,52 @@ def linked_inputs(
     query: str,
     q: Any,
     now: datetime,
+    *,
+    cache: QueryFeatureCache | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[list[str | None]]]:
     q_arr = np.asarray(q, dtype=np.float32)
-    q_terms = {s[j : j + 2] for s in TOKEN_RUN.findall(query[:360].casefold()) for j in range(len(s) - 1)}
+    if cache is not None:
+        q_terms = cache.q_link_bigrams
+        past = cache.q_ask_past
+        current = cache.q_ask_new
+        no = cache.q_reject
+        advice = cache.q_advice
+    else:
+        q_terms = {s[j : j + 2] for s in TOKEN_RUN.findall(query[:360].casefold()) for j in range(len(s) - 1)}
+        past = _match_old(query)
+        current = _match_new(query)
+        no = _match_reject(query)
+        advice = _match_offer(query)
     denom = max(1, len(q_terms))
-    available: dict[str, tuple[tuple[Any, Any], int, int]] = {}
-    forward: dict[tuple[tuple[Any, Any], int], str | None] = {}
-    backward: dict[tuple[tuple[Any, Any], int], str | None] = {}
-    for k, ev in ev_map.items():
-        src = getattr(ev, "source", None)
-        if not isinstance(src, Mapping):
-            continue
-        path = src.get("path")
-        left, right = src.get("start_line"), src.get("end_line")
-        if (
-            not path
-            or not isinstance(left, int)
-            or not isinstance(right, int)
-            or left <= 0
-            or right < left
-            or not _clock_allowed(getattr(ev, "last_time", None), now)
-        ):
-            continue
-        group = (path, src.get("session") or src.get("session_id") or "")
-        available[k] = (group, left, right)
-        for mapping, position in ((forward, left), (backward, right)):
-            coord = (group, position)
-            mapping[coord] = k if coord not in mapping else None
+
+    if cache is not None and cache.linked_graph is not None:
+        available, forward, backward = cache.linked_graph
+    else:
+        available = {}
+        forward = {}
+        backward = {}
+        for k, ev in ev_map.items():
+            src = getattr(ev, "source", None)
+            if not isinstance(src, Mapping):
+                continue
+            path = src.get("path")
+            left, right = src.get("start_line"), src.get("end_line")
+            if (
+                not path
+                or not isinstance(left, int)
+                or not isinstance(right, int)
+                or left <= 0
+                or right < left
+                or not _clock_allowed(getattr(ev, "last_time", None), now)
+            ):
+                continue
+            group = (path, src.get("session") or src.get("session_id") or "")
+            available[k] = (group, left, right)
+            for mapping, position in ((forward, left), (backward, right)):
+                coord = (group, position)
+                mapping[coord] = k if coord not in mapping else None
+        if cache is not None:
+            cache.linked_graph = (available, forward, backward)
 
     def adjacent(k: str, sign: int) -> str | None:
         if k not in available:
@@ -492,30 +741,26 @@ def linked_inputs(
             return None
         return other
 
-    past = bool(_OLD.search(query))
-    current = bool(_NEW.search(query))
-    no = bool(re.search("不|没|未|否|拒|弃|撤|删|消|not|never", query, re.I))
-    advice = bool(_OFFER.search(query))
-    cache: dict[str, tuple[tuple[Any, ...], set[str], np.ndarray]] = {}
+    desc_cache = cache.linked_describe if cache is not None else {}
 
     def describe(k: str) -> tuple[tuple[Any, ...], set[str], np.ndarray]:
-        if k in cache:
-            return cache[k]
+        if k in desc_cache:
+            return desc_cache[k]
         ev = ev_map[k]
-        user = _body(ev)
+        user = cache.get_body_cf(k, ev) if cache is not None else _body(ev)
         src = getattr(ev, "source", {}) or {}
         assistant = " ".join(
             str(part.get("text", ""))
             for part in src.get("utterances", ()) or ()
             if isinstance(part, Mapping) and part.get("speaker") == "assistant"
         ).casefold()[:800]
-        old = bool(_OLD.search(user))
-        new = bool(_NEW.search(user))
-        reject = bool(re.search("不|没|未|否|拒|弃|撤|删|消|not|never", user, re.I))
-        ref = bool(_REFERENCE.search(user))
+        old = _match_old(user)
+        new = _match_new(user)
+        reject = _match_reject(user)
+        ref = _match_ref(user)
         ask = "?" in user or "？" in user
-        suggest = bool(_OFFER.search(assistant))
-        uncertain = bool(_UNCERTAIN.search(user))
+        suggest = _match_offer(assistant)
+        uncertain = _match_uncertain(user)
         u = {t for t in q_terms if t in user}
         a = {t for t in q_terms if t in assistant}
         vec = np.asarray(ev.chunk.embedding, dtype=np.float32)
@@ -544,15 +789,23 @@ def linked_inputs(
             len(u - a) / denom,
             len(a - u) / denom,
         )
-        cache[k] = (values, u | a, vec)
-        return cache[k]
+        desc_cache[k] = (values, u | a, vec)
+        return desc_cache[k]
 
     rows = len(pool.ids)
     local = np.zeros((rows, LOCAL), dtype=np.float32)
     edges = np.zeros((rows, NEIGHBORS, EDGES), dtype=np.float32)
     mask = np.zeros((rows, NEIGHBORS), dtype=bool)
     related: list[list[str | None]] = []
+    lrows = cache.linked_rows if cache is not None else None
     for i, k in enumerate(pool.ids):
+        if lrows is not None and k in lrows:
+            loc_i, edg_i, msk_i, lnk_i = lrows[k]
+            local[i] = loc_i
+            edges[i] = edg_i
+            mask[i] = msk_i
+            related.append(lnk_i)
+            continue
         vals, terms, vec = describe(k)
         local[i] = vals
         links: list[str | None] = []
@@ -585,6 +838,8 @@ def linked_inputs(
                 )
                 mask[i, edge_i] = True
         related.append(links)
+        if lrows is not None:
+            lrows[k] = (local[i].copy(), edges[i].copy(), mask[i].copy(), links)
     if not np.isfinite(local).all() or not np.isfinite(edges).all():
         raise ValueError("bad authorized context")
     return local, edges, mask, related
@@ -600,41 +855,78 @@ def tokens(text: str) -> list[str]:
     return answer
 
 
-def term_features(pool: "Pool", query: str) -> np.ndarray:
-    qwords = tokens(query[:1024])[:100]
-    words = list(dict.fromkeys(qwords))
-    q_idx = set(words)
-    pairs = set(zip(qwords, qwords[1:]))
-    qlinks = {t for t in words if any(c.isdigit() for c in t)}
+def term_features(pool: "Pool", query: str, *, cache: QueryFeatureCache | None = None) -> np.ndarray:
+    if cache is not None:
+        words = cache.q_words
+        word_to_col = cache.q_word_to_col
+        q_idx = cache.q_word_set
+        pairs = cache.q_pairs
+        qlinks = cache.q_links
+        trows = cache.term_rows
+    else:
+        qwords = tokens(query[:1024])[:100]
+        words = list(dict.fromkeys(qwords))
+        word_to_col = {w: i for i, w in enumerate(words)}
+        q_idx = set(words)
+        pairs = set(zip(qwords, qwords[1:]))
+        qlinks = {t for t in words if any(c.isdigit() for c in t)}
+        trows = None
+
     n = len(pool.ids)
-    m = np.zeros((n, len(words)), np.float32)
+    n_words = len(words)
+    n_pairs_denom = max(1, len(pairs))
+    n_words_denom = max(1, n_words)
+    n_qlinks_denom = max(1, len(qlinks))
+    m = np.zeros((n, n_words), np.float32)
     features = np.zeros((n, _WORDS), dtype=np.float32)
-    for i, c in enumerate(pool.candidates):
+    for i, (key, c) in enumerate(zip(pool.ids, pool.candidates)):
+        if trows is not None and key in trows:
+            f12, m_row = trows[key]
+            features[i, :12] = f12
+            m[i] = m_row
+            continue
         u = str(c.get("user") or "")
         a = str(c.get("assistant") or "")
         body = (u + " " + a).strip()[:2700]
-        doc = tokens(body)
-        found = set(doc) & q_idx
-        m[i] = [float(w in found) for w in words]
-        ds = set(zip(doc, doc[1:]))
-        segments = re.split(r"[.!?。！？;；\n]+", body)[:24]
-        best = max((len(set(tokens(t)) & q_idx) for t in segments), default=0)
+        # Single-pass segment tokenization: `_SENT_SPLIT_RE` matches only chars excluded by `_TERM`,
+        # so concatenating segment tokens yields the exact same token sequence as `tokens(body)`.
+        all_segs = _SENT_SPLIT_RE.split(body, maxsplit=24)
+        doc: list[str] = []
+        best = 0
+        for seg_i, seg in enumerate(all_segs):
+            if not seg:
+                continue
+            st = tokens(seg)
+            doc.extend(st)
+            if seg_i < 24 and st:
+                cnt = len(q_idx.intersection(st))
+                if cnt > best:
+                    best = cnt
+        found = q_idx.intersection(doc)
+        m_row = np.zeros(n_words, dtype=np.float32)
+        for w in found:
+            m_row[word_to_col[w]] = 1.0
+        m[i] = m_row
+        ds = set(zip(doc, doc[1:])) if pairs else set()
         name, sep, _rest = body.partition(":")
-        named = bool(sep and len(name) <= 50 and set(tokens(name)) & q_idx)
-        features[i, :12] = (
-            len(pairs & ds) / max(1, len(pairs)),
-            best / max(1, len(words)),
-            len(found & qlinks) / max(1, len(qlinks)),
+        named = bool(sep and len(name) <= 50 and q_idx.intersection(tokens(name)))
+        f12 = (
+            len(pairs & ds) / n_pairs_denom if pairs else 0.0,
+            best / n_words_denom,
+            len(found & qlinks) / n_qlinks_denom if qlinks else 0.0,
             float(len(found) >= 2),
             float(len(found) >= 3),
             float(named),
             float("?" in body or "？" in body),
             float(bool(u)),
             float(bool(a)),
-            float(bool(_OLD.search(body))),
-            float(bool(_NEW.search(body))),
-            float(bool(_UNCERTAIN.search(body))),
+            float(_match_old(body)),
+            float(_match_new(body)),
+            float(_match_uncertain(body)),
         )
+        features[i, :12] = f12
+        if trows is not None:
+            trows[key] = (f12, m_row)
     df = m.sum(0)
     idf = np.log1p(n / (df + 1.0))
     for j, w in enumerate(
@@ -659,12 +951,19 @@ class Pool:
     vectors: np.ndarray | None
     joint: np.ndarray
 
-    def inputs(self, query: str, evidence_map: Mapping[str, Any], q_vec: Any) -> np.ndarray:
+    def inputs(
+        self,
+        query: str,
+        evidence_map: Mapping[str, Any],
+        q_vec: Any,
+        *,
+        cache: QueryFeatureCache | None = None,
+    ) -> np.ndarray:
         basic = self.joint[:, [FEATURE_NAMES_V3_FULL.index(k) for k in REGULAR]]
-        context = context_features(query, self.candidates, self.vectors)
+        context = context_features(query, self.candidates, self.vectors, keys=self.ids, cache=cache)
         cos = np.array([c["dense_score"] for c in self.candidates])[:, None]
-        lexical = matching_features(query, self.candidates)
-        cross = discourse(query, evidence_map, q_vec, self.ids)
+        lexical = matching_features(query, self.candidates, keys=self.ids, cache=cache)
+        cross = discourse(query, evidence_map, q_vec, self.ids, cache=cache)
         x = np.concatenate([basic, cos, lexical, context, cross], axis=1).astype(np.float32)
         if x.shape != (len(self.ids), INPUT_DIM) or not np.isfinite(x).all():
             raise ValueError("invalid ranking features")

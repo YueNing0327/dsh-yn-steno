@@ -47,6 +47,7 @@ from .features import (
     REGULAR,
     ROUTE_NAMES,
     Pool,
+    QueryFeatureCache,
     bind_rc1,
     hash_items,
     project_rc2_result,
@@ -190,6 +191,8 @@ class D2H2Scorer:
         q_vec: Any,
         now: datetime,
         wide: bool,
+        *,
+        cache: QueryFeatureCache | None = None,
     ) -> tuple[Pool | None, np.ndarray | None, np.ndarray, np.ndarray]:
         snapshot, result = pair
         legacy = strip_new(result) if wide else result
@@ -215,7 +218,7 @@ class D2H2Scorer:
         )
         vecs = np.asarray(snapshot.mp_index.turn_vecs) if snapshot.has_dense_vecs else None
         pool = Pool(rows, keys, vecs, joint)
-        prior, features = capture(self.net, self.group_head, pool, evidence_map, query, q_vec, now)
+        prior, features = capture(self.net, self.group_head, pool, evidence_map, query, q_vec, now, cache=cache)
         return (
             pool,
             None if features is None else features[0].numpy(),
@@ -308,9 +311,12 @@ class D2H2Scorer:
                 return {}
 
             mv = np.zeros((len(session), len(MV13)), np.float32)
+            shared_cache = QueryFeatureCache(query)
 
             def encode(pair: tuple[Any, Any], wide: bool):
-                pool, x, b, r = self._extract_pool(pair, evidence_map, query, q_vec, eff_now, wide)
+                pool, x, b, r = self._extract_pool(
+                    pair, evidence_map, query, q_vec, eff_now, wide, cache=shared_cache
+                )
                 require(pool is not None and x is not None, "no dense path")
                 f, p, side = [torch.from_numpy(v)[None] for v in (x, b, r)]
                 return pool, (f, background_scores(self.relevance, self.strength, self.kind, f, p), side)

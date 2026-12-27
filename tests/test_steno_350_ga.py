@@ -986,3 +986,216 @@ def test_unified_ga_end_to_end_smoke_and_default_341_intact(monkeypatch: pytest.
         SimpleNamespace(record_id="d3", turn=99, timestamp="2025-03-09T10:00:00Z", is_daily_index=True),
     ]
     assert latest_authorized_dialogue_id(dummy_recs) == "t2"
+
+
+# ---------------------------------------------------------------------------
+# 9. N3 Security Gate: L0 Pre-Filtering & 300/301, 800/801 Revocation Invariance
+# ---------------------------------------------------------------------------
+
+
+def test_n3_score_query_warm_revoke_boundary_invariance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N3: Revoking turn N+1 in a reused parent index across 300/301 and 800/801 adaptive pool boundaries
+    must produce byte-for-byte identical pool width and R4 scores as never having had turn N+1."""
+    _clear_ga_env(monkeypatch)
+    monkeypatch.setenv(ENV_RC2_ENABLED, "1")
+    scorer = DebiasedV12Scorer(DEFAULT_R4_PROD_PATH)
+    q_vec = _unit_vec(7701, 64)
+    base_dt = datetime(2025, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
+    query = "What is the Atlas Q2 budget plan?"
+
+    for n in (300, 800):
+        turns = []
+        vecs = np.zeros((n + 1, 64), dtype=np.float32)
+        for i in range(1, n + 2):
+            dt = base_dt + timedelta(hours=i)
+            v = _unit_vec(2000 + i, 64)
+            if i % 11 == 0 or i == n + 1:
+                v = (0.6 * q_vec + 0.4 * v).astype(np.float32)
+                v /= np.linalg.norm(v)
+            vecs[i - 1] = v
+            turns.append(
+                {
+                    "tid": i,
+                    "session": f"s{(i - 1) // 10 + 1}",
+                    "timestamp": dt.isoformat(),
+                    "user": f"Atlas budget update item {i} secret marker SEC{i:05d}.",
+                    "assistant": f"Confirmed Atlas item {i} marker ASST{i:05d}.",
+                }
+            )
+        now_str = (base_dt + timedelta(hours=n + 5)).isoformat()
+        fresh = scorer.build_domain_index(turns[:-1], vecs[:n])
+        reused = scorer.build_domain_index(turns, vecs[: n + 1])
+
+        expected = scorer.score_query(
+            mp_index=fresh, query=query, q_vec=q_vec, now_str=now_str, top_k=18
+        )
+        # Warm cache on N+1, then revoke the (N+1)-th turn in place
+        _ = scorer.score_query(
+            mp_index=reused, query=query, q_vec=q_vec, now_str=now_str, top_k=18
+        )
+        reused.turns[-1]["authorized"] = False
+        actual = scorer.score_query(
+            mp_index=reused, query=query, q_vec=q_vec, now_str=now_str, top_k=18
+        )
+        assert f"t{n + 1}" not in actual
+        assert reused.mp_index.count_eligible(now_str) == n
+        assert actual == expected
+
+
+def test_n3_product_branch_revocation_and_live_auth_300_800_byte_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N3: In `_run_steno_v3_branch` (`search.py`) and `score_evidence_with_r4`, revoking item N+1 via
+    `revoked_ids` or `live_auth_checker` at the 300/301 and 800/801 boundaries must yield:
+      1) identical reranker scores (zero width/stat perturbation),
+      2) byte-identical final rendered packet vs an evidence_map that never contained item N+1,
+      3) preserved L0 audit record (`l0_rejected`) and zero leaked markers."""
+    import asyncio
+    from time import monotonic
+    from reme.twinwake.search import _run_steno_v3_branch
+
+    _clear_ga_env(monkeypatch)
+    monkeypatch.setenv(ENV_GA_ENABLED, "1")
+    query = "What is the Atlas Q2 budget plan?"
+
+    async def _run_branch_once(ev_map, q_vec, now, *, revoked_ids=(), live_auth_checker=None):
+        async def _embed(_q):
+            return q_vec
+
+        response = SimpleNamespace(metadata={}, answer="")
+        step = SimpleNamespace(
+            file_store=SimpleNamespace(_get_query_embedding=_embed, _mutation_generation=0),
+            context=SimpleNamespace(response=response, revoked_ids=list(revoked_ids)),
+            logger=SimpleNamespace(info=lambda *a: None, warning=lambda *a: None),
+        )
+        settings = SimpleNamespace(visibility=None, live_auth_checker=live_auth_checker)
+        await _run_steno_v3_branch(
+            step=step,
+            query=query,
+            search_filter=None,
+            limit=18,
+            min_score=0.0,
+            tool_context_id=None,
+            settings=settings,
+            now=now,
+            evidence=ev_map,
+            vector=[],
+            keyword=[],
+            fused=[],
+            scored={},
+            eligible=[],
+            cap=18,
+            candidate_ids=[],
+            card=None,
+            details=None,
+            hybrid=False,
+            daily_dir="daily",
+            seen_ids=set(),
+            request_id="n3_boundary_test",
+            prepare_ms=0.0,
+            total_start=monotonic(),
+            snapshot_meta={"neighbor_ids": {}, "snapshot_cache_hit": False, "bm25_rebuilt": False},
+        )
+        return response
+
+    def _run_sync(coro):
+        async def _inline_to_thread(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        orig_to_thread = asyncio.to_thread
+        asyncio.to_thread = _inline_to_thread
+        try:
+            coro.send(None)
+        except StopIteration as stop:
+            return stop.value
+        finally:
+            asyncio.to_thread = orig_to_thread
+        raise AssertionError("unexpected external await")
+
+    for n in (300, 800):
+        ev_full, q_vec, now = _make_evidence_map(n=n + 1, dim=1024 if is_torch_available() else 64)
+        # Attach model_dump on chunks as expected by search.py
+        for cid, ev in ev_full.items():
+            ev.chunk.model_dump = lambda **kw: {"id": cid}
+        revoked_key = f"c{n + 1}"
+        # Inject unmistakable unique markers into the revoked item
+        ev_full[revoked_key].body = f"Atlas Q2 secret marker REV_USER_{n + 1}"
+        ev_full[revoked_key].source["utterances"] = [
+            {"speaker": "user", "text": f"Atlas Q2 secret marker REV_USER_{n + 1}"},
+            {"speaker": "assistant", "text": f"Confirmed REV_ASST_{n + 1}"},
+        ]
+        ev_clean = {k: v for k, v in ev_full.items() if k != revoked_key}
+
+        # 1) Direct score_evidence_with_r4 invariance
+        sc_clean, _ = score_evidence_with_r4(
+            evidence_map=ev_clean, query=query, q_vec=q_vec, now=now, top_k=18
+        )
+        sc_flag, _ = score_evidence_with_r4(
+            evidence_map=ev_full, query=query, q_vec=q_vec, now=now, top_k=18,
+            revoked_ids=[revoked_key],
+        )
+        sc_live, _ = score_evidence_with_r4(
+            evidence_map=ev_full, query=query, q_vec=q_vec, now=now, top_k=18,
+            live_auth_checker=lambda cid, path, ver, rk=revoked_key: cid != rk,
+        )
+        assert revoked_key not in sc_flag and revoked_key not in sc_live
+        assert sc_flag == sc_clean
+        assert sc_live == sc_clean
+
+        # 2) Full `_run_steno_v3_branch` byte-identical packet invariance
+        res_clean = _run_sync(_run_branch_once(ev_clean, q_vec, now))
+        res_flag = _run_sync(_run_branch_once(ev_full, q_vec, now, revoked_ids=[revoked_key]))
+        res_live = _run_sync(
+            _run_branch_once(
+                ev_full,
+                q_vec,
+                now,
+                live_auth_checker=lambda cid, path, ver, rk=revoked_key: cid != rk,
+            )
+        )
+        assert res_flag.answer == res_clean.answer
+        assert res_live.answer == res_clean.answer
+        assert f"REV_USER_{n + 1}" not in res_flag.answer and f"REV_ASST_{n + 1}" not in res_flag.answer
+        assert f"REV_USER_{n + 1}" not in res_live.answer and f"REV_ASST_{n + 1}" not in res_live.answer
+        assert revoked_key in res_flag.metadata["runtime_trace"]["l0_rejected"]
+        assert revoked_key in res_live.metadata["runtime_trace"]["l0_rejected"]
+        assert res_flag.metadata["runtime_trace"]["l0_admitted"] == n
+        assert res_live.metadata["runtime_trace"]["l0_admitted"] == n
+
+
+# ---------------------------------------------------------------------------
+# 10. N2 Shared Query Cache Bit-Exactness & N1 Monotonic Post-S2 Refill
+# ---------------------------------------------------------------------------
+
+
+def test_n2_query_feature_cache_bit_exact_equivalence() -> None:
+    """N2: Cached `QueryFeatureCache` evaluation must be bit-identical to uncached evaluation."""
+    if not is_torch_available():
+        pytest.skip("torch not installed")
+    ev_map, q_vec, now = _make_evidence_map(n=36, dim=1024)
+    query = "What is the Atlas Q2 budget plan? Previously it was changed."
+    d2 = D2H2Scorer()
+    old_p, new_p = d2._build_dual_pools(ev_map, query, q_vec, now)
+
+    tr_cached: dict = {}
+    sc_cached = d2.score_evidence_map(
+        evidence_map=ev_map, query=query, q_vec=q_vec, now=now,
+        old_pool=old_p, new_pool=new_p, top_k=18, trace=tr_cached,
+    )
+
+    orig_extract = d2._extract_pool
+    try:
+        d2._extract_pool = lambda pair, em, q, qv, nw, wide, *, cache=None: orig_extract(
+            pair, em, q, qv, nw, wide, cache=None
+        )
+        tr_uncached: dict = {}
+        sc_uncached = d2.score_evidence_map(
+            evidence_map=ev_map, query=query, q_vec=q_vec, now=now,
+            old_pool=old_p, new_pool=new_p, top_k=18, trace=tr_uncached,
+        )
+    finally:
+        d2._extract_pool = orig_extract
+
+    diff = float(np.max(np.abs(np.asarray(tr_cached["raw"]) - np.asarray(tr_uncached["raw"]))))
+    assert diff == 0.0
+    assert sc_cached == sc_uncached

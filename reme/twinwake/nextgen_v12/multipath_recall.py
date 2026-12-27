@@ -2140,6 +2140,18 @@ class MultiPathRecallIndexClean:
             from_cache_hit=from_cache_hit,
         )
 
+    def count_eligible(self, now_str: str, elig_indices: Sequence[int] | None = None) -> int:
+        """Return exact L0-eligible turn count at `now_str` (strictly post-auth/post-clock)."""
+        if not isinstance(now_str, str):
+            raise TypeError(f"[Contract] now_str must be a UTC ISO-8601 str, got {type(now_str).__name__}")
+        if parse_exact_utc_ns(now_str) is None:
+            raise ValueError(f"[Contract] Invalid UTC ISO-8601 now_str: {now_str!r}")
+        if not self._is_snapshot:
+            _validate_turns_sequence(self._raw_turns)
+        elig_clean = list(range(self.n_docs)) if elig_indices is None else self._normalize_elig(elig_indices)
+        elig_verified, _now_ns, _state_sig = self._verify_elig_for_now(elig_clean, now_str)
+        return len(elig_verified)
+
     def retrieve(
         self,
         query: Any,
@@ -2180,15 +2192,7 @@ class MultiPathRecallIndexClean:
         if not self._is_snapshot:
             _validate_turns_sequence(self._raw_turns)
 
-        if cfg is None:
-            if is_p0b1_enabled():
-                n_est = len(elig_indices) if elig_indices is not None else self.n_docs
-                eff_cfg = MultiPathConfigClean.for_pool(adaptive_pool_size(n_est))
-            else:
-                eff_cfg = MultiPathConfigClean()
-        else:
-            eff_cfg = cfg
-        if eff_cfg.max_pool <= 0:
+        if cfg is not None and cfg.max_pool <= 0:
             return MultiPathResult(
                 (),
                 (),
@@ -2209,7 +2213,14 @@ class MultiPathRecallIndexClean:
             elig_clean = self._normalize_elig(elig_indices)
 
         elig_verified, now_ns, state_sig = self._verify_elig_for_now(elig_clean, now_str)
-        if not elig_verified:
+        if cfg is None:
+            if is_p0b1_enabled():
+                eff_cfg = MultiPathConfigClean.for_pool(adaptive_pool_size(len(elig_verified)))
+            else:
+                eff_cfg = MultiPathConfigClean()
+        else:
+            eff_cfg = cfg
+        if eff_cfg.max_pool <= 0 or not elig_verified:
             return MultiPathResult(
                 (),
                 (),

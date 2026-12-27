@@ -25,6 +25,7 @@ from .features import (
     REGULAR,
     ROLE_INDEX,
     Pool,
+    QueryFeatureCache,
     _RANK_IDX,
     _REAL_INDICES,
     linked_inputs,
@@ -245,18 +246,20 @@ def capture(
     query: str,
     q_vec: Any,
     now: datetime,
+    *,
+    cache: QueryFeatureCache | None = None,
 ):
     torch, _nn = _import_torch()
     with torch.no_grad():
         dense = pool.vectors is not None and q_vec is not None and len(q_vec) == EMBED_DIM
-        x = torch.from_numpy(pool.inputs(query, evidence_map, q_vec if dense else None))[None]
+        x = torch.from_numpy(pool.inputs(query, evidence_map, q_vec if dense else None, cache=cache))[None]
         prior = net.prior(x)
         if not dense:
             return prior, None
         docs = np.asarray(pool.vectors[[int(c["tid"]) - 1 for c in pool.candidates]], dtype=np.float32)
         q = np.array(q_vec, dtype=np.float32)
         raw = prior + 0.34 * net.pair(torch.from_numpy(q)[None], torch.from_numpy(docs)[None], x, prior)
-        local, edges, mask, _ = linked_inputs(pool, evidence_map, query, q_vec, now)
+        local, edges, mask, _ = linked_inputs(pool, evidence_map, query, q_vec, now, cache=cache)
         f = torch.cat([x[..., _RANK_IDX], torch.from_numpy(local)[None]], -1)
         link, role, single = head(f, torch.from_numpy(edges)[None], torch.from_numpy(mask)[None])
         delta = adjustments(link, role, single, 1)
@@ -270,7 +273,7 @@ def capture(
             [
                 x[..., _REAL_INDICES],
                 x[..., len(REGULAR) :],
-                torch.from_numpy(term_features(pool, query))[None],
+                torch.from_numpy(term_features(pool, query, cache=cache))[None],
                 extra,
             ],
             dim=-1,
