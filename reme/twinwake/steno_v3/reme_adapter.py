@@ -115,10 +115,10 @@ def score_evidence_with_r4(
     top_k: int = 12,
     env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Score visible `Evidence` map with bundled R4 GBDT reranker if enabled.
+    """Score visible `Evidence` map with bundled R5 D2_H2 (when opted in) or R4 GBDT reranker.
 
     Returns `(scores_by_chunk_id, r4_meta)` where `r4_meta` has keys:
-    `r4_reranker_active`, `r4_model_version`, `r4_scored_count`.
+    `r4_reranker_active`, `r4_model_version`, `r4_scored_count` (and `r5_d2_active` when D2_H2 runs).
     """
     if not is_steno_v3_r4_enabled(env):
         return {}, {
@@ -126,7 +126,14 @@ def score_evidence_with_r4(
             "r4_model_version": "disabled",
             "r4_scored_count": 0,
         }
-    from .debiased_reranker import get_default_r4_scorer
+    from .debiased_reranker import (
+        _can_use_r5_d2,
+        get_default_d2_h2_scorer,
+        get_default_r4_scorer,
+        is_downstream_v2_enabled,
+        is_r5_d2_enabled,
+        latest_authorized_evidence_id,
+    )
 
     if not evidence_map or not isinstance(query, str) or not query.strip():
         scorer = get_default_r4_scorer()
@@ -135,6 +142,33 @@ def score_evidence_with_r4(
             "r4_model_version": scorer.model_version,
             "r4_scored_count": 0,
         }
+
+    if is_r5_d2_enabled(env) and _can_use_r5_d2(evidence_map, q_vec):
+        try:
+            d2_scorer = get_default_d2_h2_scorer()
+            last_id = (
+                latest_authorized_evidence_id(evidence_map)
+                if is_downstream_v2_enabled(env)
+                else None
+            )
+            scores = d2_scorer.score_evidence_map(
+                evidence_map=evidence_map,
+                query=query,
+                q_vec=q_vec,
+                now=now,
+                top_k=top_k,
+                correction_protect=True,
+                preserve_last_id=last_id,
+            )
+            return scores, {
+                "r4_reranker_active": bool(scores),
+                "r4_model_version": d2_scorer.model_version,
+                "r4_scored_count": len(scores),
+                "r5_d2_active": True,
+            }
+        except Exception:
+            pass
+
     scorer = get_default_r4_scorer()
     scores = scorer.score_evidence_map(
         evidence_map=evidence_map,
@@ -143,6 +177,7 @@ def score_evidence_with_r4(
         now=now,
         top_k=top_k,
         correction_protect=True,
+        use_r5_d2=False,
     )
     return scores, {
         "r4_reranker_active": bool(scores),

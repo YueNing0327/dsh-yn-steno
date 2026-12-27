@@ -17,6 +17,7 @@ from ..rb_v10_distill_bala.bala_packer import render_kept_spans, verify_substrin
 from . import l1_channels, l3_arbiter, l4_renderer
 from .contracts import (
     TOTAL_BUDGET,
+    AdjudicationPlan,
     AuthorizedRecord,
     AuthorizedView,
     ChannelKind,
@@ -430,3 +431,95 @@ def refill(
             return root not in roots and checker is not None and checker(root, path, version)
 
         return _render(replace(view, live_auth_checker=allowed), base, base.plan)
+
+
+def _drop_from_overrides(overrides: Mapping[str, str], victim_id: str) -> Mapping[str, str]:
+    new_dict = {k: v for k, v in overrides.items() if k != victim_id}
+    if isinstance(overrides, DisplayOverrides):
+        new_compact = overrides.compact_ids - {victim_id}
+        new_ts = {k: v for k, v in overrides.ts_overrides.items() if k != victim_id}
+        return DisplayOverrides(new_dict, new_compact, new_ts)
+    return new_dict
+
+
+def apply_s1_v2_post_refill(
+    view: AuthorizedView,
+    rec: RenderReceipt,
+    adj: AdjudicationPlan,
+) -> RenderReceipt:
+    """S1_v2 fail-safe post-balanced_refill floor for the latest L0-authorized turn (`last-1`).
+
+    Runs strictly AFTER `balanced_refill.refill` (so `balanced_refill`'s frontier `cutoff`
+    is never perturbed by `last-1`) and BEFORE `rc1_postpack.apply_rc1_postpack`.
+    Never evicts Top-`max_primary` (dedup18) or multi-query `_mq_head_tier` items; fails closed.
+    """
+    if not rec.commit_ok or rec.commit_reject_reason or not rec.text:
+        return rec
+    last_item = adj.ranking_notes.get("_s1_v2_last_item") if isinstance(adj.ranking_notes, Mapping) else None
+    if last_item is None or len(adj.primary_items) <= view.profile.max_primary:
+        return rec
+
+    plan = rec.plan
+    all_packed = (
+        *plan.p1_primary,
+        *plan.p1_anchored,
+        *plan.p2_verbatim,
+        *plan.p2_events,
+        *plan.p2_broad,
+        *plan.p3_neighbors,
+        *plan.p3_recent,
+    )
+    if any(it.span.root_id == last_item.span.root_id for it in all_packed):
+        return rec
+
+    budget = int(view.profile.total_budget)
+
+    def _try_commit(
+        cand_p1: tuple[EvidenceItem, ...],
+        cand_ovr: Mapping[str, str],
+        cand_drop: dict[str, str],
+    ) -> RenderReceipt | None:
+        draft = replace(plan, p1_primary=cand_p1, text_overrides=cand_ovr, dropped_reasons=cand_drop)
+        out = l4_renderer.commit_and_render(
+            view,
+            draft,
+            l1_counts=rec.trace.l1_channel_counts,
+            l2_primary_ids=rec.trace.l2_primary_ids,
+            l2_dropped=rec.trace.l2_dropped,
+            elapsed_ms=rec.trace.elapsed_ms,
+        )
+        contract_ok = (not view.profile.include_contract) or (out.text.count("【作答契约】") == 1)
+        if out.commit_ok and not out.commit_reject_reason and out.final_tokens <= budget and contract_ok:
+            return out
+        return None
+
+    cand_p1 = list(plan.p1_primary)
+    cand_ovr: Mapping[str, str] = plan.text_overrides
+    cand_drop = dict(plan.dropped_reasons)
+    cand_drop.pop(last_item.item_id, None)
+
+    # Attempt 0: append into spare post-refill slack (0 evictions)
+    out0 = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+    if out0 is not None:
+        return out0
+
+    # Attempt 1..3: swap lowest-rank UNPROTECTED tail items (strictly index >= max_primary & not _mq_head_tier)
+    min_protected = int(view.profile.max_primary)
+    evicted = 0
+    while evicted < 3 and len(cand_p1) > min_protected:
+        victim_idx = None
+        for idx in range(len(cand_p1) - 1, min_protected - 1, -1):
+            if not cand_p1[idx].metadata.get("_mq_head_tier"):
+                victim_idx = idx
+                break
+        if victim_idx is None:
+            break
+        victim = cand_p1.pop(victim_idx)
+        cand_ovr = _drop_from_overrides(cand_ovr, victim.item_id)
+        cand_drop[victim.item_id] = "s1_recency_floor_evicted"
+        evicted += 1
+        out_k = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+        if out_k is not None:
+            return out_k
+
+    return rec

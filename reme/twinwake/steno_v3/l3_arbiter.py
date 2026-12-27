@@ -29,6 +29,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 
+from ..nextgen_v12._p0b1_tracks import is_downstream_v2_enabled
 from .contracts import (
     MAX_SUPPLEMENT_FLOOR,
     AdjudicationPlan,
@@ -39,7 +40,16 @@ from .contracts import (
     PackingPlan,
 )
 from .l1_channels import bilingual_tokens
-from .l4_renderer import ANTI_FABRICATION_CONTRACT, _format_item_block, count_tokens, dry_run_tokens, strip_inline_dates
+from .l4_renderer import (
+    ANTI_FABRICATION_CONTRACT,
+    _POLAR_VERIFY_Q_RE,
+    _detect_self_contradictions,
+    _format_item_block,
+    count_tokens,
+    dry_run_tokens,
+    render_draft,
+    strip_inline_dates,
+)
 
 if TYPE_CHECKING:
     from ..rb_v10_distill_bala.sentence_split import SentenceSpan
@@ -510,7 +520,7 @@ def _register_packed(
             packed_user_texts.add(u_clean)
 
 
-def arbitrate_and_pack(
+def _arbitrate_and_pack_once(
     view: AuthorizedView,
     adj: AdjudicationPlan,
     *,
@@ -1050,3 +1060,73 @@ def arbitrate_and_pack(
         dropped_reasons=dropped,
         ledger=ledger,
     )
+
+
+def arbitrate_and_pack(
+    view: AuthorizedView,
+    adj: AdjudicationPlan,
+    *,
+    pruner: Pruner | None = None,
+    observer: CompressionObserver | None = None,
+) -> PackingPlan:
+    """Pack once, with opt-in S3_preframe polar conflict-frame budget reservation under downstream_v2."""
+    if not is_downstream_v2_enabled() or not _POLAR_VERIFY_Q_RE.search(view.query or ""):
+        return _arbitrate_and_pack_once(view, adj, pruner=pruner, observer=observer)
+
+    pending_obs: list[tuple[EvidenceItem, CompressionObservation]] = []
+    rec_obs = (lambda it, obs: pending_obs.append((it, obs))) if observer is not None else None
+    plan = _arbitrate_and_pack_once(view, adj, pruner=pruner, observer=rec_obs)
+
+    cpairs = _detect_self_contradictions(plan.p1_primary, view.query) if plan.p1_primary else []
+    if cpairs:
+        with_text, _ = render_draft(
+            p1_primary=plan.p1_primary,
+            p1_anchored=plan.p1_anchored,
+            p2_verbatim=plan.p2_verbatim,
+            p2_date_clues=plan.p2_date_clues,
+            p2_events=plan.p2_events,
+            p2_broad=plan.p2_broad,
+            p3_neighbors=plan.p3_neighbors,
+            p3_recent=plan.p3_recent,
+            text_overrides=plan.text_overrides,
+            include_contract=view.profile.include_contract,
+            contradiction_pairs=cpairs,
+        )
+        with_tok = count_tokens(with_text)
+        orig_budget = int(view.profile.total_budget)
+        if with_tok > orig_budget:
+            frame_overhead = max(0, with_tok - plan.ledger.final_tokens)
+            reserved_budget = orig_budget - frame_overhead - 2
+            if reserved_budget >= 1500:
+                retry_obs: list[tuple[EvidenceItem, CompressionObservation]] = []
+                retry_rec = (lambda it, obs: retry_obs.append((it, obs))) if observer is not None else None
+                reserved_view = replace(view, profile=replace(view.profile, total_budget=reserved_budget))
+                retry_plan = _arbitrate_and_pack_once(reserved_view, adj, pruner=pruner, observer=retry_rec)
+                retry_cpairs = (
+                    _detect_self_contradictions(retry_plan.p1_primary, view.query)
+                    if retry_plan.p1_primary
+                    else []
+                )
+                if retry_cpairs:
+                    chk_text, _ = render_draft(
+                        p1_primary=retry_plan.p1_primary,
+                        p1_anchored=retry_plan.p1_anchored,
+                        p2_verbatim=retry_plan.p2_verbatim,
+                        p2_date_clues=retry_plan.p2_date_clues,
+                        p2_events=retry_plan.p2_events,
+                        p2_broad=retry_plan.p2_broad,
+                        p3_neighbors=retry_plan.p3_neighbors,
+                        p3_recent=retry_plan.p3_recent,
+                        text_overrides=retry_plan.text_overrides,
+                        include_contract=view.profile.include_contract,
+                        contradiction_pairs=retry_cpairs,
+                    )
+                    if count_tokens(chk_text) <= orig_budget:
+                        fixed_ledger = replace(retry_plan.ledger, total_budget=orig_budget)
+                        plan = replace(retry_plan, ledger=fixed_ledger)
+                        pending_obs = retry_obs
+
+    if observer is not None:
+        for it, obs in pending_obs:
+            observer(it, obs)
+    return plan

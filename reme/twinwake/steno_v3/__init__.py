@@ -12,6 +12,14 @@ Core principles:
 """
 from __future__ import annotations
 
+from ..nextgen_v12._p0b1_tracks import (
+    ENV_DOWNSTREAM_V2,
+    ENV_GA_ENABLED,
+    ENV_R5_D2_ENABLED,
+    is_downstream_v2_enabled,
+    is_ga_enabled,
+    is_r5_d2_enabled,
+)
 from .contracts import (
     DEFAULT_SUPPLEMENT_FLOOR,
     TOTAL_BUDGET,
@@ -51,6 +59,13 @@ from .multiview_sidecar import (
     verify_sidecar_zero_plaintext_schema,
 )
 from .pipeline import StenoV3Pipeline, run_steno_v3, run_steno_v3_multi
+from .r5_d2 import (
+    EXPECTED_WEIGHT_SHA256 as R5_D2_WEIGHT_SHA256,
+    D2H2Scorer,
+    get_default_d2_h2_scorer,
+    is_r5_d2_available,
+    verify_weights_dir as verify_r5_d2_weights,
+)
 from .reme_adapter import (
     ENV_STENO_V3,
     ENV_STENO_V3_PRIMARY_TOP_K_FLOOR,
@@ -69,10 +84,21 @@ from .reme_adapter import (
 __all__ = [
     "TOTAL_BUDGET",
     "DEFAULT_SUPPLEMENT_FLOOR",
+    "ENV_DOWNSTREAM_V2",
+    "ENV_GA_ENABLED",
+    "ENV_R5_D2_ENABLED",
     "ENV_STENO_V3",
     "ENV_STENO_V3_R4",
     "ENV_STENO_V3_PRIMARY_WEIGHT",
     "ENV_STENO_V3_PRIMARY_TOP_K_FLOOR",
+    "R5_D2_WEIGHT_SHA256",
+    "D2H2Scorer",
+    "get_default_d2_h2_scorer",
+    "is_downstream_v2_enabled",
+    "is_ga_enabled",
+    "is_r5_d2_available",
+    "is_r5_d2_enabled",
+    "verify_r5_d2_weights",
     "ChannelKind",
     "SpanRef",
     "EvidenceItem",

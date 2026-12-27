@@ -20,14 +20,45 @@ from __future__ import annotations
 
 import array
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 from functools import lru_cache
 import hashlib
 import math
 import numbers
+import os
 import re
 from types import MappingProxyType
 from typing import Any, Sequence
+
+_STENO_35_ENV_OVERRIDE: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "_STENO_35_ENV_OVERRIDE", default=None
+)
+
+
+def _resolve_steno_35_env(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    if env is not None:
+        return env
+    ov = _STENO_35_ENV_OVERRIDE.get()
+    if ov is None:
+        return os.environ
+    merged = dict(os.environ)
+    merged.update(ov)
+    return merged
+
+
+@contextmanager
+def steno_35_mode_override(overrides: Mapping[str, str]):
+    """Thread/async-safe scoped override for STENO_35_* flags (never mutates os.environ)."""
+    cur = _STENO_35_ENV_OVERRIDE.get()
+    merged = dict(cur) if cur is not None else {}
+    merged.update(overrides)
+    token = _STENO_35_ENV_OVERRIDE.set(merged)
+    try:
+        yield
+    finally:
+        _STENO_35_ENV_OVERRIDE.reset(token)
 
 try:
     import numpy as np  # type: ignore[import-not-found]
@@ -758,20 +789,21 @@ def _dual_window_assistant(text: str, head_cap: int = 900, tail_cap: int = 600) 
 def _is_fix4_lex_graph_enabled() -> bool:
     """Return True when Fix 4 lexical/graph hygiene is enabled.
 
-    Default is False (v3.4.1 / frozen R4 parity). When STENO_35_FRONTIER_ENABLED=1 or
-    STENO_35_RC2_ENABLED=1, defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly
-    overridden (e.g. '0').
+    Default is False (v3.4.1 / frozen R4 parity). When STENO_35_FRONTIER_ENABLED=1,
+    STENO_35_RC2_ENABLED=1, or STENO_35_GA_ENABLED=1 (unless RC2 is explicitly disabled),
+    defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly overridden (e.g. '0').
     """
-    import os
-
-    raw_opt = os.environ.get("STENO_35_FIX4_LEX_GRAPH")
-    if raw_opt is not None and raw_opt.strip() != "":
-        return raw_opt.strip().lower() in ("1", "true", "on", "yes")
+    src = _resolve_steno_35_env()
     truthy = ("1", "true", "on", "yes")
-    return (
-        os.environ.get("STENO_35_RC2_ENABLED", "0").strip().lower() in truthy
-        or os.environ.get("STENO_35_FRONTIER_ENABLED", "0").strip().lower() in truthy
-    )
+    raw_opt = src.get("STENO_35_FIX4_LEX_GRAPH")
+    if raw_opt is not None and str(raw_opt).strip() != "":
+        return str(raw_opt).strip().lower() in truthy
+    raw_rc2 = src.get("STENO_35_RC2_ENABLED")
+    if raw_rc2 is not None and str(raw_rc2).strip() != "":
+        rc2_on = str(raw_rc2).strip().lower() in truthy
+    else:
+        rc2_on = str(src.get("STENO_35_GA_ENABLED", "0")).strip().lower() in truthy
+    return rc2_on or str(src.get("STENO_35_FRONTIER_ENABLED", "0")).strip().lower() in truthy
 
 
 def tokenize_lexical(text: Any) -> list[str]:

@@ -41,12 +41,17 @@ from ._recall_utils import (
     _extract_turn_entities,
     _py_dot,
     _py_unit_vec,
+    _resolve_steno_35_env,
     _safe_str,
     np,
     parse_exact_utc_ns,
+    steno_35_mode_override,
     tokenize_lexical,
 )
 
+ENV_GA_ENABLED = "STENO_35_GA_ENABLED"
+ENV_R5_D2_ENABLED = "STENO_35_R5_D2_ENABLED"
+ENV_DOWNSTREAM_V2 = "STENO_35_DOWNSTREAM_V2"
 ENV_P0B1_ENABLED = "STENO_35_P0B1_ENABLED"
 ENV_R4_GUARD = "STENO_35_R4_GUARD"
 ENV_FIX4_LEX_GRAPH = "STENO_35_FIX4_LEX_GRAPH"
@@ -76,16 +81,47 @@ DEFAULT_TRACK4_QUOTA_240 = 14
 DEFAULT_FRONTIER_RECENCY_K = 2
 
 
-def is_rc2_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when Steno 3.5.0-recall-rc2 (R1-R5 / A8_RC2_FULL) is enabled (default False)."""
-    src = os.environ if env is None else env
-    raw = str(src.get(ENV_RC2_ENABLED, "0")).strip().lower()
+def is_ga_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the unified Steno 3.5.0 GA stack (RC2 + D2_H2 + S123a_v2_pr) is enabled (default False)."""
+    src = _resolve_steno_35_env(env)
+    raw = str(src.get(ENV_GA_ENABLED, "0")).strip().lower()
     return raw in _TRUTHY
+
+
+def is_r5_d2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when R5 D2_H2 (205-d) reranker is enabled via STENO_35_R5_D2_ENABLED or STENO_35_GA_ENABLED."""
+    src = _resolve_steno_35_env(env)
+    raw = src.get(ENV_R5_D2_ENABLED)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in _TRUTHY
+    return is_ga_enabled(src)
+
+
+def is_downstream_v2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when S123a_v2_pr downstream fixes are enabled via STENO_35_DOWNSTREAM_V2 or STENO_35_GA_ENABLED."""
+    src = _resolve_steno_35_env(env)
+    raw = src.get(ENV_DOWNSTREAM_V2)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in _TRUTHY
+    return is_ga_enabled(src)
+
+
+def is_rc2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when Steno 3.5.0-recall-rc2 (R1-R5 / A8_RC2_FULL) is enabled (default False).
+
+    Enabled when STENO_35_RC2_ENABLED=1 or implied by STENO_35_GA_ENABLED=1 (unless
+    STENO_35_RC2_ENABLED is explicitly set to a falsy value).
+    """
+    src = _resolve_steno_35_env(env)
+    raw = src.get(ENV_RC2_ENABLED)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in _TRUTHY
+    return is_ga_enabled(src)
 
 
 def is_frontier_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when Frontier (M1-M5) is explicitly enabled or implied by STENO_35_RC2_ENABLED=1."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     if is_rc2_enabled(src):
         return True
     raw = str(src.get(ENV_FRONTIER_ENABLED, "0")).strip().lower()
@@ -94,20 +130,20 @@ def is_frontier_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 def get_mv_sidecar_path(env: Mapping[str, str] | None = None) -> str:
     """Return configured P0-B2 v2 multi-view SQLite sidecar path, or empty string when disabled."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     return str(src.get(ENV_MV_SIDECAR_PATH, "") or "").strip()
 
 
 def is_mv_seg_boost_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when opt-in `mv_seg_top2` sidecar nomination boost is enabled (default False)."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     raw = str(src.get(ENV_MV_SEG_BOOST, "0")).strip().lower()
     return raw in _TRUTHY
 
 
 def is_p0b1_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when P0-B1 is explicitly enabled or implied by STENO_35_FRONTIER_ENABLED=1 (default False)."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     if is_frontier_enabled(src):
         return True
     raw = str(src.get(ENV_P0B1_ENABLED, "0")).strip().lower()
@@ -116,7 +152,7 @@ def is_p0b1_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 def is_r4_guard_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when opt-in Arm 4a R4 Zero-Drift Guardrails are enabled (default False)."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     raw = str(src.get(ENV_R4_GUARD, "0")).strip().lower()
     return raw in _TRUTHY
 
@@ -127,7 +163,7 @@ def is_fix4_lex_graph_enabled(env: Mapping[str, str] | None = None) -> bool:
     Default is False (exact v3.4.1 / frozen R4 parity). When STENO_35_FRONTIER_ENABLED=1,
     defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly overridden (e.g. '0').
     """
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     raw_opt = src.get(ENV_FIX4_LEX_GRAPH)
     if raw_opt is not None and str(raw_opt).strip() != "":
         return str(raw_opt).strip().lower() in _TRUTHY
@@ -136,7 +172,7 @@ def is_fix4_lex_graph_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 def get_track4_quota_240(env: Mapping[str, str] | None = None) -> int:
     """Resolve `@240` Track 4 temporal-forward quota (default 14, clamped to [0, 32])."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     raw = src.get(ENV_TRACK4_QUOTA_240)
     if raw is None or not str(raw).strip():
         return DEFAULT_TRACK4_QUOTA_240
@@ -148,7 +184,7 @@ def get_track4_quota_240(env: Mapping[str, str] | None = None) -> int:
 
 def get_frontier_recency_k(env: Mapping[str, str] | None = None) -> int:
     """Resolve Frontier M4 working-memory recency tail count K (default 2, clamped to [0, 16])."""
-    src = os.environ if env is None else env
+    src = _resolve_steno_35_env(env)
     raw = src.get(ENV_FRONTIER_RECENCY_K)
     if raw is None or not str(raw).strip():
         return DEFAULT_FRONTIER_RECENCY_K

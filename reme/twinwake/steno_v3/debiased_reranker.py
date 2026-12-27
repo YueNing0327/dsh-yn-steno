@@ -9,6 +9,7 @@ Clean separation of concerns:
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,9 +24,26 @@ from reme.twinwake.nextgen_v12.joint_reranker import (
     build_reranker_candidates,
     extract_joint_pool_features,
 )
-from reme.twinwake.nextgen_v12._p0b1_tracks import adaptive_pool_size, is_p0b1_enabled
+from reme.twinwake.nextgen_v12._p0b1_tracks import (
+    ENV_DOWNSTREAM_V2,
+    ENV_GA_ENABLED,
+    ENV_R5_D2_ENABLED,
+    adaptive_pool_size,
+    is_downstream_v2_enabled,
+    is_ga_enabled,
+    is_p0b1_enabled,
+    is_r5_d2_enabled,
+)
 from reme.twinwake.nextgen_v12.multipath_recall import MultiPathConfig, MultiPathRecallIndex
 from reme.twinwake.nextgen_v12 import v12_bridge
+from .r5_d2.features import (
+    EMBED_DIM as R5_D2_EMBED_DIM,
+    latest_authorized_evidence_id,
+    protect_latest_authorized_in_handoff,
+)
+from .r5_d2.weights import is_r5_d2_available
+
+_LOG = logging.getLogger(__name__)
 
 _WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DEFAULT_R4_PROD_PATH = _WEIGHTS_DIR / "reranker_tree_v12_r4_strict_negmono_prod.json"
@@ -55,6 +73,35 @@ def get_default_r4_scorer(model_path: str | Path | None = None) -> "DebiasedV12S
             scorer = DebiasedV12Scorer(resolved)
             _SCORER_CACHE[resolved] = scorer
         return scorer
+
+
+def get_default_d2_h2_scorer(weights_dir: str | Path | None = None):
+    """Return a process-wide cached pure-PyTorch `D2H2Scorer` (lazy torch import)."""
+    from .r5_d2.scorer import get_default_d2_h2_scorer as _get_d2
+
+    return _get_d2(weights_dir)
+
+
+def _can_use_r5_d2(evidence_map: Mapping[str, Any], q_vec: Any) -> bool:
+    """Return True iff torch+weights are available and query/evidence carry valid 1024-d dense vectors."""
+    if not is_r5_d2_available() or q_vec is None:
+        return False
+    try:
+        arr = np.asarray(q_vec, dtype=np.float64)
+        if arr.ndim != 1 or arr.shape[0] != R5_D2_EMBED_DIM or not bool(np.all(np.isfinite(arr))):
+            return False
+    except Exception:
+        return False
+    for ev in evidence_map.values():
+        emb = getattr(getattr(ev, "chunk", None), "embedding", None)
+        if emb is None:
+            return False
+        try:
+            if len(emb) != R5_D2_EMBED_DIM:
+                return False
+        except TypeError:
+            return False
+    return True
 
 
 @dataclass
@@ -205,16 +252,39 @@ class DebiasedV12Scorer:
         now: datetime | None = None,
         top_k: int = 12,
         correction_protect: bool = True,
+        use_r5_d2: bool | None = None,
     ) -> dict[str, float]:
-        """Score a ReMe visible `Evidence` mapping directly, returning `{chunk_id: r4_score}`.
+        """Score a ReMe visible `Evidence` mapping directly, returning `{chunk_id: score}`.
 
-        Reuses `v12_bridge._get_or_build_v12_snapshot` for strict UTC anchoring of undated `.md`
-        notes, safe dense-vector alignment (falling back cleanly to lexical/graph/temporal when
-        embeddings are absent), and process-wide snapshot LRU caching.
+        When `STENO_35_R5_D2_ENABLED=1` or `STENO_35_GA_ENABLED=1` (or `use_r5_d2=True`),
+        dispatches to the bundled pure-PyTorch `D2_H2` (205-d) reranker when PyTorch and
+        1024-d dense embeddings are available, gracefully falling back to R4 GBDT otherwise.
         """
         if not evidence_map or not isinstance(query, str) or not query.strip():
             return {}
         eff_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+
+        want_d2 = is_r5_d2_enabled() if use_r5_d2 is None else bool(use_r5_d2)
+        if want_d2 and _can_use_r5_d2(evidence_map, q_vec):
+            try:
+                d2_scorer = get_default_d2_h2_scorer()
+                last_id = (
+                    latest_authorized_evidence_id(evidence_map)
+                    if is_downstream_v2_enabled()
+                    else None
+                )
+                return d2_scorer.score_evidence_map(
+                    evidence_map=evidence_map,
+                    query=query,
+                    q_vec=q_vec,
+                    now=eff_now,
+                    top_k=top_k,
+                    correction_protect=correction_protect,
+                    preserve_last_id=last_id,
+                )
+            except Exception as exc:
+                _LOG.warning("R5 D2_H2 scoring unavailable (%s); falling back to R4 GBDT.", exc)
+
         snapshot, eff_q_vec, now_str, _cache_hit = v12_bridge._get_or_build_v12_snapshot(
             evidence_map,
             now=eff_now,
