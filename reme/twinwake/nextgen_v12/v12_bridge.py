@@ -237,8 +237,10 @@ def _compute_evidence_snapshot_key(
     *,
     now_utc: datetime,
     q_dim: int | None,
-) -> tuple[str, int | None, str]:
-    """Build a strict content+scope+vector+date fingerprint for visible `evidence`."""
+) -> tuple[str, int | None, str, bool, bool, bool]:
+    """Build a strict content+scope+vector+date+mode fingerprint for visible `evidence`."""
+    from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_frontier_enabled, is_p0b1_enabled
+
     h = blake2b(digest_size=24)
     h.update(f"{len(evidence)}|{q_dim}|".encode("ascii"))
     include_vecs = q_dim is not None
@@ -272,7 +274,14 @@ def _compute_evidence_snapshot_key(
         if include_vecs:
             chunk = getattr(entry, "chunk", None)
             _hash_embedding(h, getattr(chunk, "embedding", None))
-    return (h.hexdigest(), q_dim, now_utc.date().isoformat())
+    return (
+        h.hexdigest(),
+        q_dim,
+        now_utc.date().isoformat(),
+        is_p0b1_enabled(),
+        is_fix4_lex_graph_enabled(),
+        is_frontier_enabled(),
+    )
 
 
 def _extract_turn_texts(entry: Any) -> tuple[str, str]:

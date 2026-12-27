@@ -23,6 +23,7 @@ from reme.twinwake.nextgen_v12.joint_reranker import (
     build_reranker_candidates,
     extract_joint_pool_features,
 )
+from reme.twinwake.nextgen_v12._p0b1_tracks import adaptive_pool_size, is_p0b1_enabled
 from reme.twinwake.nextgen_v12.multipath_recall import MultiPathConfig, MultiPathRecallIndex
 from reme.twinwake.nextgen_v12 import v12_bridge
 
@@ -145,9 +146,11 @@ class DebiasedV12Scorer:
             turns = None
             turn_vecs = None
 
-        cfg_120 = MultiPathConfig.for_pool(120)
+        n_vis = len(getattr(idx_obj, "_raw_turns", ()))
+        pool_sz = adaptive_pool_size(n_vis) if is_p0b1_enabled() else 120
+        cfg_eff = MultiPathConfig.for_pool(pool_sz)
         q_list = np.asarray(q_vec, dtype=np.float64).tolist() if q_vec is not None else None
-        mp_res = idx_obj.retrieve(query, q_list, now_str, cfg=cfg_120)
+        mp_res = idx_obj.retrieve(query, q_list, now_str, cfg=cfg_eff)
         cands = build_reranker_candidates(mp_res, turns, mp_res.elig_global_indices)
         if not cands:
             return {}
@@ -168,17 +171,29 @@ class DebiasedV12Scorer:
             correction_protect=correction_protect,
         )
 
-        # Encode exact rank order cleanly so L2 preserves top-K order deterministically without double-dedup distortion
+        # Encode exact rank order cleanly so L2 preserves top-K order deterministically without double-dedup distortion.
+        # Cap emitted tail to top-120 R4 candidates so adaptive @180/@240 pool widening never dilutes balanced_refill r4_ids.
         out: dict[str, float] = {}
         top_set: set[int] = set()
         for rank, tid in enumerate(deduped_tids):
             tid_i = int(tid)
             top_set.add(tid_i)
             out[f"{id_prefix}{tid_i}"] = 100.0 - rank * 0.1
-        for i, c in enumerate(cands):
-            tid_i = int(c["tid"])
-            if tid_i not in top_set:
-                out[f"{id_prefix}{tid_i}"] = float(raw_scores[i])
+        tail_limit = max(0, 120 - len(top_set))
+        if len(cands) <= 120:
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    out[f"{id_prefix}{tid_i}"] = float(raw_scores[i])
+        elif tail_limit > 0:
+            tail_pairs = [
+                (float(raw_scores[i]), int(c["tid"]))
+                for i, c in enumerate(cands)
+                if int(c["tid"]) not in top_set
+            ]
+            tail_pairs.sort(key=lambda kv: (-kv[0], kv[1]))
+            for sc_v, tid_i in tail_pairs[:tail_limit]:
+                out[f"{id_prefix}{tid_i}"] = sc_v
         return out
 
     def score_evidence_map(
@@ -205,8 +220,9 @@ class DebiasedV12Scorer:
             now=eff_now,
             q_vec=q_vec,
         )
-        cfg_120 = MultiPathConfig.for_pool(120)
-        mp_res = snapshot.mp_index.retrieve(query, eff_q_vec, now_str, cfg=cfg_120)
+        pool_sz = adaptive_pool_size(len(evidence_map)) if is_p0b1_enabled() else 120
+        cfg_eff = MultiPathConfig.for_pool(pool_sz)
+        mp_res = snapshot.mp_index.retrieve(query, eff_q_vec, now_str, cfg=cfg_eff)
         cands = build_reranker_candidates(mp_res, None, mp_res.elig_global_indices)
         if not cands:
             return {}
@@ -236,10 +252,23 @@ class DebiasedV12Scorer:
             if cid is not None:
                 top_set.add(tid_i)
                 out[cid] = 100.0 - rank * 0.1
-        for i, c in enumerate(cands):
-            tid_i = int(c["tid"])
-            if tid_i not in top_set:
-                cid = snapshot.tid_to_cid.get(tid_i)
-                if cid is not None:
-                    out[cid] = float(raw_scores[i])
+        tail_limit = max(0, 120 - len(top_set))
+        if len(cands) <= 120:
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    cid = snapshot.tid_to_cid.get(tid_i)
+                    if cid is not None:
+                        out[cid] = float(raw_scores[i])
+        elif tail_limit > 0:
+            tail_pairs = []
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    cid = snapshot.tid_to_cid.get(tid_i)
+                    if cid is not None:
+                        tail_pairs.append((float(raw_scores[i]), tid_i, cid))
+            tail_pairs.sort(key=lambda kv: (-kv[0], kv[1]))
+            for sc_v, _tid_i, cid in tail_pairs[:tail_limit]:
+                out[cid] = sc_v
         return out

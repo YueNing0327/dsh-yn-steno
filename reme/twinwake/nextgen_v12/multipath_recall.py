@@ -18,18 +18,47 @@ Security & Engineering Guarantees:
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
 import numbers
+from threading import Lock
 import time
 from types import MappingProxyType
 from typing import Any, Sequence
 import weakref
 
+from ._frontier_tracks import (
+    FrontierHyperParams,
+    SnapshotEpisodeAux,
+    compute_frontier_fusion,
+    compute_frontier_quotas,
+    retrieve_episode_cluster,
+    retrieve_explicit_temporal_fast,
+    score_local_episode_ctx,
+)
+from ._p0b1_tracks import (
+    ENV_FIX4_LEX_GRAPH,
+    ENV_FRONTIER_ENABLED,
+    ENV_FRONTIER_RECENCY_K,
+    ENV_P0B1_ENABLED,
+    ENV_R4_GUARD,
+    FacetRescueTrackClean,
+    TemporalForwardUpdateTrackClean,
+    adaptive_pool_size,
+    canonical_p0b1_quotas,
+    get_frontier_recency_k,
+    is_fix4_lex_graph_enabled,
+    is_frontier_enabled,
+    is_p0b1_enabled,
+    is_r4_guard_enabled,
+    weighted_interleave_union_capped,
+)
 from ._recall_temporal import (
+    BROAD_SUMMARY_RE,
+    _has_explicit_negated_cue,
     extract_temporal_anchors,
     has_broad_summary_cue,
     has_ordering_cue,
@@ -78,8 +107,15 @@ from ._recall_utils import (
 )
 
 __all__ = [
+    "ENV_FIX4_LEX_GRAPH",
+    "ENV_FRONTIER_ENABLED",
+    "ENV_FRONTIER_RECENCY_K",
+    "ENV_P0B1_ENABLED",
+    "ENV_R4_GUARD",
     "EntityPassageGraph2HopClean",
+    "FacetRescueTrackClean",
     "FieldedBM25FClean",
+    "FrontierHyperParams",
     "MultiPathCandidate",
     "MultiPathConfig",
     "MultiPathConfigClean",
@@ -87,7 +123,9 @@ __all__ = [
     "MultiPathRecallIndexClean",
     "MultiPathResult",
     "SessionBroadTrackClean",
+    "SnapshotEpisodeAux",
     "TemporalAnchorTrackClean",
+    "TemporalForwardUpdateTrackClean",
     "TrustedTokCache",
     "_FIELD_MISSING",
     "_HAS_NUMPY",
@@ -115,18 +153,26 @@ __all__ = [
     "_validate_turns_sequence",
     "_validate_unique_raw_turn_ids",
     "_vec_dim",
+    "adaptive_pool_size",
+    "canonical_p0b1_quotas",
     "compute_turn_content_fingerprint",
     "explain_turn_ineligibility",
     "extract_temporal_anchors",
     "filter_eligible_indices",
+    "get_frontier_recency_k",
     "has_broad_summary_cue",
     "has_ordering_cue",
     "has_temporal_cue",
+    "is_fix4_lex_graph_enabled",
+    "is_frontier_enabled",
+    "is_p0b1_enabled",
+    "is_r4_guard_enabled",
     "is_turn_eligible",
     "np",
     "parse_ascii_int_id",
     "parse_exact_utc_ns",
     "tokenize_lexical",
+    "weighted_interleave_union_capped",
 ]
 
 
@@ -339,7 +385,7 @@ class MultiPathRecallIndexClean:
         self._snapshot_now_ns: int | None = None
         self.local_to_global: tuple[int, ...] = tuple(range(self.n_docs))
         self._snapshot_cache: OrderedDict[
-            tuple[tuple[int, ...], int | None, tuple[Any, ...]],
+            tuple[tuple[int, ...], int | None, tuple[Any, ...], bool, bool, bool],
             MultiPathRecallIndexClean,
         ] = OrderedDict()
         self._cache_hits = 0
@@ -543,7 +589,14 @@ class MultiPathRecallIndexClean:
         now_ns: int | None,
         state_sig: tuple[Any, ...],
     ) -> tuple["MultiPathRecallIndexClean", bool]:
-        cache_key = (elig_key, now_ns, state_sig)
+        cache_key = (
+            elig_key,
+            now_ns,
+            state_sig,
+            is_p0b1_enabled(),
+            is_fix4_lex_graph_enabled(),
+            is_frontier_enabled(),
+        )
         snap = self._snapshot_cache.get(cache_key)
         if snap is not None:
             self._snapshot_cache.move_to_end(cache_key)
@@ -818,13 +871,21 @@ class MultiPathRecallIndexClean:
         source_name: str,
         track_counts: dict[str, int],
         count_key: str,
+        *,
+        limit: int | None = None,
     ) -> None:
+        taken = 0
         for i in cands:
             if len(selected_set) >= max_pool:
                 break
+            if limit is not None and taken >= limit:
+                break
+            if i in selected_set:
+                continue
             selected_set.add(i)
             entry_source[i] = source_name
             track_counts[count_key] += 1
+            taken += 1
 
     def _retrieve_on_full_snapshot(
         self,
@@ -886,24 +947,227 @@ class MultiPathRecallIndexClean:
 
         elig_indices = list(range(n_docs))
         elig_set = set(elig_indices)
+        frontier_on = is_frontier_enabled()
+        p0b1_on = is_p0b1_enabled()
+        r4_guard_on = is_r4_guard_enabled()
 
-        reserved = (
-            (cfg.quota_2hop if cfg.use_2hop else 0)
-            + (cfg.quota_temporal if cfg.use_temporal else 0)
-            + (cfg.quota_session_broad if cfg.use_session_broad else 0)
-        )
-        if reserved < max_pool:
-            core_base_cap = max_pool - reserved
+        # Frontier-specific state (populated only when STENO_35_FRONTIER_ENABLED=1)
+        aux: SnapshotEpisodeAux | None = None
+        d_unit: Any = None
+        ctx5_scores: Any = None
+        ctx9_scores: Any = None
+        ctx_blend: Any = None
+        ctx_order: list[int] = []
+        q_anc: dict[str, Any] = {}
+        has_explicit_q_time = False
+        q_ctx = 0
+        q_ep = 0
+        q_rec = 0
+
+        if frontier_on:
+            aux = self._get_or_build_episode_aux()
+            d_unit, ctx5_scores, ctx9_scores, ctx_blend, ctx_order = score_local_episode_ctx(
+                aux,
+                dense_scores,
+                q_clean,
+                has_dense_vecs=getattr(self, "_has_dense_vecs", True),
+            )
+            now_date = _parse_utc_date(now_str)
+            q_anc = extract_temporal_anchors(query, now_date, respect_negation=True)
+            has_explicit_q_time = bool(
+                q_anc["intervals"] or q_anc["months"] or q_anc["years"] or q_anc["weekdays"]
+            )
+            has_temp_any = has_explicit_q_time or has_temporal_cue(query) or has_ordering_cue(query)
+            has_broad_cue = has_broad_summary_cue(query) and not _has_explicit_negated_cue(query, BROAD_SUMMARY_RE)
+
+            fq = compute_frontier_quotas(
+                cfg.max_pool,
+                max_pool,
+                has_explicit_q_time=has_explicit_q_time,
+                has_temp_any=has_temp_any,
+                has_broad_cue=has_broad_cue,
+                recency_k=get_frontier_recency_k(),
+                use_2hop=cfg.use_2hop,
+                use_temporal=cfg.use_temporal,
+                use_session_broad=cfg.use_session_broad,
+            )
+            core_base_cap = fq["core_base_cap"]
+            q_facet = fq["facet"]
+            q_2hop = fq["2hop"]
+            q_temp = fq["temporal"]
+            q_fwd = fq["temporal_fwd"]
+            q_broad = fq["session_broad"]
+            q_ctx = fq["ctx_episode"]
+            q_ep = fq["episode_cluster"]
+            q_rec = fq["recency_tail"]
+
+            eff_soft_cap = 3
+            if len(set(self.turn_sessions)) < 6:
+                eff_soft_cap = 0
+            else:
+                top30 = stage1_order[:30]
+                if top30:
+                    cnts = Counter(self.turn_sessions[i] for i in top30)
+                    if (max(cnts.values()) / float(len(top30))) <= 0.50:
+                        eff_soft_cap = 0
+
+            base_core, overflow_core = weighted_interleave_union_capped(
+                dense_order,
+                lex_order,
+                core_base_cap,
+                turn_sessions=self.turn_sessions,
+                session_soft_cap=eff_soft_cap,
+                valid_lex=lex_pos_set,
+            )
+            selected_set = set(base_core)
+            entry_source: dict[int, str] = {i: "base_core" for i in base_core}
+            track_counts = {
+                "base_core": len(base_core),
+                "recency_tail": 0,
+                "facet_rescue": 0,
+                "ctx_episode": 0,
+                "2hop": 0,
+                "temporal": 0,
+                "temporal_fwd": 0,
+                "episode_cluster": 0,
+                "session_broad": 0,
+                "base_backfill": 0,
+            }
+        elif p0b1_on:
+            cq = canonical_p0b1_quotas(cfg.max_pool)
+            q_facet = cq["facet"]
+            q_2hop = cq["2hop"] if cfg.use_2hop else 0
+            q_temp = cq["temporal"] if cfg.use_temporal else 0
+            q_fwd = cq["temporal_fwd"]
+            q_broad = cq["session_broad"] if cfg.use_session_broad else 0
+            bf_reserve = cq["backfill_reserve"]
+            reserved = q_facet + q_2hop + q_temp + q_fwd + q_broad + bf_reserve
+            if reserved < max_pool:
+                core_base_cap = max_pool - reserved
+            else:
+                core_base_cap = max(1, int(math.ceil(0.45 * max_pool)))
+            core_base_cap = min(max_pool, max(0, core_base_cap))
+
+            eff_soft_cap = 3
+            if len(set(self.turn_sessions)) < 6:
+                eff_soft_cap = 0
+            else:
+                top30 = stage1_order[:30]
+                if top30:
+                    cnts = Counter(self.turn_sessions[i] for i in top30)
+                    if (max(cnts.values()) / float(len(top30))) <= 0.50:
+                        eff_soft_cap = 0
+
+            base_core, overflow_core = weighted_interleave_union_capped(
+                dense_order,
+                lex_order,
+                core_base_cap,
+                turn_sessions=self.turn_sessions,
+                session_soft_cap=eff_soft_cap,
+                valid_lex=lex_pos_set,
+            )
+            selected_set = set(base_core)
+            entry_source = {i: "base_core" for i in base_core}
+            track_counts = {
+                "base_core": len(base_core),
+                "facet_rescue": 0,
+                "2hop": 0,
+                "temporal": 0,
+                "temporal_fwd": 0,
+                "session_broad": 0,
+                "base_backfill": 0,
+            }
         else:
-            core_base_cap = max(1, int(math.ceil(0.50 * max_pool)))
-        core_base_cap = min(max_pool, max(0, core_base_cap))
-        base_core = self._weighted_interleave_union(dense_order, lex_order, core_base_cap, valid_lex=lex_pos_set)
-        selected_set = set(base_core)
-        entry_source: dict[int, str] = {i: "base_core" for i in base_core}
+            q_facet = 0
+            q_fwd = 0
+            q_2hop = int(cfg.quota_2hop or 0) if cfg.use_2hop else 0
+            q_temp = int(cfg.quota_temporal or 0) if cfg.use_temporal else 0
+            q_broad = int(cfg.quota_session_broad or 0) if cfg.use_session_broad else 0
+            reserved = q_2hop + q_temp + q_broad
+            if reserved < max_pool:
+                core_base_cap = max_pool - reserved
+            else:
+                core_base_cap = max(1, int(math.ceil(0.50 * max_pool)))
+            core_base_cap = min(max_pool, max(0, core_base_cap))
+            base_core = self._weighted_interleave_union(dense_order, lex_order, core_base_cap, valid_lex=lex_pos_set)
+            overflow_core: list[int] = []
+            selected_set = set(base_core)
+            entry_source = {i: "base_core" for i in base_core}
+            track_counts = {
+                "base_core": len(base_core),
+                "2hop": 0,
+                "temporal": 0,
+                "session_broad": 0,
+                "base_backfill": 0,
+            }
 
         dense_top_set = set(dense_order[:max_pool])
         lex_top_set = {i for i in lex_order[:max_pool] if i in lex_pos_set}
-        track_counts = {"base_core": len(base_core), "2hop": 0, "temporal": 0, "session_broad": 0, "base_backfill": 0}
+
+        # Frontier M4: Working-Memory Recency Tail Anchor (last K visible turns)
+        recency_score_map: dict[int, float] = {}
+        rec_indep_hits: set[int] = set()
+        excl_rec: set[int] = set(selected_set)
+        if frontier_on and q_rec > 0 and aux is not None:
+            rec_cands = list(aux.latest_order[:q_rec])
+            for r_i, idx in enumerate(rec_cands):
+                recency_score_map[idx] = 1.0 / (1.0 + 0.5 * r_i)
+            rec_indep_hits = set(rec_cands)
+            self._append_track_cands(
+                rec_cands,
+                max_pool,
+                selected_set,
+                entry_source,
+                "recency_tail",
+                track_counts,
+                "recency_tail",
+                limit=q_rec,
+            )
+
+        # Track 1B: Pre-R4 Bilingual Facet / Sub-Clause Rescue (P0-B1 Arm 2)
+        facet_score_map: dict[int, float] = {}
+        facet_indep_hits: set[int] = set()
+        facets_extracted: list[str] = []
+        excl_facet: set[int] = set(selected_set)
+        if p0b1_on and q_facet > 0:
+            facet_track = getattr(self, "_facet_track", None) or FacetRescueTrackClean()
+            cands_facet, facet_score_map, facets_extracted, facet_indep_hits = facet_track.retrieve(
+                query,
+                self.bm25f,
+                dense_scores,
+                self.turn_sessions,
+                elig_indices,
+                max_candidates=q_facet,
+                exclude_indices=selected_set,
+                max_facets=4,
+            )
+            self._append_track_cands(
+                cands_facet,
+                max_pool,
+                selected_set,
+                entry_source,
+                "facet_rescue",
+                track_counts,
+                "facet_rescue",
+                limit=q_facet,
+            )
+
+        # Frontier M2b: Local-Episode Context-Smoothed Dense Track (`ctx_episode`)
+        ctx_indep_hits: set[int] = set()
+        excl_ctx: set[int] = set(selected_set)
+        if frontier_on and q_ctx > 0 and ctx_order:
+            ctx_indep_hits = set(ctx_order[: max(q_ctx, 20)])
+            ctx_cands = [i for i in ctx_order[: max(q_ctx * 4, 80)] if i not in selected_set]
+            self._append_track_cands(
+                ctx_cands,
+                max_pool,
+                selected_set,
+                entry_source,
+                "ctx_episode",
+                track_counts,
+                "ctx_episode",
+                limit=q_ctx,
+            )
 
         # Track 2: 2-Hop PPR
         act_map: dict[int, float] = {}
@@ -912,7 +1176,7 @@ class MultiPathRecallIndexClean:
         top1_seed_idx = stage1_order[0] if stage1_order else None
         excl_2hop: set[int] = set(selected_set)
 
-        if cfg.use_2hop and cfg.quota_2hop > 0:
+        if cfg.use_2hop and q_2hop > 0:
             seeds = stage1_order[: cfg.seed_top_k]
             seed_scs = [float(base_rel[i]) for i in seeds]
             cands_2hop, act_map, bridge_cnt_map, bridge_ents_per_doc = self.graph_2hop.expand(
@@ -922,7 +1186,7 @@ class MultiPathRecallIndexClean:
                 seed_scs,
                 turn_vecs=self.turn_vecs,
                 q_vec=q_clean,
-                max_candidates=cfg.quota_2hop,
+                max_candidates=q_2hop,
                 exclude_indices=selected_set,
                 use_sym_norm=cfg.use_sym_norm,
                 ppr_steps=cfg.ppr_steps,
@@ -932,21 +1196,34 @@ class MultiPathRecallIndexClean:
                 q_align_lambda=cfg.q_align_lambda,
             )
             self._append_track_cands(
-                cands_2hop, max_pool, selected_set, entry_source, "graph_2hop", track_counts, "2hop"
+                cands_2hop, max_pool, selected_set, entry_source, "graph_2hop", track_counts, "2hop", limit=q_2hop
             )
 
-        # Track 3: Temporal Anchor
+        # Track 3 (+ Frontier M2c): Temporal Anchor
         temp_score_map: dict[int, float] = {}
         temp_triggered, temp_indep_hits, excl_temp = False, set(), set(selected_set)
-        if cfg.use_temporal and cfg.quota_temporal > 0:
-            cands_temp, temp_score_map, temp_triggered, temp_indep_hits = self.temporal.retrieve(
-                query,
-                now_str,
-                elig_indices,
-                base_rel,
-                max_candidates=cfg.quota_temporal,
-                exclude_indices=selected_set,
-            )
+        if cfg.use_temporal and q_temp > 0:
+            if frontier_on and has_explicit_q_time and aux is not None:
+                cands_temp, temp_score_map, temp_indep_hits = retrieve_explicit_temporal_fast(
+                    self.temporal,
+                    aux,
+                    q_anc,
+                    base_rel,
+                    ctx_blend,
+                    stage1_order,
+                    max_candidates=q_temp,
+                    exclude_indices=selected_set,
+                )
+                temp_triggered = True
+            else:
+                cands_temp, temp_score_map, temp_triggered, temp_indep_hits = self.temporal.retrieve(
+                    query,
+                    now_str,
+                    elig_indices,
+                    base_rel,
+                    max_candidates=q_temp,
+                    exclude_indices=selected_set,
+                )
             self._append_track_cands(
                 cands_temp,
                 max_pool,
@@ -955,32 +1232,100 @@ class MultiPathRecallIndexClean:
                 "temporal",
                 track_counts,
                 "temporal",
+                limit=q_temp,
             )
 
-        # Track 4: Session Broad
+        # Track 4: Anchor-Anchored Temporal-Forward State-Update Track (P0-B1 Arm 3)
+        temp_fwd_score_map: dict[int, float] = {}
+        temp_fwd_indep_hits: set[int] = set()
+        excl_fwd: set[int] = set(selected_set)
+        if p0b1_on and q_fwd > 0:
+            tf_track = self._get_or_build_temporal_fwd()
+            cands_fwd, temp_fwd_score_map, temp_fwd_indep_hits = tf_track.retrieve(
+                query,
+                stage1_order,
+                base_rel,
+                max_candidates=q_fwd,
+                exclude_indices=selected_set,
+                cos_thresh=0.62,
+            )
+            self._append_track_cands(
+                cands_fwd,
+                max_pool,
+                selected_set,
+                entry_source,
+                "temporal_fwd",
+                track_counts,
+                "temporal_fwd",
+                limit=q_fwd,
+            )
+
+        # Frontier M3: Precision Episode-Cluster & Bracketed Gap-Fill Track
+        ep_cluster_score_map: dict[int, float] = {}
+        ep_indep_hits: set[int] = set()
+        excl_ep: set[int] = set(selected_set)
+        if frontier_on and q_ep > 0 and aux is not None:
+            ep_cands, ep_cluster_score_map, ep_indep_hits = retrieve_episode_cluster(
+                aux,
+                base_rel,
+                ctx_blend,
+                stage1_order,
+                selected_set,
+                entry_source,
+                temp_score_map,
+                facet_score_map,
+                target_pool=cfg.max_pool,
+                has_explicit_q_time=has_explicit_q_time,
+                max_candidates=q_ep,
+            )
+            self._append_track_cands(
+                ep_cands,
+                max_pool,
+                selected_set,
+                entry_source,
+                "episode_cluster",
+                track_counts,
+                "episode_cluster",
+                limit=q_ep,
+            )
+
+        # Track 5: Session Broad (Dual-Trigger when P0-B1 enabled; explicit-broad-only when Frontier enabled)
         sess_score_map: dict[int, float] = {}
         sess_triggered = False
         sess_entropy = 0.0
         sess_indep_hits: set[int] = set()
         excl_sess: set[int] = set(selected_set)
-        if cfg.use_session_broad and cfg.quota_session_broad > 0:
+        if cfg.use_session_broad and q_broad > 0:
             cands_sess, sess_score_map, sess_triggered, sess_entropy, sess_indep_hits = self.session_broad.retrieve(
                 query,
                 q_clean,
                 elig_indices,
                 stage1_order,
                 base_rel,
-                max_candidates=cfg.quota_session_broad,
+                max_candidates=q_broad,
                 exclude_indices=selected_set,
             )
-            for i in cands_sess:
+            self._append_track_cands(
+                cands_sess,
+                max_pool,
+                selected_set,
+                entry_source,
+                "session_broad",
+                track_counts,
+                "session_broad",
+                limit=q_broad,
+            )
+
+        # Pass 2 Controlled Backfill: drain overflow_core FIRST, then standard uncapped interleave
+        if len(selected_set) < max_pool and overflow_core:
+            for i in overflow_core:
                 if len(selected_set) >= max_pool:
                     break
-                selected_set.add(i)
-                entry_source[i] = "session_broad"
-                track_counts["session_broad"] += 1
+                if i not in selected_set:
+                    selected_set.add(i)
+                    entry_source[i] = "base_backfill"
+                    track_counts["base_backfill"] += 1
 
-        # Backfill
         if len(selected_set) < max_pool:
             full_base = self._weighted_interleave_union(dense_order, lex_order, max_pool, valid_lex=lex_pos_set)
             for i in full_base:
@@ -991,7 +1336,28 @@ class MultiPathRecallIndexClean:
                     entry_source[i] = "base_backfill"
                     track_counts["base_backfill"] += 1
 
-        pool_indices = sorted(selected_set, key=lambda i: float(base_rel[i]), reverse=True)
+        # Pool ordering: M5 two-tier RRF + z-score fusion when Frontier enabled, else base_rel
+        fusion_scores: dict[int, float] = {}
+        channel_consensus_map: dict[int, float] = {}
+        if frontier_on and selected_set:
+            pool_indices, fusion_scores, channel_consensus_map = compute_frontier_fusion(
+                list(selected_set),
+                dense_scores,
+                lex_scores,
+                ctx5_scores,
+                ctx9_scores,
+                base_rel,
+                facet_score_map=facet_score_map,
+                act_map=act_map,
+                temp_score_map=temp_score_map,
+                temp_fwd_score_map=temp_fwd_score_map,
+                ep_cluster_score_map=ep_cluster_score_map,
+                recency_score_map=recency_score_map,
+                has_explicit_q_time=has_explicit_q_time,
+                facets_count=len(facets_extracted),
+            )
+        else:
+            pool_indices = sorted(selected_set, key=lambda i: float(base_rel[i]), reverse=True)
         n_pool = len(pool_indices)
         if n_pool == 0:
             return MultiPathResult(
@@ -1018,36 +1384,63 @@ class MultiPathRecallIndexClean:
             bridge_ents_per_doc,
         )
 
+        stat_indices = pool_indices[:120] if (r4_guard_on and n_pool > 120) else pool_indices
+        n_stat = len(stat_indices)
         if _HAS_NUMPY and isinstance(dense_scores, np.ndarray):
-            p_idx_arr = np.asarray(pool_indices, dtype=np.int32)
+            p_idx_arr = np.asarray(stat_indices, dtype=np.int32)
             p_dense = dense_scores[p_idx_arr]
             p_lex = lex_scores[p_idx_arr]
             d_mean, d_std = float(p_dense.mean()), float(p_dense.std())
             b_mean, b_std = float(p_lex.mean()), float(p_lex.std())
             d_max, b_max = float(p_dense.max()), float(p_lex.max())
         else:
-            p_dense_l = [float(dense_scores[i]) for i in pool_indices]
-            p_lex_l = [float(lex_scores[i]) for i in pool_indices]
-            d_mean = sum(p_dense_l) / n_pool
-            b_mean = sum(p_lex_l) / n_pool
-            d_std = math.sqrt(sum((x - d_mean) ** 2 for x in p_dense_l) / n_pool)
-            b_std = math.sqrt(sum((x - b_mean) ** 2 for x in p_lex_l) / n_pool)
+            p_dense_l = [float(dense_scores[i]) for i in stat_indices]
+            p_lex_l = [float(lex_scores[i]) for i in stat_indices]
+            d_mean = sum(p_dense_l) / n_stat
+            b_mean = sum(p_lex_l) / n_stat
+            d_std = math.sqrt(sum((x - d_mean) ** 2 for x in p_dense_l) / n_stat)
+            b_std = math.sqrt(sum((x - b_mean) ** 2 for x in p_lex_l) / n_stat)
             d_max, b_max = max(p_dense_l), max(p_lex_l)
 
         graph_indep_set = {idx for idx, v in act_map.items() if v > 0.0}
         sess_indep_eff = sess_indep_hits if sess_triggered else set()
-        independent_channel_hits = MappingProxyType(
-            {
-                "dense": len(dense_top_set),
-                lex_name: len(lex_top_set),
-                "graph_2hop": len(graph_indep_set),
-                "temporal": len(temp_indep_hits),
-                "session_broad": len(sess_indep_eff),
-            },
-        )
-        q2_cfg = int(cfg.quota_2hop or 0) if cfg.use_2hop else 0
-        qt_cfg = int(cfg.quota_temporal or 0) if cfg.use_temporal else 0
-        qs_cfg = int(cfg.quota_session_broad or 0) if cfg.use_session_broad else 0
+        if frontier_on:
+            independent_channel_hits = MappingProxyType(
+                {
+                    "dense": len(dense_top_set),
+                    lex_name: len(lex_top_set),
+                    "recency_tail": len(rec_indep_hits),
+                    "facet_rescue": len(facet_indep_hits),
+                    "ctx_episode": len(ctx_indep_hits),
+                    "graph_2hop": len(graph_indep_set),
+                    "temporal": len(temp_indep_hits),
+                    "temporal_fwd": len(temp_fwd_indep_hits),
+                    "episode_cluster": len(ep_indep_hits),
+                    "session_broad": len(sess_indep_eff),
+                },
+            )
+        elif p0b1_on:
+            independent_channel_hits = MappingProxyType(
+                {
+                    "dense": len(dense_top_set),
+                    lex_name: len(lex_top_set),
+                    "facet_rescue": len(facet_indep_hits),
+                    "graph_2hop": len(graph_indep_set),
+                    "temporal": len(temp_indep_hits),
+                    "temporal_fwd": len(temp_fwd_indep_hits),
+                    "session_broad": len(sess_indep_eff),
+                },
+            )
+        else:
+            independent_channel_hits = MappingProxyType(
+                {
+                    "dense": len(dense_top_set),
+                    lex_name: len(lex_top_set),
+                    "graph_2hop": len(graph_indep_set),
+                    "temporal": len(temp_indep_hits),
+                    "session_broad": len(sess_indep_eff),
+                },
+            )
 
         def _build_track_diag(
             quota_v: int,
@@ -1069,13 +1462,51 @@ class MultiPathRecallIndexClean:
                 },
             )
 
-        track_diagnostics = MappingProxyType(
-            {
-                "2hop": _build_track_diag(q2_cfg, graph_indep_set, excl_2hop, track_counts["2hop"]),
-                "temporal": _build_track_diag(qt_cfg, temp_indep_hits, excl_temp, track_counts["temporal"]),
-                "session_broad": _build_track_diag(qs_cfg, sess_indep_eff, excl_sess, track_counts["session_broad"]),
-            },
-        )
+        if frontier_on:
+            sb_diag = dict(_build_track_diag(q_broad, sess_indep_eff, excl_sess, track_counts["session_broad"]))
+            sb_diag["crowded_monopoly"] = int(getattr(self.session_broad, "_last_crowded_monopoly", False))
+            fr_diag = dict(_build_track_diag(q_facet, facet_indep_hits, excl_facet, track_counts["facet_rescue"]))
+            fr_diag["facets_count"] = len(facets_extracted)
+            track_diagnostics = MappingProxyType(
+                {
+                    "recency_tail": _build_track_diag(q_rec, rec_indep_hits, excl_rec, track_counts["recency_tail"]),
+                    "facet_rescue": MappingProxyType(fr_diag),
+                    "ctx_episode": _build_track_diag(q_ctx, ctx_indep_hits, excl_ctx, track_counts["ctx_episode"]),
+                    "2hop": _build_track_diag(q_2hop, graph_indep_set, excl_2hop, track_counts["2hop"]),
+                    "temporal": _build_track_diag(q_temp, temp_indep_hits, excl_temp, track_counts["temporal"]),
+                    "temporal_fwd": _build_track_diag(
+                        q_fwd, temp_fwd_indep_hits, excl_fwd, track_counts["temporal_fwd"]
+                    ),
+                    "episode_cluster": _build_track_diag(
+                        q_ep, ep_indep_hits, excl_ep, track_counts["episode_cluster"]
+                    ),
+                    "session_broad": MappingProxyType(sb_diag),
+                },
+            )
+        elif p0b1_on:
+            sb_diag = dict(_build_track_diag(q_broad, sess_indep_eff, excl_sess, track_counts["session_broad"]))
+            sb_diag["crowded_monopoly"] = int(getattr(self.session_broad, "_last_crowded_monopoly", False))
+            fr_diag = dict(_build_track_diag(q_facet, facet_indep_hits, excl_facet, track_counts["facet_rescue"]))
+            fr_diag["facets_count"] = len(facets_extracted)
+            track_diagnostics = MappingProxyType(
+                {
+                    "facet_rescue": MappingProxyType(fr_diag),
+                    "2hop": _build_track_diag(q_2hop, graph_indep_set, excl_2hop, track_counts["2hop"]),
+                    "temporal": _build_track_diag(q_temp, temp_indep_hits, excl_temp, track_counts["temporal"]),
+                    "temporal_fwd": _build_track_diag(
+                        q_fwd, temp_fwd_indep_hits, excl_fwd, track_counts["temporal_fwd"]
+                    ),
+                    "session_broad": MappingProxyType(sb_diag),
+                },
+            )
+        else:
+            track_diagnostics = MappingProxyType(
+                {
+                    "2hop": _build_track_diag(q_2hop, graph_indep_set, excl_2hop, track_counts["2hop"]),
+                    "temporal": _build_track_diag(q_temp, temp_indep_hits, excl_temp, track_counts["temporal"]),
+                    "session_broad": _build_track_diag(q_broad, sess_indep_eff, excl_sess, track_counts["session_broad"]),
+                },
+            )
 
         candidates: list[MultiPathCandidate] = []
         inv_nd = 1.0 / float(max(1, n_docs))
@@ -1092,36 +1523,63 @@ class MultiPathRecallIndexClean:
                 srcs.append("dense")
             if local_i in lex_top_set:
                 srcs.append(lex_name)
+            if frontier_on and local_i in rec_indep_hits:
+                srcs.append("recency_tail")
+            if p0b1_on and local_i in facet_indep_hits:
+                srcs.append("facet_rescue")
+            if frontier_on and local_i in ctx_indep_hits:
+                srcs.append("ctx_episode")
             if local_i in graph_indep_set:
                 srcs.append("graph_2hop")
             if local_i in temp_indep_hits:
                 srcs.append("temporal")
+            if p0b1_on and local_i in temp_fwd_indep_hits:
+                srcs.append("temporal_fwd")
+            if frontier_on and local_i in ep_indep_hits:
+                srcs.append("episode_cluster")
             if local_i in sess_indep_eff:
                 srcs.append("session_broad")
             if not srcs:
                 srcs.append("dense")
 
             c_fp, safe_record = self._get_safe_record_cached(local_i)
-            feats = MappingProxyType(
-                {
-                    "dense_cos": d_val,
-                    "dense_z": (d_val - d_mean) / d_std if d_std > 1e-9 else 0.0,
-                    "dense_top1_gap": d_max - d_val,
-                    "dense_rank_pct": 1.0 - (d_rk - 1) * inv_nd,
-                    "bm25f_score": l_val,
-                    "bm25f_z": (l_val - b_mean) / b_std if b_std > 1e-9 else 0.0,
-                    "bm25f_top1_gap": b_max - l_val,
-                    "bm25f_rank_pct": (1.0 - (l_rk - 1) * inv_nd) if l_val > 0.0 else 0.0,
-                    "graph_2hop_act": float(act_map.get(local_i, 0.0)),
-                    "bridge_entity_count": float(bridge_cnt_map.get(local_i, 0)),
-                    "temporal_kernel_score": float(temp_score_map.get(local_i, 0.0)),
-                    "session_agg_score": float(sess_score_map.get(local_i, 0.0)),
-                    "channel_hit_count": float(len(srcs)),
-                    "entity_temporal_span": float(span_map.get(local_i, 0.0)),
-                    "is_entity_latest_mention": float(latest_map.get(local_i, 0.0)),
-                    "seed_to_cand_time_contrast": float(contrast_map.get(local_i, 0.0)),
-                },
-            )
+            feat_dict: dict[str, float] = {
+                "dense_cos": d_val,
+                "dense_z": (d_val - d_mean) / d_std if d_std > 1e-9 else 0.0,
+                "dense_top1_gap": d_max - d_val,
+                "dense_rank_pct": 1.0 - (d_rk - 1) * inv_nd,
+                "bm25f_score": l_val,
+                "bm25f_z": (l_val - b_mean) / b_std if b_std > 1e-9 else 0.0,
+                "bm25f_top1_gap": b_max - l_val,
+                "bm25f_rank_pct": (1.0 - (l_rk - 1) * inv_nd) if l_val > 0.0 else 0.0,
+                "graph_2hop_act": float(act_map.get(local_i, 0.0)),
+                "bridge_entity_count": float(bridge_cnt_map.get(local_i, 0)),
+                "temporal_kernel_score": float(temp_score_map.get(local_i, 0.0)),
+                "session_agg_score": float(sess_score_map.get(local_i, 0.0)),
+                "channel_hit_count": float(min(5, len(srcs)) if p0b1_on else len(srcs)),
+                "entity_temporal_span": float(span_map.get(local_i, 0.0)),
+                "is_entity_latest_mention": float(latest_map.get(local_i, 0.0)),
+                "seed_to_cand_time_contrast": float(contrast_map.get(local_i, 0.0)),
+            }
+            if p0b1_on:
+                feat_dict["dense_rank"] = float(d_rk)
+                feat_dict["bm25f_rank"] = float(l_rk) if l_val > 0.0 else 0.0
+                feat_dict["facet_match_score"] = float(facet_score_map.get(local_i, 0.0))
+                feat_dict["temporal_fwd_score"] = float(temp_fwd_score_map.get(local_i, 0.0))
+            if frontier_on:
+                c5_v = float(ctx5_scores[local_i]) if ctx5_scores is not None else 0.0
+                c9_v = float(ctx9_scores[local_i]) if ctx9_scores is not None else 0.0
+                du_v = float(d_unit[local_i]) if d_unit is not None else d_val
+                feat_dict["ctx5_cos"] = c5_v if math.isfinite(c5_v) else 0.0
+                feat_dict["ctx9_cos"] = c9_v if math.isfinite(c9_v) else 0.0
+                lift_v = c5_v - du_v
+                feat_dict["ctx_lift"] = lift_v if math.isfinite(lift_v) else 0.0
+                feat_dict["temp_kernel"] = float(temp_score_map.get(local_i, 0.0))
+                feat_dict["ep_cluster_score"] = float(ep_cluster_score_map.get(local_i, 0.0))
+                feat_dict["recency_score"] = float(recency_score_map.get(local_i, 0.0))
+                feat_dict["channel_consensus"] = float(channel_consensus_map.get(local_i, 0.0))
+                feat_dict["fusion_score"] = float(fusion_scores.get(local_i, 0.0))
+            feats = MappingProxyType(feat_dict)
             candidates.append(
                 MultiPathCandidate(
                     turn_idx=g_i,
@@ -1188,7 +1646,14 @@ class MultiPathRecallIndexClean:
         if not self._is_snapshot:
             _validate_turns_sequence(self._raw_turns)
 
-        eff_cfg = cfg if cfg is not None else MultiPathConfigClean()
+        if cfg is None:
+            if is_p0b1_enabled():
+                n_est = len(elig_indices) if elig_indices is not None else self.n_docs
+                eff_cfg = MultiPathConfigClean.for_pool(adaptive_pool_size(n_est))
+            else:
+                eff_cfg = MultiPathConfigClean()
+        else:
+            eff_cfg = cfg
         if eff_cfg.max_pool <= 0:
             return MultiPathResult(
                 (),
@@ -1316,6 +1781,44 @@ class _VerifiedVisibleSnapshot(MultiPathRecallIndexClean):
             tracks = _build_tracks(self.turns, self.turn_sessions, self.turn_vecs, self.passage_norm_beta)
         self.bm25f, self.graph_2hop, self.temporal, self.session_broad = tracks
         self._snap_readonly_idfs = MappingProxyType(dict(self.bm25f.idfs))
+        self._facet_track = FacetRescueTrackClean()
+        self._temporal_fwd: TemporalForwardUpdateTrackClean | None = None
+        self._temporal_fwd_lock = Lock()
+        self._episode_aux: SnapshotEpisodeAux | None = None
+        self._episode_aux_lock = Lock()
+
+    def _get_or_build_temporal_fwd(self) -> TemporalForwardUpdateTrackClean:
+        tf = self._temporal_fwd
+        if tf is not None:
+            return tf
+        with self._temporal_fwd_lock:
+            tf = self._temporal_fwd
+            if tf is None:
+                tf = TemporalForwardUpdateTrackClean(
+                    self.turns,
+                    self.turn_sessions,
+                    self.turn_vecs,
+                    has_dense_vecs=self._has_dense_vecs,
+                )
+                self._temporal_fwd = tf
+            return tf
+
+    def _get_or_build_episode_aux(self) -> SnapshotEpisodeAux:
+        aux = self._episode_aux
+        if aux is not None:
+            return aux
+        with self._episode_aux_lock:
+            aux = self._episode_aux
+            if aux is None:
+                aux = SnapshotEpisodeAux(
+                    self.turns,
+                    self.turn_sessions,
+                    self.turn_ids,
+                    self.turn_vecs,
+                    has_dense_vecs=self._has_dense_vecs,
+                )
+                self._episode_aux = aux
+            return aux
 
 
 def _token_rows(turns, turn_ids):
@@ -1363,13 +1866,23 @@ class _PreparedTracks:
             _safe_str(t.get("session") or t.get("session_id") or t.get("date") or f"t{i}")
             for i, t in enumerate(turns)
         ]
+        self.p0b1_enabled = is_p0b1_enabled()
+        self.fix4_enabled = is_fix4_lex_graph_enabled()
+        self.frontier_enabled = is_frontier_enabled()
         self.inputs = _track_inputs(turns, sessions)
         self.vectors = _sanitize_vec_2d(vectors, len(turns))
         self.tracks = _build_tracks(turns, sessions, self.vectors, 0.5)
         self.token_rows = _token_rows(turns, [t["id"] for t in turns])
 
     def matches(self, turns, sessions, vectors, beta):
-        if beta != 0.5 or len(turns) != len(self.inputs) or self.inputs != _track_inputs(turns, sessions):
+        if (
+            self.p0b1_enabled != is_p0b1_enabled()
+            or self.fix4_enabled != is_fix4_lex_graph_enabled()
+            or self.frontier_enabled != is_frontier_enabled()
+            or beta != 0.5
+            or len(turns) != len(self.inputs)
+            or self.inputs != _track_inputs(turns, sessions)
+        ):
             return False
         if _HAS_NUMPY:
             return self.vectors.shape == vectors.shape and np.array_equal(

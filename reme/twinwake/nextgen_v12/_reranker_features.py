@@ -799,104 +799,263 @@ def build_reranker_candidates(
     return cands
 
 
+from ._p0b1_tracks import (
+    SPECIALIZED_TRACKS,
+    _damped_z_with_ref_slice,
+    _normalize_with_ref_slice,
+    is_r4_guard_enabled,
+)
+
+
 def _compute_channel_pool_stats(
     candidates: Sequence[dict[str, Any]],
     safe_n_elig: int,
     coarse_top_k: int,
+    *,
+    ref_stat_k: int | None = None,
+    novel_track_heavy_top_k: int | None = None,
 ) -> dict[str, Any]:
     n = len(candidates)
-    d_vals = [_safe_float(c.get("dense_score", 0.0), 0.0) for c in candidates]
-    d_norm, d_mean, d_std, d_has_var, d_max, d_min, d_rng, d_med, d_top5 = _scaled_pool_stats(d_vals)
-    d_span_ok = d_max > d_min
-    dense_peak_med = _clip((d_max - d_med) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
-    dense_peak_top5 = _clip((d_max - d_top5) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
+    guard_on = is_r4_guard_enabled()
+    rk = (120 if guard_on else 0) if ref_stat_k is None else int(ref_stat_k)
+    novel_k = (6 if guard_on else 0) if novel_track_heavy_top_k is None else int(novel_track_heavy_top_k)
+    eff_coarse_k = max(int(coarse_top_k), 80) if guard_on else int(coarse_top_k)
 
-    b_vals = [max(0.0, _safe_float(c.get("bm25f_score", 0.0), 0.0)) for c in candidates]
-    b_norm_all = _normalize_pool_values(b_vals)
-    b_pos_norm = [v for v in b_norm_all if v > 0.0]
+    if rk <= 0 and novel_k <= 0 and not guard_on:
+        d_vals = [_safe_float(c.get("dense_score", 0.0), 0.0) for c in candidates]
+        d_norm, d_mean, d_std, d_has_var, d_max, d_min, d_rng, d_med, d_top5 = _scaled_pool_stats(d_vals)
+        d_span_ok = d_max > d_min
+        dense_peak_med = _clip((d_max - d_med) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
+        dense_peak_top5 = _clip((d_max - d_top5) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
 
-    if len(b_pos_norm) >= 2:
-        _, b_mean, b_std, b_has_var, b_max, b_min_pos, _, b_med, b_top5 = _scaled_pool_stats(b_pos_norm)
-        if b_has_var:
-            b_min_z = (b_min_pos - b_mean) / b_std
-            b_miss_z = _clip(b_min_z - 0.5, Z_CLIP_LO, Z_CLIP_HI)
-            b_miss_raw = b_min_pos - 0.5 * b_std
-            bm25f_peak_med = _clip((b_max - b_med) / b_std, 0.0, Z_CLIP_HI)
-            bm25f_peak_top5 = _clip((b_max - b_top5) / b_std, 0.0, Z_CLIP_HI)
+        b_vals = [max(0.0, _safe_float(c.get("bm25f_score", 0.0), 0.0)) for c in candidates]
+        b_norm_all = _normalize_pool_values(b_vals)
+        b_pos_norm = [v for v in b_norm_all if v > 0.0]
+
+        if len(b_pos_norm) >= 2:
+            _, b_mean, b_std, b_has_var, b_max, b_min_pos, _, b_med, b_top5 = _scaled_pool_stats(b_pos_norm)
+            if b_has_var:
+                b_min_z = (b_min_pos - b_mean) / b_std
+                b_miss_z = _clip(b_min_z - 0.5, Z_CLIP_LO, Z_CLIP_HI)
+                b_miss_raw = b_min_pos - 0.5 * b_std
+                bm25f_peak_med = _clip((b_max - b_med) / b_std, 0.0, Z_CLIP_HI)
+                bm25f_peak_top5 = _clip((b_max - b_top5) / b_std, 0.0, Z_CLIP_HI)
+            else:
+                b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_mean, 0.0, 0.0
+        elif len(b_pos_norm) == 1:
+            b_mean, b_has_var, b_std, b_max = b_pos_norm[0], False, 1.0, b_pos_norm[0]
+            b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_pos_norm[0], 0.0, 0.0
         else:
-            b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_mean, 0.0, 0.0
-    elif len(b_pos_norm) == 1:
-        b_mean, b_has_var, b_std, b_max = b_pos_norm[0], False, 1.0, b_pos_norm[0]
-        b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_pos_norm[0], 0.0, 0.0
-    else:
-        b_mean, b_has_var, b_std, b_max = 0.0, False, 1.0, 1.0
-        b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, 0.0, 0.0, 0.0
+            b_mean, b_has_var, b_std, b_max = 0.0, False, 1.0, 1.0
+            b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, 0.0, 0.0, 0.0
 
-    sharp_diff = _clip(dense_peak_med - bm25f_peak_med, -2.5, 2.5)
-    w_dense = _clip(0.65 + 0.05 * sharp_diff, 0.48, 0.78)
-    w_bm25f = 1.0 - w_dense
+        sharp_diff = _clip(dense_peak_med - bm25f_peak_med, -2.5, 2.5)
+        w_dense = _clip(0.65 + 0.05 * sharp_diff, 0.48, 0.78)
+        w_bm25f = 1.0 - w_dense
 
-    dense_zs = [_clip((v - d_mean) / d_std, Z_CLIP_LO, Z_CLIP_HI) if d_has_var else 0.0 for v in d_norm]
-    bm25f_zs = (
-        [_clip((v - b_mean) / b_std, Z_CLIP_LO, Z_CLIP_HI) if v > 0.0 else b_miss_z for v in b_norm_all]
-        if b_has_var
-        else [0.0] * n
-    )
-    if d_has_var:
-        d_lo_3s, d_6s = d_mean - 3.0 * d_std, 6.0 * d_std
-        dense_dbsf = [_clip((v - d_lo_3s) / d_6s, 0.0, 1.0) for v in d_norm]
-    else:
-        dense_dbsf = [0.5] * n
-
-    if len(b_pos_norm) >= 2 and b_has_var:
-        b_lo_3s, b_6s = b_mean - 3.0 * b_std, 6.0 * b_std
-        bm25f_dbsf = [_clip(((v if v > 0.0 else b_miss_raw) - b_lo_3s) / b_6s, 0.0, 1.0) for v in b_norm_all]
-    elif len(b_pos_norm) >= 1:
-        bm25f_dbsf = [0.75 if v > 0.0 else 0.25 for v in b_norm_all]
-    else:
-        bm25f_dbsf = [0.0] * n
-
-    sh_d = max(0.25, dense_peak_med)
-    sh_b = max(0.25, bm25f_peak_med) if b_pos_norm else 0.0
-    sh_tot = sh_d + sh_b
-    sa_wd = _clip(sh_d / sh_tot, 0.25, 0.75) if sh_tot > 1e-9 else 0.65
-    sa_wb = 1.0 - sa_wd
-
-    fixed_scores: list[float] = [0.0] * n
-    dbsf_raw: list[float] = [0.0] * n
-    rrf60_raw: list[float] = [0.0] * n
-    sa_rrf_raw: list[float] = [0.0] * n
-    for i, c in enumerate(candidates):
-        dz, bz = dense_zs[i], bm25f_zs[i]
-        eff_bz = max(bz, -0.6) if (b_norm_all[i] <= 0.0 and dz > 1.2) else bz
-        fixed_scores[i] = w_dense * dz + w_bm25f * eff_bz
-        dd, bd = dense_dbsf[i], bm25f_dbsf[i]
-        eff_bd = max(bd, 0.35) if (b_norm_all[i] <= 0.0 and dd > 0.70) else bd
-        dbsf_raw[i] = w_dense * dd + w_bm25f * eff_bd
-        dr = max(1, int(_safe_float(c.get("dense_rank", i + 1), i + 1)))
-        br = (
-            max(1, int(_safe_float(c.get("bm25f_rank", safe_n_elig + 1), safe_n_elig + 1)))
-            if b_norm_all[i] > 0.0
-            else (safe_n_elig + 1)
+        dense_zs = [_clip((v - d_mean) / d_std, Z_CLIP_LO, Z_CLIP_HI) if d_has_var else 0.0 for v in d_norm]
+        bm25f_zs = (
+            [_clip((v - b_mean) / b_std, Z_CLIP_LO, Z_CLIP_HI) if v > 0.0 else b_miss_z for v in b_norm_all]
+            if b_has_var
+            else [0.0] * n
         )
-        rrf60_raw[i] = (1.0 / (60.0 + dr)) + (1.0 / (60.0 + br))
-        sa_rrf_raw[i] = sa_wd * (dd / (60.0 + dr)) + sa_wb * (bd / (60.0 + br))
+        if d_has_var:
+            d_lo_3s, d_6s = d_mean - 3.0 * d_std, 6.0 * d_std
+            dense_dbsf = [_clip((v - d_lo_3s) / d_6s, 0.0, 1.0) for v in d_norm]
+        else:
+            dense_dbsf = [0.5] * n
 
-    ff_zs = _damped_dimensionless_z(fixed_scores)
-    dbsf_fusion_zs = _damped_dimensionless_z(dbsf_raw)
-    rrf_max, rrf_min = max(rrf60_raw), min(rrf60_raw)
-    rrf_rng = (rrf_max - rrf_min) if (rrf_max - rrf_min) > 1e-12 else 1.0
-    sa_max, sa_min = max(sa_rrf_raw), min(sa_rrf_raw)
-    sa_rng = (sa_max - sa_min) if (sa_max - sa_min) > 1e-12 else 1.0
+        if len(b_pos_norm) >= 2 and b_has_var:
+            b_lo_3s, b_6s = b_mean - 3.0 * b_std, 6.0 * b_std
+            bm25f_dbsf = [_clip(((v if v > 0.0 else b_miss_raw) - b_lo_3s) / b_6s, 0.0, 1.0) for v in b_norm_all]
+        elif len(b_pos_norm) >= 1:
+            bm25f_dbsf = [0.75 if v > 0.0 else 0.25 for v in b_norm_all]
+        else:
+            bm25f_dbsf = [0.0] * n
 
-    if 0 < coarse_top_k < n:
-        coarse_scores = [ff_zs[idx] + dbsf_fusion_zs[idx] for idx in range(n)]
-        coarse_tids = [
-            int(c["tid"]) if ("tid" in c and c["tid"] is not None) else idx for idx, c in enumerate(candidates)
-        ]
-        heavy_mask: set[int] | None = set(argpartition_topk_order(coarse_scores, coarse_tids, coarse_top_k))
+        sh_d = max(0.25, dense_peak_med)
+        sh_b = max(0.25, bm25f_peak_med) if b_pos_norm else 0.0
+        sh_tot = sh_d + sh_b
+        sa_wd = _clip(sh_d / sh_tot, 0.25, 0.75) if sh_tot > 1e-9 else 0.65
+        sa_wb = 1.0 - sa_wd
+
+        fixed_scores: list[float] = [0.0] * n
+        dbsf_raw: list[float] = [0.0] * n
+        rrf60_raw: list[float] = [0.0] * n
+        sa_rrf_raw: list[float] = [0.0] * n
+        for i, c in enumerate(candidates):
+            dz, bz = dense_zs[i], bm25f_zs[i]
+            eff_bz = max(bz, -0.6) if (b_norm_all[i] <= 0.0 and dz > 1.2) else bz
+            fixed_scores[i] = w_dense * dz + w_bm25f * eff_bz
+            dd, bd = dense_dbsf[i], bm25f_dbsf[i]
+            eff_bd = max(bd, 0.35) if (b_norm_all[i] <= 0.0 and dd > 0.70) else bd
+            dbsf_raw[i] = w_dense * dd + w_bm25f * eff_bd
+            dr = max(1, int(_safe_float(c.get("dense_rank", i + 1), i + 1)))
+            br = (
+                max(1, int(_safe_float(c.get("bm25f_rank", safe_n_elig + 1), safe_n_elig + 1)))
+                if b_norm_all[i] > 0.0
+                else (safe_n_elig + 1)
+            )
+            rrf60_raw[i] = (1.0 / (60.0 + dr)) + (1.0 / (60.0 + br))
+            sa_rrf_raw[i] = sa_wd * (dd / (60.0 + dr)) + sa_wb * (bd / (60.0 + br))
+
+        ff_zs = _damped_dimensionless_z(fixed_scores)
+        dbsf_fusion_zs = _damped_dimensionless_z(dbsf_raw)
+        rrf_max, rrf_min = max(rrf60_raw), min(rrf60_raw)
+        rrf_rng = (rrf_max - rrf_min) if (rrf_max - rrf_min) > 1e-12 else 1.0
+        sa_max, sa_min = max(sa_rrf_raw), min(sa_rrf_raw)
+        sa_rng = (sa_max - sa_min) if (sa_max - sa_min) > 1e-12 else 1.0
+
+        if 0 < coarse_top_k < n:
+            coarse_scores = [ff_zs[idx] + dbsf_fusion_zs[idx] for idx in range(n)]
+            coarse_tids = [
+                int(c["tid"]) if ("tid" in c and c["tid"] is not None) else idx for idx, c in enumerate(candidates)
+            ]
+            heavy_mask: set[int] | None = set(argpartition_topk_order(coarse_scores, coarse_tids, coarse_top_k))
+        else:
+            heavy_mask = None
     else:
-        heavy_mask = None
+        use_ref = 0 < rk < n
+        ref_end = rk if use_ref else n
+
+        d_vals = [_safe_float(c.get("dense_score", 0.0), 0.0) for c in candidates]
+        d_norm = _normalize_with_ref_slice(d_vals, ref_end)
+        d_ref_norm = d_norm[:ref_end]
+        d_ref_vals = d_vals[:ref_end]
+        d_sorted = sorted(d_ref_norm, reverse=True)
+        d_max = d_sorted[0] if d_sorted else 0.0
+        d_min = d_sorted[-1] if d_sorted else 0.0
+        d_med = _median_sorted(d_sorted)
+        d_top5 = d_sorted[min(4, len(d_sorted) - 1)] if d_sorted else 0.0
+        d_mean = (sum(d_ref_norm) / len(d_ref_norm)) if d_ref_norm else 0.0
+        if len(d_ref_vals) < 2 or max(d_ref_vals) == min(d_ref_vals) or max(abs(v) for v in d_ref_vals) <= 0.0:
+            d_std, d_has_var, d_rng = 1.0, False, 1.0
+        else:
+            d_var = sum((x - d_mean) ** 2 for x in d_ref_norm) / len(d_ref_norm)
+            d_std = math.sqrt(max(0.0, d_var) + _SMOOTH_VAR_EPS * _SMOOTH_VAR_EPS)
+            d_has_var = math.isfinite(d_std) and d_std > 0.0
+            d_std = d_std if d_has_var else 1.0
+            d_rng = (d_max - d_min) + _SMOOTH_VAR_EPS
+
+        d_span_ok = d_max > d_min
+        dense_peak_med = _clip((d_max - d_med) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
+        dense_peak_top5 = _clip((d_max - d_top5) / d_std, 0.0, Z_CLIP_HI) if d_has_var else 0.0
+
+        b_vals = [max(0.0, _safe_float(c.get("bm25f_score", 0.0), 0.0)) for c in candidates]
+        b_norm_all = _normalize_with_ref_slice(b_vals, ref_end)
+        b_pos_ref = [v for v in b_norm_all[:ref_end] if v > 0.0]
+        b_pos_full = [v for v in b_norm_all if v > 0.0]
+        b_pos_stat = b_pos_ref if len(b_pos_ref) >= 2 else b_pos_full
+
+        if len(b_pos_stat) >= 2:
+            b_s = sorted(b_pos_stat, reverse=True)
+            b_max = b_s[0]
+            b_min_pos = b_s[-1]
+            b_med = _median_sorted(b_s)
+            b_top5 = b_s[min(4, len(b_s) - 1)]
+            b_mean = sum(b_pos_stat) / len(b_pos_stat)
+            if b_max == b_min_pos:
+                b_has_var, b_std = False, 1.0
+            else:
+                b_var = sum((x - b_mean) ** 2 for x in b_pos_stat) / len(b_pos_stat)
+                b_std = math.sqrt(max(0.0, b_var) + _SMOOTH_VAR_EPS * _SMOOTH_VAR_EPS)
+                b_has_var = math.isfinite(b_std) and b_std > 0.0
+                b_std = b_std if b_has_var else 1.0
+            if b_has_var:
+                b_min_z = (b_min_pos - b_mean) / b_std
+                b_miss_z = _clip(b_min_z - 0.5, Z_CLIP_LO, Z_CLIP_HI)
+                b_miss_raw = b_min_pos - 0.5 * b_std
+                bm25f_peak_med = _clip((b_max - b_med) / b_std, 0.0, Z_CLIP_HI)
+                bm25f_peak_top5 = _clip((b_max - b_top5) / b_std, 0.0, Z_CLIP_HI)
+            else:
+                b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_mean, 0.0, 0.0
+        elif len(b_pos_stat) == 1:
+            b_mean, b_has_var, b_std, b_max = b_pos_stat[0], False, 1.0, b_pos_stat[0]
+            b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, b_pos_stat[0], 0.0, 0.0
+        else:
+            b_mean, b_has_var, b_std, b_max = 0.0, False, 1.0, 1.0
+            b_miss_z, b_miss_raw, bm25f_peak_med, bm25f_peak_top5 = 0.0, 0.0, 0.0, 0.0
+
+        sharp_diff = _clip(dense_peak_med - bm25f_peak_med, -2.5, 2.5)
+        w_dense = _clip(0.65 + 0.05 * sharp_diff, 0.48, 0.78)
+        w_bm25f = 1.0 - w_dense
+
+        dense_zs = [_clip((v - d_mean) / d_std, Z_CLIP_LO, Z_CLIP_HI) if d_has_var else 0.0 for v in d_norm]
+        bm25f_zs = (
+            [_clip((v - b_mean) / b_std, Z_CLIP_LO, Z_CLIP_HI) if v > 0.0 else b_miss_z for v in b_norm_all]
+            if b_has_var
+            else [0.0] * n
+        )
+        if d_has_var:
+            d_lo_3s, d_6s = d_mean - 3.0 * d_std, 6.0 * d_std
+            dense_dbsf = [_clip((v - d_lo_3s) / d_6s, 0.0, 1.0) for v in d_norm]
+        else:
+            dense_dbsf = [0.5] * n
+
+        if len(b_pos_stat) >= 2 and b_has_var:
+            b_lo_3s, b_6s = b_mean - 3.0 * b_std, 6.0 * b_std
+            bm25f_dbsf = [_clip(((v if v > 0.0 else b_miss_raw) - b_lo_3s) / b_6s, 0.0, 1.0) for v in b_norm_all]
+        elif len(b_pos_stat) >= 1:
+            bm25f_dbsf = [0.75 if v > 0.0 else 0.25 for v in b_norm_all]
+        else:
+            bm25f_dbsf = [0.0] * n
+
+        sh_d = max(0.25, dense_peak_med)
+        sh_b = max(0.25, bm25f_peak_med) if b_pos_stat else 0.0
+        sh_tot = sh_d + sh_b
+        sa_wd = _clip(sh_d / sh_tot, 0.25, 0.75) if sh_tot > 1e-9 else 0.65
+        sa_wb = 1.0 - sa_wd
+
+        fixed_scores = [0.0] * n
+        dbsf_raw = [0.0] * n
+        rrf60_raw = [0.0] * n
+        sa_rrf_raw = [0.0] * n
+        for i, c in enumerate(candidates):
+            dz, bz = dense_zs[i], bm25f_zs[i]
+            eff_bz = max(bz, -0.6) if (b_norm_all[i] <= 0.0 and dz > 1.2) else bz
+            fixed_scores[i] = w_dense * dz + w_bm25f * eff_bz
+            dd, bd = dense_dbsf[i], bm25f_dbsf[i]
+            eff_bd = max(bd, 0.35) if (b_norm_all[i] <= 0.0 and dd > 0.70) else bd
+            dbsf_raw[i] = w_dense * dd + w_bm25f * eff_bd
+            dr = max(1, int(_safe_float(c.get("dense_rank", i + 1), i + 1)))
+            br = (
+                max(1, int(_safe_float(c.get("bm25f_rank", safe_n_elig + 1), safe_n_elig + 1)))
+                if b_norm_all[i] > 0.0
+                else (safe_n_elig + 1)
+            )
+            rrf60_raw[i] = (1.0 / (60.0 + dr)) + (1.0 / (60.0 + br))
+            sa_rrf_raw[i] = sa_wd * (dd / (60.0 + dr)) + sa_wb * (bd / (60.0 + br))
+
+        ff_zs = _damped_z_with_ref_slice(
+            fixed_scores, ref_end, eps=_FUSION_SMOOTH_EPS, z_lo=Z_CLIP_LO, z_hi=Z_CLIP_HI
+        )
+        dbsf_fusion_zs = _damped_z_with_ref_slice(
+            dbsf_raw, ref_end, eps=_FUSION_SMOOTH_EPS, z_lo=Z_CLIP_LO, z_hi=Z_CLIP_HI
+        )
+        rrf_ref = rrf60_raw[:ref_end]
+        rrf_max, rrf_min = max(rrf_ref), min(rrf_ref)
+        rrf_rng = (rrf_max - rrf_min) if (rrf_max - rrf_min) > 1e-12 else 1.0
+        sa_ref = sa_rrf_raw[:ref_end]
+        sa_max, sa_min = max(sa_ref), min(sa_ref)
+        sa_rng = (sa_max - sa_min) if (sa_max - sa_min) > 1e-12 else 1.0
+
+        if 0 < eff_coarse_k < n:
+            coarse_scores = [ff_zs[idx] + dbsf_fusion_zs[idx] for idx in range(n)]
+            coarse_tids = [
+                int(c["tid"]) if ("tid" in c and c["tid"] is not None) else idx for idx, c in enumerate(candidates)
+            ]
+            heavy_mask = set(argpartition_topk_order(coarse_scores, coarse_tids, eff_coarse_k))
+            if novel_k > 0:
+                per_track: dict[str, list[int]] = {}
+                for idx, c in enumerate(candidates):
+                    es = c.get("entry_source", "")
+                    if es in SPECIALIZED_TRACKS:
+                        per_track.setdefault(es, []).append(idx)
+                for idxs in per_track.values():
+                    idxs.sort(key=lambda i: (-coarse_scores[i], coarse_tids[i]))
+                    heavy_mask.update(idxs[:novel_k])
+        else:
+            heavy_mask = None
 
     return {
         "d_norm": d_norm,
@@ -994,6 +1153,8 @@ def extract_joint_pool_features(
     dead_features: frozenset[str] = frozenset(),
     coarse_top_k: int = 48,
     prefer_numpy: bool = True,
+    ref_stat_k: int | None = None,
+    novel_track_heavy_top_k: int | None = None,
 ) -> tuple[Any, list[float]]:
     """Extract 46-dim OOD pool-normalized features with dead-feature pruning & Top-48 cascade.
 
@@ -1009,7 +1170,14 @@ def extract_joint_pool_features(
 
     safe_n_elig = max(1, int(_safe_float(n_elig_turns, 1.0)))
     safe_idf = idf_lookup if isinstance(idf_lookup, Mapping) else {}
-    ps = _compute_channel_pool_stats(candidates, safe_n_elig, coarse_top_k)
+    eff_ref_k = (120 if is_r4_guard_enabled() else 0) if ref_stat_k is None else int(ref_stat_k)
+    ps = _compute_channel_pool_stats(
+        candidates,
+        safe_n_elig,
+        coarse_top_k,
+        ref_stat_k=eff_ref_k,
+        novel_track_heavy_top_k=novel_track_heavy_top_k,
+    )
     fixed_scores: list[float] = ps["fixed_scores"]
 
     # 3. Session cluster support & within-session rank
@@ -1069,7 +1237,8 @@ def extract_joint_pool_features(
         cand_toks.append((ut, at, us, alls, as_))
         lens[i] = len(ut) + len(at)
 
-    log_med_len = math.log(_median_sorted(sorted(lens)) + 1.0)
+    len_ref = lens[:eff_ref_k] if (0 < eff_ref_k < n) else lens
+    log_med_len = math.log(_median_sorted(sorted(len_ref)) + 1.0)
     proj_idx = (
         [_FULL_FEAT_INDEX[fname] for fname in feature_names]
         if (feature_names is not None and tuple(feature_names) != FEATURE_NAMES_V3_FULL)
