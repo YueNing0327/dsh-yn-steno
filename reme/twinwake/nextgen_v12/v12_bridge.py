@@ -237,9 +237,9 @@ def _compute_evidence_snapshot_key(
     *,
     now_utc: datetime,
     q_dim: int | None,
-) -> tuple[str, int | None, str, bool, bool, bool]:
+) -> tuple[str, int | None, str, bool, bool, bool, bool]:
     """Build a strict content+scope+vector+date+mode fingerprint for visible `evidence`."""
-    from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_frontier_enabled, is_p0b1_enabled
+    from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_frontier_enabled, is_p0b1_enabled, is_rc2_enabled
 
     h = blake2b(digest_size=24)
     h.update(f"{len(evidence)}|{q_dim}|".encode("ascii"))
@@ -281,6 +281,7 @@ def _compute_evidence_snapshot_key(
         is_p0b1_enabled(),
         is_fix4_lex_graph_enabled(),
         is_frontier_enabled(),
+        is_rc2_enabled(),
     )
 
 

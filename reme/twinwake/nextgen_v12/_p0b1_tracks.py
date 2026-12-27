@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Steno 3.5.0 P0-B1 Native Multi-Path Pool Upgrade Tracks & Helpers (Pure CPU, Zero New Vectors).
+"""Steno 3.5.0 P0-B1 / Frontier / RC2 Native Multi-Path Pool Upgrade Tracks & Helpers (Pure CPU).
 
-Environment switches (3-mode clean matrix):
-  - Default (`STENO_35_FRONTIER_ENABLED=0`, `STENO_35_P0B1_ENABLED=0`, `STENO_35_FIX4_LEX_GRAPH=0`):
+Environment switches (4-mode clean matrix):
+  - Default (`RC2=0`, `FRONTIER=0`, `P0B1=0`, `FIX4=0`, `MV=""`):
     100% exact Steno v3.4.1 baseline parity (safe for frozen R4 and all upstream tests).
-  - `STENO_35_P0B1_ENABLED=1` (with `FRONTIER=0`, `FIX4=0`):
+  - `STENO_35_P0B1_ENABLED=1` (with `RC2=0`, `FRONTIER=0`, `FIX4=0`):
     Frozen P0-B1 Preset (adaptive `@120/@180/@240`, crowded-only two-pass soft cap + dual SessionBroad,
     Track 1B bilingual FacetRescue, Track 4 temporal-forward state-update `@240` quota 14,
     `EntityPassageGraph2HopClean` `max_df <= 250` cap, Top-120 R4 emit cap).
-  - `STENO_35_FRONTIER_ENABLED=1`:
-    Full Precision-Recall Frontier (`M1-M5`), automatically enabling P0-B1 adaptive pool and M1 Fix 4
-    lexical/graph hygiene (unless `STENO_35_FIX4_LEX_GRAPH=0` is explicitly set) plus M2/M3/M4/M5.
-  - `STENO_35_FRONTIER_RECENCY_K` (default `2`, clamped `[0, 16]`):
-    Working-memory recency tail slot count for Frontier M4 (`0` disables M4 cleanly).
+  - `STENO_35_FRONTIER_ENABLED=1` (with `RC2=0`):
+    Full `v3.5.0-recall-rc1` Precision-Recall Frontier (`M1-M5`), automatically enabling P0-B1
+    adaptive pool and M1 Fix 4 lexical/graph hygiene (unless `STENO_35_FIX4_LEX_GRAPH=0` is
+    explicitly set) plus M2/M3/M4/M5.
+  - `STENO_35_RC2_ENABLED=1`:
+    Full `v3.5.0-recall-rc2` (`A8_RC2_FULL`: R1–R5 on top of Frontier + P0-B1 + Fix4),
+    automatically activating Frontier + P0-B1 + Fix4 (unless `STENO_35_FIX4_LEX_GRAPH=0`),
+    respecting `STENO_35_FRONTIER_RECENCY_K` (default `2`), and emitting 14 finite float keys.
+  - `STENO_35_MV_SIDECAR_PATH` (default `""`):
+    Optional read-only P0-B2 v2 multi-view SQLite sidecar path for calibrated `mv_*` feature
+    attachment (never overwrites original R4 signals).
+  - `STENO_35_MV_SEG_BOOST=0|1` (default `0`):
+    Optional `mv_seg_top2` segment nomination boost when a v2 multi-view sidecar is attached.
   - `STENO_35_R4_GUARD=0|1` (default `0`):
     Opt-in Arm 4a R4 Zero-Drift Guardrails (`ref_stat_k=120`, `coarse_top_k=80`, top-6 specialized-track `heavy_mask`).
 """
@@ -45,6 +53,9 @@ ENV_FIX4_LEX_GRAPH = "STENO_35_FIX4_LEX_GRAPH"
 ENV_TRACK4_QUOTA_240 = "STENO_35_TRACK4_QUOTA_240"
 ENV_FRONTIER_ENABLED = "STENO_35_FRONTIER_ENABLED"
 ENV_FRONTIER_RECENCY_K = "STENO_35_FRONTIER_RECENCY_K"
+ENV_RC2_ENABLED = "STENO_35_RC2_ENABLED"
+ENV_MV_SIDECAR_PATH = "STENO_35_MV_SIDECAR_PATH"
+ENV_MV_SEG_BOOST = "STENO_35_MV_SEG_BOOST"
 
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 SPECIALIZED_TRACKS = frozenset(
@@ -57,16 +68,40 @@ SPECIALIZED_TRACKS = frozenset(
         "ctx_episode",
         "episode_cluster",
         "recency_tail",
+        "sess_spine",
+        "mv_seg",
     }
 )
 DEFAULT_TRACK4_QUOTA_240 = 14
 DEFAULT_FRONTIER_RECENCY_K = 2
 
 
-def is_frontier_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when Steno 3.5.0 Precision-Recall Frontier (M1-M5) is enabled (default False)."""
+def is_rc2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when Steno 3.5.0-recall-rc2 (R1-R5 / A8_RC2_FULL) is enabled (default False)."""
     src = os.environ if env is None else env
+    raw = str(src.get(ENV_RC2_ENABLED, "0")).strip().lower()
+    return raw in _TRUTHY
+
+
+def is_frontier_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when Frontier (M1-M5) is explicitly enabled or implied by STENO_35_RC2_ENABLED=1."""
+    src = os.environ if env is None else env
+    if is_rc2_enabled(src):
+        return True
     raw = str(src.get(ENV_FRONTIER_ENABLED, "0")).strip().lower()
+    return raw in _TRUTHY
+
+
+def get_mv_sidecar_path(env: Mapping[str, str] | None = None) -> str:
+    """Return configured P0-B2 v2 multi-view SQLite sidecar path, or empty string when disabled."""
+    src = os.environ if env is None else env
+    return str(src.get(ENV_MV_SIDECAR_PATH, "") or "").strip()
+
+
+def is_mv_seg_boost_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when opt-in `mv_seg_top2` sidecar nomination boost is enabled (default False)."""
+    src = os.environ if env is None else env
+    raw = str(src.get(ENV_MV_SEG_BOOST, "0")).strip().lower()
     return raw in _TRUTHY
 
 

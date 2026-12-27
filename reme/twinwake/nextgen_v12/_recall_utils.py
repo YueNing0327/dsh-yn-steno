@@ -758,15 +758,20 @@ def _dual_window_assistant(text: str, head_cap: int = 900, tail_cap: int = 600) 
 def _is_fix4_lex_graph_enabled() -> bool:
     """Return True when Fix 4 lexical/graph hygiene is enabled.
 
-    Default is False (v3.4.1 / frozen R4 parity). When STENO_35_FRONTIER_ENABLED=1,
-    defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly overridden (e.g. '0').
+    Default is False (v3.4.1 / frozen R4 parity). When STENO_35_FRONTIER_ENABLED=1 or
+    STENO_35_RC2_ENABLED=1, defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly
+    overridden (e.g. '0').
     """
     import os
 
     raw_opt = os.environ.get("STENO_35_FIX4_LEX_GRAPH")
     if raw_opt is not None and raw_opt.strip() != "":
         return raw_opt.strip().lower() in ("1", "true", "on", "yes")
-    return os.environ.get("STENO_35_FRONTIER_ENABLED", "0").strip().lower() in ("1", "true", "on", "yes")
+    truthy = ("1", "true", "on", "yes")
+    return (
+        os.environ.get("STENO_35_RC2_ENABLED", "0").strip().lower() in truthy
+        or os.environ.get("STENO_35_FRONTIER_ENABLED", "0").strip().lower() in truthy
+    )
 
 
 def tokenize_lexical(text: Any) -> list[str]:
