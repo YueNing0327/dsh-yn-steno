@@ -1,5 +1,5 @@
 /**
- * @yuening0327/dsh-steno-plugin - unified Steno v3 client bundle (read-only memory browser).
+ * @yuening0327/dsh-steno-plugin - unified Steno v3 client bundle (read-only memory browser + cached catalog).
  *
  * Registers two slot contributions (unchanged contract):
  *   - sidebar.panellist / id "memory" / order 21
@@ -8,8 +8,6 @@
  * Reads through the host's merged remePanel RPC gateway (@local/dsh-memory-panel):
  * spaces / list / load / search / diagnostics / hot, scoped to the workspace
  * space the user picks in the header. No auto-memory or dream jobs.
- * The header scope bar keeps "what this session writes to" (from
- * stenoWorkspaces/activeSession) apart from "what the panel is browsing".
  *
  * Hand-written wrapper: no bundler. The host loads this file through
  * window.__ModuleLoader__.load({ id, factory }) and re-reads it on change.
@@ -72,7 +70,7 @@ window.__ModuleLoader__.load({
       diagEndpoint: "服务方式",
       diagProcess: "进程内存",
       diagComponents: "组件",
-      diagHint: "自动记忆和梦境按空间独立配置；面板只读，不触发写入或整理。",
+      diagHint: "自动记忆和梦境按空间独立配置；当前空间只整理顶部所选库，全部空间按预览逐库处理，确认后才执行。",
       tabNotes: "笔记",
       tabSearch: "检索",
       tabIndex: "索引",
@@ -182,11 +180,20 @@ window.__ModuleLoader__.load({
       tagNone: "无标签",
       loadFailed: "读取失败",
       bucketUnknown: "根",
+      legacyViewportHint: "旧宿主兼容模式：按视口渐进读取元数据，点开即读全文",
     };
 
     let hostCtx = null;
     const GATEWAY = "remePanel/";
     const SPACE_KEY = "dmp.space";
+    const MAX_CACHED_SPACES = 8;
+    const MAX_DETAIL_NOTES = 50;
+    const MAX_DETAIL_BYTES = 10 * 1024 * 1024;
+    const VIRTUAL_OVERSCAN = 6;
+    const DEFAULT_VIEWPORT_HEIGHT = 560;
+    const INDEX_ROW_HEIGHT = 46;
+    const VIEWPORT_HYDRATE_CONCURRENCY = 3;
+    const VIEWPORT_HYDRATE_CAP = 24;
 
     function rememberSpace(id) {
       try { if (typeof localStorage !== "undefined") localStorage.setItem(SPACE_KEY, id); } catch { /* ignore */ }
@@ -196,20 +203,75 @@ window.__ModuleLoader__.load({
       try { return typeof localStorage !== "undefined" ? String(localStorage.getItem(SPACE_KEY) || "") : ""; } catch { return ""; }
     }
 
-    // Server errors may contain an opaque space ID, queue excerpts or credentials.
-    // Only an error category may cross the boundary into rendered copy.
+    // Unified root hardening: never render raw loopback URLs, local paths, or unstructured backend errors.
     class PanelError extends Error {}
-
-    function gatewayError(response) {
-      const code = response?.error?.code || "";
-      return /not.?found|unknown|missing/i.test(code) ? T.gatewayMissing : T.gatewayUnavailable;
-    }
 
     function readError(status) {
       if (status === 401 || status === 403) return "无法访问所选记忆库，请检查权限或配置。";
       if (status === 409) return "记忆库配置已更改，请重新读取。";
       if (status === 0 || status === 503) return "所选记忆库暂时无法连接，不会改用其他库。";
       return "读取失败，请稍后重试。";
+    }
+
+    function scrubText(text) {
+      return String(text == null ? "" : text)
+        .replace(/\n\s*at\s[\s\S]*$/, "")
+        .replace(/\b(?:https?|wss?):\/\/(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s"'，。；;）)]*/gi, "本机服务")
+        .replace(/\b(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0)(?::\d+)?/gi, "本机服务")
+        .replace(/(^|[\s"'(（:：=])[A-Za-z]:[\\/][^\s"'，。；;）)]*/g, "$1…")
+        .replace(/(^|[\s"'(（:：=])\\\\[^\s"'，。；;）)]+/g, "$1…")
+        .replace(/(^|[\s"'(（:：=])\/(?:Users|home|root|tmp|var|opt|private|mnt|srv|etc)\/[^\s"'，。；;）)]*/g, "$1…")
+        .trim();
+    }
+
+    const componentLabels = {
+      embedding_store: "向量索引", file_store: "文件存储", file_graph: "文件图谱", keyword_index: "关键词索引",
+    };
+    const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+    const memoryUsage = (value) => typeof value === "string" && /^\d+(\.\d+)? (?:[KMGT]i?)?B$/.test(value) ? value : "";
+    const versionLabel = (value) => typeof value === "string" && /^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$/.test(value) ? value : "—";
+    function isNotePath(path) {
+      return typeof path === "string" && /\.(md|markdown|txt|ya?ml)$/i.test(path)
+        && !/[:\\\p{Cc}]/u.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
+    }
+
+    function gatewayError(response) {
+      const code = response?.error?.code || "";
+      return /not.?found|unknown|no such|missing/i.test(code) ? T.gatewayMissing : T.gatewayUnavailable;
+    }
+
+    function createPanelError(message, extra) {
+      const err = new PanelError(message);
+      if (extra && typeof extra === "object") Object.assign(err, extra);
+      return err;
+    }
+
+    function isUnsupportedMethodError(cause) {
+      if (!cause) return false;
+      if (cause.status === 404 || cause.status === 501) return true;
+      const code = String(cause.code || "");
+      const raw = String(cause.rawError || cause.message || "");
+      if (/^remePanel\/(?:catalog|overview)$/i.test(raw.trim())) return true;
+      return /method.?not.?found|not.?found|unknown|no such|missing|unimplemented|not supported/i.test(code + " " + raw);
+    }
+
+    function isCatalogEnvelope(result) {
+      if (!result || typeof result !== "object") return false;
+      if (result.unchanged === true) return true;
+      if (typeof result.mode === "string" && (result.mode === "full" || result.mode === "delta" || result.mode === "unchanged" || result.mode === "slice")) return true;
+      return Array.isArray(result.items);
+    }
+
+    function isSafeNotePath(path) {
+      return typeof path === "string" && /\.(md|markdown|txt|ya?ml)$/i.test(path)
+        && !/[:\\\p{Cc}]/u.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
+    }
+
+    function isAuthOrRevocationError(cause) {
+      if (!cause) return false;
+      if (cause.status === 401 || cause.status === 403 || cause.status === 409) return true;
+      const text = String(cause.rawError || cause.message || "");
+      return /撤回|revoked|expired|配置已更新|未启用|未知的记忆空间|凭据|forbidden|unauthorized/i.test(text);
     }
 
     function rpcCall(method, args, signal) {
@@ -224,19 +286,6 @@ window.__ModuleLoader__.load({
 
     function isAbort(cause) {
       return Boolean(cause) && (cause.name === "AbortError" || cause.code === "ABORT_ERR" || /abort/i.test(String(cause.message || "")));
-    }
-
-    // Reject machine paths and network details in labels. This is *not*
-    // sufficient for unstructured errors, which are never rendered.
-    function scrubText(text) {
-      return String(text == null ? "" : text)
-        .replace(/\n\s*at\s[\s\S]*$/, "")
-        .replace(/\b(?:https?|wss?):\/\/(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s"'，。；;）)]*/gi, "本机服务")
-        .replace(/\b(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0)(?::\d+)?/gi, "本机服务")
-        .replace(/(^|[\s"'(（:：=])[A-Za-z]:[\\/][^\s"'，。；;）)]*/g, "$1…")
-        .replace(/(^|[\s"'(（:：=])\\\\[^\s"'，。；;）)]+/g, "$1…")
-        .replace(/(^|[\s"'(（:：=])\/(?:Users|home|root|tmp|var|opt|private|mnt|srv|etc)\/[^\s"'，。；;）)]*/g, "$1…")
-        .trim();
     }
 
     /* ---------------------------------------------------------------- text */
@@ -319,13 +368,6 @@ window.__ModuleLoader__.load({
       const date = new Date(ms);
       return pad2(date.getHours()) + ":" + pad2(date.getMinutes()) + ":" + pad2(date.getSeconds());
     }
-
-    const componentLabels = {
-      embedding_store: "向量索引", file_store: "文件存储", file_graph: "文件图谱", keyword_index: "关键词索引",
-    };
-    const isCount = value => Number.isSafeInteger(value) && value >= 0;
-    const memoryUsage = value => typeof value === "string" && /^\d+(\.\d+)? (?:[KMGT]i?)?B$/.test(value) ? value : "";
-    const versionLabel = value => typeof value === "string" && /^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$/.test(value) ? value : "—";
 
     function formatRelative(ms) {
       if (!Number.isFinite(ms)) return "—";
@@ -486,6 +528,8 @@ window.__ModuleLoader__.load({
       const mtimeMs = parseTime(result.mtime);
       const slug = title;
       const readable = readableName(slug, description);
+      const wikiLinks = extractWikiLinksFromLines(lines);
+      const size = typeof result.size === "number" && Number.isFinite(result.size) ? result.size : byteLength(text);
       return {
         path,
         bucket: dirName(path) || T.bucketUnknown,
@@ -498,12 +542,87 @@ window.__ModuleLoader__.load({
         summary: readable !== slug ? (noteSummary(text, fm.bodyStart) || description) : (description || noteSummary(text, fm.bodyStart)),
         mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
         mtimeText: Number.isFinite(mtimeMs) ? formatTime(mtimeMs) : "—",
-        size: byteLength(text),
+        size,
         body: lines.slice(fm.bodyStart).join(NL),
         lineCount: lines.length,
         bodyStart: fm.bodyStart,
         text,
         plain: isPlainText(path),
+        wikiLinks,
+        partial: false,
+        hasBody: true,
+      };
+    }
+
+    function buildCatalogNote(raw) {
+      const path = String(raw && raw.path ? raw.path : "");
+      const mtimeMs = Number.isFinite(raw && raw.mtimeMs) ? raw.mtimeMs : 0;
+      const title = typeof raw?.title === "string" && raw.title.length ? raw.title : stemName(path);
+      return {
+        path,
+        bucket: typeof raw?.bucket === "string" && raw.bucket.length ? raw.bucket : (dirName(path) || T.bucketUnknown),
+        group: typeof raw?.group === "string" && raw.group.length ? raw.group : firstSegment(path),
+        title,
+        slug: typeof raw?.slug === "string" && raw.slug.length ? raw.slug : title,
+        description: typeof raw?.description === "string" ? raw.description : "",
+        kind: typeof raw?.kind === "string" ? raw.kind : "",
+        tags: Array.isArray(raw?.tags) ? raw.tags : [],
+        summary: typeof raw?.summary === "string" ? raw.summary : "",
+        mtimeMs,
+        mtimeText: mtimeMs > 0 ? formatTime(mtimeMs) : "—",
+        size: Number.isFinite(raw?.size) ? raw.size : 0,
+        lineCount: Number.isFinite(raw?.lineCount) ? raw.lineCount : 0,
+        plain: typeof raw?.plain === "boolean" ? raw.plain : isPlainText(path),
+        wikiLinks: Array.isArray(raw?.wikiLinks) ? raw.wikiLinks : [],
+        partial: Boolean(raw?.partial),
+        hasBody: false,
+      };
+    }
+
+    function buildStubNote(path) {
+      const stem = stemName(path);
+      return {
+        path,
+        bucket: dirName(path) || T.bucketUnknown,
+        group: firstSegment(path),
+        title: stem,
+        slug: stem,
+        description: "",
+        kind: "",
+        tags: [],
+        summary: "",
+        mtimeMs: 0,
+        mtimeText: "—",
+        size: 0,
+        lineCount: 0,
+        plain: isPlainText(path),
+        wikiLinks: [],
+        partial: true,
+        hasBody: false,
+      };
+    }
+
+    function stripBodyToMeta(note) {
+      if (!note) return note;
+      if (!note.hasBody && note.text === undefined && note.body === undefined) return note;
+      return {
+        path: note.path,
+        bucket: note.bucket,
+        group: note.group,
+        title: note.title,
+        slug: note.slug,
+        description: note.description,
+        kind: note.kind,
+        tags: note.tags,
+        summary: note.summary,
+        mtimeMs: note.mtimeMs,
+        mtimeText: note.mtimeText,
+        size: note.size,
+        lineCount: note.lineCount,
+        plain: note.plain,
+        wikiLinks: Array.isArray(note.wikiLinks) ? note.wikiLinks : wikiTargetsOf(note),
+        partial: false,
+        hasBody: false,
       };
     }
 
@@ -512,10 +631,8 @@ window.__ModuleLoader__.load({
     const WIKI_PATTERN = /\[\[([^\]\n]+?)\]\]/g;
     const linkCache = new WeakMap();
 
-    function wikiTargetsOf(note) {
-      if (linkCache.has(note)) return linkCache.get(note);
+    function extractWikiLinksFromLines(lines) {
       const found = [];
-      const lines = splitLines(note.text);
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
         if (line.indexOf("[[") === -1) continue;
@@ -529,6 +646,15 @@ window.__ModuleLoader__.load({
           match = WIKI_PATTERN.exec(line);
         }
       }
+      return found;
+    }
+
+    function wikiTargetsOf(note) {
+      if (!note) return [];
+      if (Array.isArray(note.wikiLinks)) return note.wikiLinks;
+      if (typeof note.text !== "string") return [];
+      if (linkCache.has(note)) return linkCache.get(note);
+      const found = extractWikiLinksFromLines(splitLines(note.text));
       linkCache.set(note, found);
       return found;
     }
@@ -598,22 +724,242 @@ window.__ModuleLoader__.load({
       return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
     }
 
-    /* --------------------------------------------------------------- store */
+    /* --------------------------------------------------------- space cache */
 
-    // Match the gateway's load contract before using a path as UI text or
-    // requesting note details. Backend diagnostics are not note paths.
-    function isNotePath(path) {
-      return typeof path === "string" && /\.(md|markdown|txt|ya?ml)$/i.test(path)
-        && !/[:\\\p{Cc}]/u.test(path) && path.split("/").every(part => part && part !== "." && part !== "..");
+    function createSpaceCache(limits) {
+      const maxSpaces = limits && limits.maxSpaces > 0 ? limits.maxSpaces : MAX_CACHED_SPACES;
+      const maxDetails = limits && limits.maxDetails > 0 ? limits.maxDetails : MAX_DETAIL_NOTES;
+      const maxDetailBytes = limits && limits.maxDetailBytes > 0 ? limits.maxDetailBytes : MAX_DETAIL_BYTES;
+      const spaces = new Map();
+
+      function touchSpace(spaceId, record) {
+        spaces.delete(spaceId);
+        spaces.set(spaceId, record);
+        while (spaces.size > maxSpaces) {
+          const oldest = spaces.keys().next().value;
+          spaces.delete(oldest);
+        }
+      }
+
+      function createEntry(spaceId, fingerprint) {
+        return {
+          spaceId,
+          fingerprint: fingerprint || "",
+          version: "",
+          hostMode: "unknown",
+          metaComplete: false,
+          limited: false,
+          paths: [],
+          notes: new Map(),
+          overview: null,
+          hot: null,
+          details: new Map(),
+          detailBytes: 0,
+        };
+      }
+
+      function get(spaceId, expectedFingerprint) {
+        if (!spaceId) return null;
+        const entry = spaces.get(spaceId);
+        if (!entry) return null;
+        if (expectedFingerprint && entry.fingerprint && entry.fingerprint !== expectedFingerprint) {
+          spaces.delete(spaceId);
+          return null;
+        }
+        touchSpace(spaceId, entry);
+        return entry;
+      }
+
+      function ensure(spaceId, fingerprint) {
+        let entry = get(spaceId, fingerprint);
+        if (!entry) {
+          entry = createEntry(spaceId, fingerprint);
+          touchSpace(spaceId, entry);
+        } else if (fingerprint && !entry.fingerprint) {
+          entry.fingerprint = fingerprint;
+        }
+        return entry;
+      }
+
+      function purgeSpace(spaceId) {
+        if (!spaceId) return false;
+        return spaces.delete(spaceId);
+      }
+
+      function retainOnly(validIds) {
+        const keep = new Set(validIds || []);
+        for (const id of Array.from(spaces.keys())) {
+          if (!keep.has(id)) spaces.delete(id);
+        }
+      }
+
+      function clear() {
+        spaces.clear();
+      }
+
+      function getDetail(spaceId, path, expectedMeta) {
+        const entry = spaces.get(spaceId);
+        if (!entry) return null;
+        const slot = entry.details.get(path);
+        if (!slot) return null;
+        if (expectedMeta && !expectedMeta.partial) {
+          const metaMtime = Number.isFinite(expectedMeta.mtimeMs) ? expectedMeta.mtimeMs : 0;
+          const metaSize = Number.isFinite(expectedMeta.size) ? expectedMeta.size : 0;
+          if ((metaMtime > 0 && slot.mtimeMs > 0 && slot.mtimeMs !== metaMtime) ||
+              (metaSize > 0 && slot.size > 0 && slot.size !== metaSize)) {
+            entry.details.delete(path);
+            entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            return null;
+          }
+        }
+        entry.details.delete(path);
+        entry.details.set(path, slot);
+        return slot.note;
+      }
+
+      function setDetail(spaceId, path, fullNote, fingerprint) {
+        if (!spaceId || !path || !fullNote) return;
+        const entry = ensure(spaceId, fingerprint);
+        const existing = entry.details.get(path);
+        if (existing) {
+          entry.details.delete(path);
+          entry.detailBytes = Math.max(0, entry.detailBytes - existing.bytes);
+        }
+        const bytes = Number.isFinite(fullNote.size) && fullNote.size > 0 ? fullNote.size : byteLength(fullNote.text || "");
+        entry.details.set(path, {
+          note: fullNote,
+          mtimeMs: Number.isFinite(fullNote.mtimeMs) ? fullNote.mtimeMs : 0,
+          size: bytes,
+          bytes,
+        });
+        entry.detailBytes += bytes;
+        while (entry.details.size > maxDetails || (entry.detailBytes > maxDetailBytes && entry.details.size > 1)) {
+          const oldestKey = entry.details.keys().next().value;
+          const oldest = entry.details.get(oldestKey);
+          entry.details.delete(oldestKey);
+          entry.detailBytes = Math.max(0, entry.detailBytes - (oldest ? oldest.bytes : 0));
+        }
+      }
+
+      function evictDetails(spaceId, pathsIterable) {
+        const entry = spaces.get(spaceId);
+        if (!entry || !pathsIterable) return;
+        for (const path of pathsIterable) {
+          const slot = entry.details.get(path);
+          if (!slot) continue;
+          entry.details.delete(path);
+          entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+        }
+      }
+
+      function pruneDetailsNotIn(spaceId, validPathsSet, notesMap) {
+        const entry = spaces.get(spaceId);
+        if (!entry) return;
+        for (const [path, slot] of Array.from(entry.details.entries())) {
+          if (!validPathsSet.has(path)) {
+            entry.details.delete(path);
+            entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            continue;
+          }
+          const meta = notesMap ? notesMap.get(path) : null;
+          if (meta && !meta.partial) {
+            if ((meta.mtimeMs > 0 && slot.mtimeMs > 0 && slot.mtimeMs !== meta.mtimeMs) ||
+                (meta.size > 0 && slot.size > 0 && slot.size !== meta.size)) {
+              entry.details.delete(path);
+              entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            }
+          }
+        }
+      }
+
+      return {
+        get,
+        ensure,
+        purgeSpace,
+        retainOnly,
+        clear,
+        getDetail,
+        setDetail,
+        evictDetails,
+        pruneDetailsNotIn,
+        size: () => spaces.size,
+        detailCount: (spaceId) => (spaces.get(spaceId) ? spaces.get(spaceId).details.size : 0),
+      };
     }
 
-    function createStore() {
+    const defaultSpaceCache = createSpaceCache();
+
+    function clearDefaultCache() {
+      defaultSpaceCache.clear();
+    }
+
+    /* ----------------------------------------------------------- virtualizer */
+
+    function estimateNoteHeight(note) {
+      let height = 52;
+      if (note && note.summary) height += 32;
+      if (note && Array.isArray(note.tags) && note.tags.length > 0) height += 22;
+      return height;
+    }
+
+    function buildVirtualOffsets(items, heightFn, gap) {
+      const count = items.length;
+      const offsets = new Float64Array(count + 1);
+      const spacing = typeof gap === "number" ? gap : 0;
+      let acc = 0;
+      for (let i = 0; i < count; i += 1) {
+        offsets[i] = acc;
+        acc += heightFn(items[i], i) + (i + 1 < count ? spacing : 0);
+      }
+      offsets[count] = acc;
+      return offsets;
+    }
+
+    function lowerBound(offsets, target) {
+      let lo = 0;
+      let hi = offsets.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    function computeVirtualWindow(items, offsets, scrollTop, viewportHeight, overscan) {
+      const total = items.length;
+      if (total === 0) {
+        return { start: 0, end: 0, topHeight: 0, bottomHeight: 0, totalHeight: 0 };
+      }
+      const totalHeight = offsets[total];
+      const viewH = Math.max(120, Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT);
+      const top = Math.max(0, Math.min(Number.isFinite(scrollTop) ? scrollTop : 0, totalHeight));
+      const pad = Number.isFinite(overscan) ? overscan : VIRTUAL_OVERSCAN;
+      const firstVisible = Math.max(0, lowerBound(offsets, top) - 1);
+      const lastVisible = Math.min(total, lowerBound(offsets, top + viewH) + 1);
+      const start = Math.max(0, firstVisible - pad);
+      const end = Math.min(total, lastVisible + pad);
+      const topHeight = offsets[start];
+      const bottomHeight = Math.max(0, totalHeight - offsets[end]);
+      return { start, end, topHeight, bottomHeight, totalHeight };
+    }
+
+    /* --------------------------------------------------------------- store */
+
+    function createStore(storeOptions) {
+      const opts = storeOptions || {};
+      const spaceCache = opts.spaceCache || createSpaceCache();
       const state = {
         listStatus: "idle",
         listError: "",
         paths: [],
         limited: false,
         notes: new Map(),
+        overview: null,
+        catalogVersion: "",
+        spaceFingerprint: "",
+        hostMode: "unknown",
+        metaComplete: true,
         indexStatus: "idle",
         indexLoaded: 0,
         indexTotal: 0,
@@ -624,26 +970,46 @@ window.__ModuleLoader__.load({
         selection: 0,
         hot: { status: "idle", error: "", data: null },
         diag: { status: "idle", error: "", data: null, space: "" },
+        rebuildAuth: null,
         generation: 0,
         revision: 0,
       };
       let snapshot = null;
       const listeners = new Set();
       let listController = null;
+      let hydrateController = null;
       let discovery = 0;
-      let lastChoice = recallSpace();
+      // Keep the last selection across transient removal even without localStorage.
+      let lastSelectedSpace = "";
+      let hostSupportsCatalog = null; // null = unknown, true = supports catalog, false = old host fallback
+      let catalogInFlight = false;
+      const inFlightLoads = new Map();
+
+      function fingerprintOf(spaceId) {
+        const hit = state.spaces.list.find((item) => item.id === spaceId);
+        return hit && typeof hit.fingerprint === "string" ? hit.fingerprint : "";
+      }
 
       // A selection belongs to a panel instance. Ignore late replies even
       // after an A -> B -> A switch, or a same-ID configuration refresh.
       async function callEnvelope(method, input = {}, signal) {
         const { space, selection } = state;
-        if (!space) throw new PanelError(T.spacePick);
+        if (!space) throw createPanelError(T.spacePick, { status: 400 });
         const response = await rpcCall(GATEWAY + method, { input: { ...input, space } }, signal);
         if (selection !== state.selection) throw new DOMException("Space changed", "AbortError");
-        if (!response || !response.ok) throw new PanelError(gatewayError(response));
+        if (!response || !response.ok) {
+          const rawErr = response && response.error ? String(response.error.message || response.error.code || "") : "";
+          const code = response && response.error && response.error.code ? String(response.error.code) : "";
+          throw createPanelError(gatewayError(response), { code, rawError: rawErr });
+        }
         const result = response.value;
-        if (typeof result !== "object" || result === null) throw new PanelError(T.badResponse);
-        if (result.ok !== true) throw new PanelError(readError(result.status));
+        if (typeof result !== "object" || result === null) throw createPanelError(T.badResponse);
+        if (result.ok !== true) {
+          throw createPanelError(readError(result.status), {
+            status: result.status || 0,
+            rawError: result.error || "",
+          });
+        }
         return result;
       }
 
@@ -653,7 +1019,12 @@ window.__ModuleLoader__.load({
           listError: state.listError,
           paths: state.paths,
           limited: state.limited,
-          notes: new Map(state.notes),
+          notes: state.notes,
+          overview: state.overview,
+          catalogVersion: state.catalogVersion,
+          spaceFingerprint: state.spaceFingerprint,
+          hostMode: state.hostMode,
+          metaComplete: state.metaComplete,
           indexStatus: state.indexStatus,
           indexLoaded: state.indexLoaded,
           indexTotal: state.indexTotal,
@@ -664,6 +1035,7 @@ window.__ModuleLoader__.load({
           selection: state.selection,
           hot: state.hot,
           diag: state.diag,
+          rebuildAuth: state.rebuildAuth,
           revision: state.revision,
         };
       }
@@ -684,70 +1056,92 @@ window.__ModuleLoader__.load({
         return snapshot;
       }
 
-      async function loadIndex() {
-        const generation = state.generation;
-        const missing = [];
-        for (const path of state.paths) if (!state.notes.has(path)) missing.push(path);
-        state.indexTotal = state.paths.length;
-        state.indexLoaded = state.notes.size;
-        state.indexStatus = missing.length ? "loading" : "ready";
-        state.indexError = "";
-        publish();
-        if (!missing.length) return;
-        let cursor = 0;
-        let failed = 0;
-        let sincePublish = 0;
-        const worker = async () => {
-          for (;;) {
-            const index = cursor;
-            cursor += 1;
-            if (index >= missing.length) return;
-            if (generation !== state.generation) return;
-            const path = missing[index];
-            try {
-              const result = await callEnvelope("load", { path });
-              if (generation !== state.generation) return;
-              state.notes.set(path, buildNote(path, result));
-            } catch (cause) {
-              if (generation !== state.generation) return;
-              if (isAbort(cause)) return;
-              failed += 1;
-            }
-            state.indexLoaded = state.notes.size;
-            sincePublish += 1;
-            if (sincePublish >= 6) { sincePublish = 0; publish(); }
-          }
-        };
-        const workers = [];
-        for (let i = 0; i < 5; i += 1) workers.push(worker());
-        await Promise.all(workers);
-        if (generation !== state.generation) return;
-        state.indexStatus = "ready";
-        state.indexError = failed ? String(failed) + " 个文件读取失败" : "";
+      function syncCacheFromState() {
+        if (!state.space) return;
+        const entry = spaceCache.ensure(state.space, state.spaceFingerprint);
+        entry.fingerprint = state.spaceFingerprint || entry.fingerprint;
+        entry.version = state.catalogVersion;
+        entry.hostMode = state.hostMode;
+        entry.metaComplete = state.metaComplete;
+        entry.limited = state.limited;
+        entry.paths = state.paths;
+        entry.notes = state.notes;
+        entry.overview = state.overview;
+        if (state.hot.status === "ready" && state.hot.data) entry.hot = state.hot.data;
+      }
+
+      function clearCurrentSpaceOnRevocation(spaceId, errorText) {
+        spaceCache.purgeSpace(spaceId);
+        if (state.space !== spaceId) return;
+        if (hydrateController) hydrateController.abort();
+        state.paths = [];
+        state.notes = new Map();
+        state.overview = null;
+        state.catalogVersion = "";
+        state.indexLoaded = 0;
+        state.indexTotal = 0;
+        state.indexStatus = "idle";
+        state.listStatus = "error";
+        state.listError = errorText;
+        state.hot = { status: "error", error: errorText, data: null };
         publish();
       }
 
-      async function loadSpaces(onlyIfChanged = false) {
+      async function loadSpaces(onlyIfChanged = false, options = {}) {
         const sequence = ++discovery;
-        if (!onlyIfChanged) {
+        const isRefresh = Boolean(options && options.refresh);
+        if (!onlyIfChanged && !isRefresh) {
           state.spaces = { status: "loading", error: "", list: state.spaces.list, enabled: state.spaces.enabled };
           publish();
         }
         try {
           const response = await rpcCall(GATEWAY + "spaces", {});
           if (discovery !== sequence) return;
-          if (!response || !response.ok) throw new PanelError(gatewayError(response));
+          if (!response || !response.ok) throw createPanelError(gatewayError(response));
           const value = response.value || {};
-          if (!value.ok || !Array.isArray(value.spaces)) throw new PanelError(T.badResponse);
+          if (!value.ok || !Array.isArray(value.spaces)) throw createPanelError(T.badResponse, { rawError: value.error || "" });
           const list = value.spaces.filter((item) => item && typeof item.id === "string" && item.id);
           const spaces = { status: "ready", error: "", list, enabled: value.enabled !== false };
-          if (onlyIfChanged && JSON.stringify(state.spaces) === JSON.stringify(spaces)) return;
+
+          if (!spaces.enabled) {
+            spaceCache.clear();
+          } else {
+            spaceCache.retainOnly(list.map((item) => item.id));
+            for (const item of list) {
+              if (item.fingerprint) {
+                const cached = spaceCache.get(item.id);
+                if (cached && cached.fingerprint && cached.fingerprint !== item.fingerprint) {
+                  spaceCache.purgeSpace(item.id);
+                }
+              }
+            }
+          }
+
+          if (onlyIfChanged && !isRefresh && JSON.stringify(state.spaces) === JSON.stringify(spaces)) return;
+
+          const prevSpace = state.space;
+          const prevFingerprint = state.spaceFingerprint;
           state.spaces = spaces;
-          const pick = lastChoice ? list.find((item) => item.id === lastChoice) : list.length === 1 ? list[0] : null;
+
+          const saved = prevSpace || lastSelectedSpace || recallSpace();
+          const pick = saved ? list.find((item) => item.id === saved) : list.length === 1 ? list[0] : null;
+          const targetId = spaces.enabled && pick ? pick.id : "";
+          const targetFp = pick && typeof pick.fingerprint === "string" ? pick.fingerprint : "";
+
+          // Explicit refresh on the same valid space: keep cached data visible and
+          // incrementally revalidate instead of wiping everything.
+          if (isRefresh && targetId && targetId === prevSpace && (!targetFp || !prevFingerprint || targetFp === prevFingerprint)) {
+            state.spaceFingerprint = targetFp || prevFingerprint;
+            publish();
+            await Promise.all([loadCatalog({ refresh: true }), loadHot({ refresh: true })]);
+            return;
+          }
+
           // Never replace a removed/unavailable choice with another space.
-          await setSpace(spaces.enabled && pick ? pick.id : "");
+          await setSpace(targetId);
         } catch (cause) {
           if (discovery !== sequence) return;
+          if (isAuthOrRevocationError(cause)) spaceCache.clear();
           resetSpace("");
           state.spaces = { status: "error", error: messageOf(cause), list: [], enabled: true };
           state.listStatus = "error";
@@ -758,13 +1152,21 @@ window.__ModuleLoader__.load({
 
       function resetSpace(id) {
         if (listController) listController.abort();
+        if (hydrateController) hydrateController.abort();
+        catalogInFlight = false;
+        inFlightLoads.clear();
         state.space = id;
+        state.spaceFingerprint = id ? fingerprintOf(id) : "";
         state.selection += 1;
         state.generation += 1;
         state.listStatus = "idle";
         state.listError = "";
         state.paths = [];
         state.notes = new Map();
+        state.overview = null;
+        state.catalogVersion = "";
+        state.hostMode = "unknown";
+        state.metaComplete = true;
         state.limited = false;
         state.indexStatus = "idle";
         state.indexError = "";
@@ -773,30 +1175,77 @@ window.__ModuleLoader__.load({
         state.search = { status: "idle", query: "", error: "", results: [], counts: null, empty: null, answer: "" };
         state.hot = { status: "idle", error: "", data: null };
         state.diag = { status: "idle", error: "", data: null, space: "" };
+        state.rebuildAuth = null;
       }
 
       async function setSpace(id) {
         if (id && (!state.spaces.enabled || !state.spaces.list.some((item) => item.id === id))) throw new PanelError(T.spacePick);
         resetSpace(id);
         if (id) {
-          lastChoice = id;
+          lastSelectedSpace = id;
           rememberSpace(id);
         }
+
+        if (!id) {
+          publish();
+          return;
+        }
+
+        const expectedFp = state.spaceFingerprint;
+        const cached = spaceCache.get(id, expectedFp);
+        if (cached && cached.paths.length > 0 && (cached.version || cached.hostMode === "legacy")) {
+          state.paths = cached.paths;
+          state.notes = cached.notes;
+          state.overview = cached.overview;
+          state.catalogVersion = cached.version;
+          state.spaceFingerprint = cached.fingerprint || expectedFp;
+          state.hostMode = cached.hostMode;
+          state.metaComplete = cached.metaComplete;
+          state.limited = cached.limited;
+          state.listStatus = "ready";
+          state.indexTotal = cached.paths.length;
+          state.indexLoaded = cached.metaComplete ? cached.notes.size : countHydrated(cached.notes);
+          state.indexStatus = cached.metaComplete ? "ready" : "viewport";
+          if (cached.hot) state.hot = { status: "ready", error: "", data: cached.hot };
+          publish();
+          await Promise.all([
+            loadCatalog({ revalidate: true }),
+            cached.hot ? Promise.resolve() : loadHot(),
+            loadRebuildCapability(),
+          ]);
+          return;
+        }
+
         publish();
-        if (id) await Promise.all([loadList(), loadHot()]);
+        await Promise.all([loadCatalog(), loadHot(), loadRebuildCapability()]);
       }
 
-      async function loadHot() {
+      function countHydrated(notesMap) {
+        let count = 0;
+        for (const note of notesMap.values()) if (!note.partial) count += 1;
+        return count;
+      }
+
+      async function loadHot(options = {}) {
         if (!state.space) return;
-        const pending = { status: "loading", error: "", data: null };
+        const space = state.space;
+        const isRefresh = Boolean(options && options.refresh);
+        const pending = { status: "loading", error: "", data: isRefresh ? state.hot.data : null };
         state.hot = pending;
         publish();
         try {
           const value = await callEnvelope("hot");
           if (state.hot !== pending) return;
           state.hot = { status: "ready", error: "", data: value };
+          const entry = spaceCache.ensure(space, state.spaceFingerprint);
+          entry.hot = value;
         } catch (cause) {
+          if (isAbort(cause)) return;
           if (state.hot !== pending) return;
+          if (isAuthOrRevocationError(cause)) {
+            const entry = spaceCache.get(space);
+            if (entry) entry.hot = null;
+          }
           state.hot = { status: "error", error: messageOf(cause), data: null };
         }
         publish();
@@ -813,51 +1262,398 @@ window.__ModuleLoader__.load({
           if (state.diag !== pending) return;
           state.diag = { status: "ready", error: "", data: value, space };
         } catch (cause) {
+          if (isAbort(cause)) return;
           if (state.diag !== pending) return;
           state.diag = { status: "error", error: messageOf(cause), data: null, space };
         }
         publish();
       }
 
-      async function loadList() {
+      function applyListPaths(space, result, mode) {
+        const files = Array.isArray(result.files) ? result.files.filter(isSafeNotePath) : [];
+        const fileSet = new Set(files);
+        const nextNotes = new Map();
+        let hydrated = 0;
+        for (const path of files) {
+          const existing = state.notes.get(path);
+          if (existing && !existing.partial) {
+            nextNotes.set(path, existing);
+            hydrated += 1;
+          } else {
+            nextNotes.set(path, existing || buildStubNote(path));
+          }
+        }
+        spaceCache.pruneDetailsNotIn(space, fileSet, nextNotes);
+        state.hostMode = mode;
+        state.metaComplete = false;
+        state.paths = files;
+        state.notes = nextNotes;
+        state.overview = null;
+        state.catalogVersion = "";
+        state.limited = Boolean(result.limited);
+        state.listStatus = "ready";
+        state.listError = "";
+        state.generation += 1;
+        state.indexTotal = files.length;
+        state.indexLoaded = hydrated;
+        state.indexStatus = mode === "catalog-warming" ? "catalog" : "viewport";
+        state.indexError = "";
+        if (mode !== "catalog-warming") syncCacheFromState();
+        publish();
+      }
+
+      async function loadListLegacy(controller, space) {
+        const result = await callEnvelope("list", {}, controller.signal);
+        if (controller.signal.aborted) return;
+        applyListPaths(space, result, "legacy");
+      }
+
+      async function loadCatalog(options = {}) {
         if (!state.space) return;
+        const space = state.space;
+        const revalidate = Boolean(options && options.revalidate);
+        const refresh = Boolean(options && options.refresh);
         if (listController) listController.abort();
         listController = new AbortController();
         const controller = listController;
-        state.listStatus = "loading";
-        state.listError = "";
-        publish();
-        try {
-          const result = await callEnvelope("list", {}, controller.signal);
-          if (controller.signal.aborted) return;
-          const files = Array.isArray(result.files) ? result.files.filter(isNotePath) : [];
-          state.paths = files;
-          state.limited = Boolean(result.limited);
-          state.listStatus = "ready";
-          state.generation += 1;
-          const keep = new Map();
-          for (const path of files) if (state.notes.has(path)) keep.set(path, state.notes.get(path));
-          state.notes = keep;
+
+        if (!revalidate && !refresh && state.paths.length === 0) {
+          state.listStatus = "loading";
+          state.listError = "";
           publish();
-          await loadIndex();
+        }
+
+        if (hostSupportsCatalog === false) {
+          try {
+            await loadListLegacy(controller, space);
+          } catch (cause) {
+            if (controller.signal.aborted || isAbort(cause)) return;
+            if (isAuthOrRevocationError(cause)) {
+              clearCurrentSpaceOnRevocation(space, messageOf(cause));
+              return;
+            }
+            state.listStatus = "error";
+            state.listError = messageOf(cause);
+            publish();
+          }
+          return;
+        }
+
+        const isColdOpen = !revalidate && !refresh && state.paths.length === 0;
+        let catalogSettled = false;
+        let fastListPromise = null;
+        let fastListResult = null;
+        let fastListError = null;
+        catalogInFlight = true;
+
+        // Non-blocking cold open: fetch lightweight path list in parallel with `catalog`
+        // so visible virtualized rows render immediately without waiting for cold disk scans.
+        if (isColdOpen) {
+          fastListPromise = callEnvelope("list", {}, controller.signal).then(
+            (res) => {
+              fastListResult = res;
+              if (!controller.signal.aborted && !catalogSettled && state.space === space && state.paths.length === 0) {
+                applyListPaths(space, res, "catalog-warming");
+              }
+              return res;
+            },
+            (err) => {
+              fastListError = err;
+              return null;
+            }
+          );
+        }
+
+        const finishLegacyFallback = async () => {
+          hostSupportsCatalog = false;
+          catalogInFlight = false;
+          if (fastListPromise) {
+            await fastListPromise;
+            if (controller.signal.aborted) return;
+            if (fastListResult) {
+              applyListPaths(space, fastListResult, "legacy");
+              return;
+            }
+            if (fastListError) throw fastListError;
+          }
+          await loadListLegacy(controller, space);
+        };
+
+        try {
+          const req = { includeOverview: true };
+          if (state.catalogVersion) {
+            req.ifVersion = state.catalogVersion;
+            req.sinceVersion = state.catalogVersion;
+          }
+          if (refresh) req.force = true;
+
+          const result = await callEnvelope("catalog", req, controller.signal);
+          catalogSettled = true;
+          catalogInFlight = false;
+          if (controller.signal.aborted) return;
+
+          if (!isCatalogEnvelope(result)) {
+            await finishLegacyFallback();
+            return;
+          }
+
+          hostSupportsCatalog = true;
+          const resultFp = typeof result.spaceFingerprint === "string" ? result.spaceFingerprint : "";
+          if (resultFp && state.spaceFingerprint && resultFp !== state.spaceFingerprint) {
+            // Same spaceId was reconfigured underneath us: purge stale detail cache.
+            spaceCache.purgeSpace(space);
+          }
+          if (resultFp) state.spaceFingerprint = resultFp;
+
+          if (result.mode === "unchanged" || result.unchanged === true) {
+            state.hostMode = "catalog";
+            state.limited = Boolean(result.limited);
+            state.metaComplete = result.metaComplete !== false;
+            if (typeof result.version === "string" && result.version) state.catalogVersion = result.version;
+            const changed = state.listStatus !== "ready" || state.listError !== "";
+            state.listStatus = "ready";
+            state.listError = "";
+            state.indexStatus = state.metaComplete ? "ready" : "viewport";
+            syncCacheFromState();
+            if (changed) publish();
+            return;
+          }
+
+          if (result.mode === "delta") {
+            const files = Array.isArray(result.files) ? result.files.filter(isSafeNotePath) : state.paths;
+            const nextNotes = new Map(state.notes);
+            const removed = Array.isArray(result.removed) ? result.removed : [];
+            const upserted = Array.isArray(result.upserted) ? result.upserted : [];
+            const invalidatePaths = [];
+
+            for (const path of removed) {
+              nextNotes.delete(path);
+              invalidatePaths.push(path);
+            }
+            for (const raw of upserted) {
+              if (!raw || !isSafeNotePath(raw.path)) continue;
+              nextNotes.set(raw.path, buildCatalogNote(raw));
+              invalidatePaths.push(raw.path);
+            }
+            spaceCache.evictDetails(space, invalidatePaths);
+
+            state.hostMode = "catalog";
+            state.paths = files;
+            state.notes = nextNotes;
+            state.overview = result.overview || null;
+            state.catalogVersion = typeof result.version === "string" ? result.version : "";
+            state.limited = Boolean(result.limited);
+            state.metaComplete = result.metaComplete !== false;
+            state.listStatus = "ready";
+            state.listError = "";
+            state.indexTotal = files.length;
+            state.indexLoaded = state.metaComplete ? nextNotes.size : countHydrated(nextNotes);
+            state.indexStatus = state.metaComplete ? "ready" : "viewport";
+            state.indexError = "";
+            syncCacheFromState();
+            publish();
+            return;
+          }
+
+          // Full lightweight catalog response (NO full bodies).
+          const items = Array.isArray(result.items) ? result.items : [];
+          const files = Array.isArray(result.files)
+            ? result.files.filter(isSafeNotePath)
+            : items.map((item) => item && item.path).filter(isSafeNotePath);
+          const nextNotes = new Map();
+          for (const raw of items) {
+            if (!raw || !isSafeNotePath(raw.path)) continue;
+            nextNotes.set(raw.path, buildCatalogNote(raw));
+          }
+          for (const path of files) {
+            if (!nextNotes.has(path)) nextNotes.set(path, buildStubNote(path));
+          }
+          spaceCache.pruneDetailsNotIn(space, new Set(files), nextNotes);
+
+          state.hostMode = "catalog";
+          state.paths = files;
+          state.notes = nextNotes;
+          state.overview = result.overview || null;
+          state.catalogVersion = typeof result.version === "string" ? result.version : "";
+          state.limited = Boolean(result.limited);
+          state.metaComplete = result.metaComplete !== false;
+          state.listStatus = "ready";
+          state.listError = "";
+          state.generation += 1;
+          state.indexTotal = files.length;
+          state.indexLoaded = state.metaComplete ? nextNotes.size : countHydrated(nextNotes);
+          state.indexStatus = state.metaComplete ? "ready" : "viewport";
+          state.indexError = "";
+          syncCacheFromState();
+          publish();
         } catch (cause) {
+          catalogSettled = true;
+          catalogInFlight = false;
           if (controller.signal.aborted || isAbort(cause)) return;
+          // Backward compatibility: fall back to old host's `list` + viewport-only hydration.
+          if (isUnsupportedMethodError(cause)) {
+            try {
+              await finishLegacyFallback();
+              return;
+            } catch (fallbackCause) {
+              if (controller.signal.aborted || isAbort(fallbackCause)) return;
+              if (isAuthOrRevocationError(fallbackCause)) {
+                clearCurrentSpaceOnRevocation(space, messageOf(fallbackCause));
+                return;
+              }
+              state.listStatus = "error";
+              state.listError = messageOf(fallbackCause);
+              publish();
+              return;
+            }
+          }
+          if (isAuthOrRevocationError(cause)) {
+            clearCurrentSpaceOnRevocation(space, messageOf(cause));
+            return;
+          }
+          if (fastListResult && state.paths.length > 0) {
+            state.hostMode = "legacy";
+            state.indexStatus = "viewport";
+            state.indexError = messageOf(cause);
+            syncCacheFromState();
+            publish();
+            return;
+          }
           state.listStatus = "error";
           state.listError = messageOf(cause);
           publish();
         }
       }
 
+      /**
+       * Viewport-scoped progressive metadata hydration.
+       * Complete no-op on new hosts where `metaComplete === true`.
+       * On old hosts, only hydrates the currently visible slice (never 749+ notes at once).
+       */
+      async function hydrateViewport(visiblePaths) {
+        if (!state.space || state.metaComplete || catalogInFlight) return;
+        const targets = [];
+        for (const path of Array.isArray(visiblePaths) ? visiblePaths : []) {
+          const note = state.notes.get(path);
+          if (note && note.partial && targets.indexOf(path) === -1) targets.push(path);
+          if (targets.length >= VIEWPORT_HYDRATE_CAP) break;
+        }
+        if (!targets.length) return;
+
+        if (hydrateController) hydrateController.abort();
+        hydrateController = new AbortController();
+        const controller = hydrateController;
+        const generation = state.generation;
+        const space = state.space;
+
+        let cursor = 0;
+        let updated = 0;
+        let nextNotes = null;
+        const commitBatch = () => {
+          if (!nextNotes || generation !== state.generation) return;
+          state.notes = nextNotes;
+          nextNotes = null;
+          state.indexLoaded = countHydrated(state.notes);
+          state.indexStatus = state.indexLoaded >= state.indexTotal && state.indexTotal > 0 ? "ready" : "viewport";
+          syncCacheFromState();
+          publish();
+        };
+
+        const worker = async () => {
+          for (;;) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= targets.length) return;
+            if (controller.signal.aborted || generation !== state.generation) return;
+            const path = targets[idx];
+            const current = (nextNotes || state.notes).get(path);
+            if (!current || !current.partial) continue;
+            try {
+              const result = await callEnvelope("load", { path }, controller.signal);
+              if (controller.signal.aborted || generation !== state.generation) return;
+              const fullNote = buildNote(path, result);
+              spaceCache.setDetail(space, path, fullNote, state.spaceFingerprint);
+              if (!nextNotes) nextNotes = new Map(state.notes);
+              nextNotes.set(path, stripBodyToMeta(fullNote));
+              updated += 1;
+              if (updated >= 6) {
+                updated = 0;
+                commitBatch();
+              }
+            } catch (cause) {
+              if (controller.signal.aborted || isAbort(cause) || generation !== state.generation) return;
+              if (isAuthOrRevocationError(cause)) {
+                clearCurrentSpaceOnRevocation(space, messageOf(cause));
+                return;
+              }
+            }
+          }
+        };
+
+        const workers = [];
+        const concurrency = Math.min(VIEWPORT_HYDRATE_CONCURRENCY, targets.length);
+        for (let i = 0; i < concurrency; i += 1) workers.push(worker());
+        await Promise.all(workers);
+        commitBatch();
+      }
+
+      async function loadList() {
+        return loadCatalog({ refresh: true });
+      }
+
+      // Kept on store API for backward compatibility; never triggers a full-space scan.
+      async function loadIndex() {
+        if (state.metaComplete) return;
+        await hydrateViewport(state.paths.slice(0, VIEWPORT_HYDRATE_CAP));
+      }
+
+      function peekDetail(path) {
+        if (!state.space || !path) return null;
+        return spaceCache.getDetail(state.space, path, state.notes.get(path));
+      }
+
       async function ensureNote(path) {
-        const existing = state.notes.get(path);
-        if (existing) return existing;
+        if (!state.space) throw new Error(T.spacePick);
+        const space = state.space;
         const selection = state.selection;
-        const result = await callEnvelope("load", { path });
-        if (selection !== state.selection) throw new DOMException("Space changed", "AbortError");
-        const note = buildNote(path, result);
-        state.notes.set(path, note);
-        publish();
-        return note;
+        const meta = state.notes.get(path);
+        const cached = spaceCache.getDetail(space, path, meta);
+        if (cached) return cached;
+
+        const key = String(selection) + ":" + path;
+        if (inFlightLoads.has(key)) return inFlightLoads.get(key);
+
+        const promise = (async () => {
+          try {
+            const result = await callEnvelope("load", { path });
+            if (selection !== state.selection) throw new DOMException("Space changed", "AbortError");
+            const fullNote = buildNote(path, result);
+            spaceCache.setDetail(space, path, fullNote, state.spaceFingerprint);
+            const currentMeta = state.notes.get(path);
+            if (!currentMeta || currentMeta.partial || currentMeta.mtimeMs !== fullNote.mtimeMs || currentMeta.size !== fullNote.size) {
+              const nextNotes = new Map(state.notes);
+              nextNotes.set(path, stripBodyToMeta(fullNote));
+              state.notes = nextNotes;
+              if (!state.metaComplete) {
+                state.indexLoaded = countHydrated(state.notes);
+                if (state.indexLoaded >= state.indexTotal && state.indexTotal > 0) state.indexStatus = "ready";
+              }
+              syncCacheFromState();
+              publish();
+            }
+            return fullNote;
+          } catch (cause) {
+            if (!isAbort(cause) && isAuthOrRevocationError(cause)) {
+              clearCurrentSpaceOnRevocation(space, messageOf(cause));
+            }
+            throw cause;
+          } finally {
+            inFlightLoads.delete(key);
+          }
+        })();
+
+        inFlightLoads.set(key, promise);
+        return promise;
       }
 
       async function runSearch(query) {
@@ -874,7 +1670,7 @@ window.__ModuleLoader__.load({
           const result = await callEnvelope("search", { query: text, limit: 30 });
           if (state.search !== pending) return;
           const metadata = result.metadata || {};
-          const results = Array.isArray(metadata.results) ? metadata.results.filter(item =>
+          const results = Array.isArray(metadata.results) ? metadata.results.filter((item) =>
             isNotePath(item?.path) && isCount(item.start_line) && isCount(item.end_line)) : [];
           const counts = metadata.counts;
           state.search = {
@@ -895,7 +1691,67 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return { subscribe, getSnapshot, loadSpaces, setSpace, loadList, loadIndex, ensureNote, runSearch, loadHot, loadDiagnostics, peek: (path) => state.notes.get(path) };
+      function invalidateSpaceCache(targetSpaceId) {
+        const id = typeof targetSpaceId === "string" && targetSpaceId ? targetSpaceId : state.space;
+        if (id) spaceCache.purgeSpace(id);
+        if (id && id === state.space) {
+          state.notes = new Map();
+          state.catalogVersion = "";
+          state.overview = null;
+          state.diag = { status: "idle", error: "", data: null, space: "" };
+          publish();
+        }
+      }
+
+      async function loadRebuildCapability(explicitSessionId) {
+        const { space, selection } = state;
+        if (!space) return;
+        const sessionId = (typeof explicitSessionId === "string" && explicitSessionId.trim())
+          ? explicitSessionId.trim()
+          : rebuildMainSessionId(hostCtx);
+        if (!sessionId) {
+          state.rebuildAuth = { sessionId: "", boundSpaceId: "", writable: false, ready: false, reason: T_REBUILD.errNoSession };
+          publish();
+          return;
+        }
+        try {
+          const response = await rpcCall(REBUILD_GATEWAY + "capability", { input: { sessionId, expectedSpaceId: space, ownerSelection: true } });
+          if (selection !== state.selection || space !== state.space) return;
+          const envelope = response && response.ok ? response.value : null;
+          if (envelope && envelope.ok === true && envelope.data) {
+            state.rebuildAuth = envelope.data;
+          } else {
+            const errObj = envelope && envelope.error && typeof envelope.error === "object" ? envelope.error : {};
+            state.rebuildAuth = { sessionId, boundSpaceId: "", writable: false, ready: false, reason: rebuildErrorByCode(errObj.code, errObj.message) };
+          }
+        } catch {
+          if (selection !== state.selection || space !== state.space) return;
+          state.rebuildAuth = { sessionId, boundSpaceId: "", writable: false, ready: false, reason: T_REBUILD.errNoSession };
+        }
+        publish();
+      }
+
+      const rebuild = createRebuildStoreAction({ getState: () => state, rpcCall });
+
+      return {
+        subscribe,
+        getSnapshot,
+        loadSpaces,
+        setSpace,
+        loadList,
+        loadCatalog,
+        loadIndex,
+        hydrateViewport,
+        ensureNote,
+        runSearch,
+        loadHot,
+        loadDiagnostics,
+        invalidateSpaceCache,
+        loadRebuildCapability,
+        rebuild,
+        peek: peekDetail,
+        _cache: spaceCache,
+      };
     }
 
     /* ------------------------------------------------------------ markdown */
@@ -1405,16 +2261,1632 @@ window.__ModuleLoader__.load({
           h("b", { className: "dmp-scope-value", title: workspacePath(browseItem) || undefined },
             browsing ? displayName(list, snapshot.space, browseItem?.label) : "未选择记忆库"),
           differs
-            ? h("span", { className: "dmp-scope-note" }, "只读查看 · 不改变当前会话记忆归属")
+            ? h("span", { className: "dmp-scope-note" }, "浏览只读 · 不改变会话归属 · 仅所有者可确认重整")
             : browsing ? h("span", { className: "dmp-scope-same" }, "与本会话一致 · 只读") : null));
     }
+
+    /* [steno-direct-connector-client:begin] */
+    /* ================================================================
+     * Rebuild Summaries Control (pure JS snippet for panel/client.js closure)
+     *
+     * Contract:
+     *   - Component: RebuildControl({ snapshot, store })
+     *   - Store API: store.rebuild({ action: "preview" | "start" | "status" | "rollback", previewId?, jobId? })
+     *                -> Promise<unwrappedPayload>
+     *   - Scope: strictly bound to the current session's writable space (no cross-space).
+     *   - Insertion: drop directly into window.__ModuleLoader__.load factory closure in panel/client.js.
+     * ================================================================ */
+
+    const REBUILD_GATEWAY = "stenoRebuild/";
+    const REBUILD_JOB_PREFIX = "dmp.rebuild.job.";
+    const REBUILD_POLL_MS = 2500;
+    const REBUILD_ACTIONS = Object.freeze(["preview", "start", "status", "rollback"]);
+    const REBUILD_ACTIVE_STATUSES = Object.freeze(["queued", "running", "rolling_back"]);
+
+    const T_REBUILD = {
+      title: "摘要重整",
+      actionPrimary: "重新生成摘要",
+      actionPreviewing: "正在生成预览…",
+      actionConfirm: "确认并后台整理",
+      actionStarting: "正在启动后台任务…",
+      actionCancel: "取消",
+      actionRefreshStatus: "刷新状态",
+      actionRetryPreview: "重新预览",
+      actionRollback: "回滚本次整理",
+      actionRollbackConfirm: "确认回滚",
+      actionRollingBack: "正在回滚…",
+      actionCloseResult: "收起结果",
+      scopeBadge: "按顶部所选记忆库重整",
+      rawUntouchedTitle: "原文不动",
+      rawUntouchedDesc: "会话原文与原始记录保持只读，不会被修改或删除。",
+      protectedTitle: "受保护条目自动跳过",
+      protectedDesc: "无源笔记与手写/人工编辑笔记受保护，本次重整不会覆盖。",
+      modelNoticeTitle: "模型调用提示",
+      modelNoticeDesc: "确认后将在宿主后台调用摘要模型重新生成摘要，期间可继续浏览笔记；刷新面板后可自动接续进度。",
+      modelNoticeQueueDesc: "当前为离线工作队列模式（queue_only），仅按授权原文生成校验订单入队，不直接调用外部真实模型；确认后后台执行，刷新面板可接续进度。",
+      previewTitle: "重整前预览确认",
+      previewSpace: "目标空间",
+      previewTotal: "空间笔记总数",
+      previewRebuild: "预计重整摘要",
+      previewProtected: "受保护跳过",
+      previewProtectedDetail: "手写 / 无源",
+      previewUnchanged: "无需改动",
+      previewLlmCalls: "预计模型调用",
+      previewTokens: "预计 Token",
+      previewDuration: "预计耗时",
+      previewModel: "模型状态",
+      previewSamples: "受保护示例",
+      previewNothing: "当前空间没有需要重整的摘要（受保护条目与已是最新条目均保持不动）。",
+      statusIdle: "待命",
+      statusQueued: "排队中",
+      statusRunning: "后台整理中",
+      statusRollingBack: "正在回滚",
+      statusCompleted: "整理完成",
+      statusFailed: "整理失败",
+      statusRolledBack: "已回滚",
+      statusCancelled: "已取消",
+      statusQueuedOnly: "仅已入队（未完成重整）",
+      confirmModelCheckbox: "我确认调用已配置摘要模型从授权原文重新生成长期摘要（可能产生模型调用费用；原文与受保护手写/无源笔记保持不变）。",
+      queueOnlyBlockedHint: "当前后端处于仅入队模式（queue_only）或未启用真模型，不会调用模型生成摘要，已阻止误报完成。",
+      queueOnlyJobNotice: "仅将授权轮次写入离线工作队列（queue_only），未调用摘要模型，摘要尚未重新生成。",
+      rollbackConfirmText: "确认将本次重整修改的摘要恢复到整理前快照？原文与受保护无源/手写笔记未受影响。",
+      rollbackDonePrefix: "已成功回滚本次摘要重整",
+      resumedHint: "已接续刷新前的后台重整任务",
+      crossSpaceWarning: "检测到空间切换或跨空间响应，已拦截并丢弃以防串库。",
+      errNoSpace: "请先选择一个记忆空间。",
+      errSpaceDisabled: "分区记忆当前未启用，无法执行摘要重整。",
+      errSpaceLoading: "正在读取记忆空间列表…",
+      errSpaceNotReady: "记忆空间列表尚未就绪。",
+      errNoSession: "当前会话未绑定可写空间，无法执行摘要重整。",
+      errSessionLoading: "正在确认当前会话绑定空间…",
+      errCrossSpace: "所选库与授权目标不一致，请重新选择记忆库。",
+      errForbidden: "当前无写入权限，仅允许只读查看。",
+      errStarting: "当前记忆库正在启动，请稍候就绪后再试。",
+      errOffline: "当前记忆库服务离线，暂不可整理。",
+      errPaused: "当前独立记忆库已暂停，暂不可整理。",
+      errInvalidConfig: "当前记忆库配置无效，请先修复配置。",
+      errNoModel: "当前空间未配置摘要模型，暂不可重新整理摘要。",
+      errUnhealthy: "记忆服务健康检查异常，暂不可整理。",
+      errNoStoreApi: "摘要重整接口尚未接入。",
+      errGeneric: "摘要重整请求失败，请稍后重试。",
+    };
+
+    const REBUILD_STYLES = [
+      ".dmp-rebuild{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dmp-border-soft);border-radius:12px;padding:10px 12px;background:var(--dmp-surface)}",
+      ".dmp-rebuild-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}",
+      ".dmp-rebuild-titlewrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
+      ".dmp-rebuild-title{font-size:12.5px;font-weight:650}",
+      ".dmp-rebuild-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}",
+      ".dmp-rebuild-reason{font-size:11.5px;color:var(--dmp-muted);line-height:1.45}",
+      ".dmp-rebuild-box{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dmp-border-soft);border-radius:10px;padding:10px 11px;background:var(--dmp-surface-2)}",
+      ".dmp-rebuild-box-warn{border-color:var(--dmp-warn-line);background:var(--dmp-warn-soft)}",
+      ".dmp-rebuild-box-ok{border-color:var(--dmp-ok-line);background:var(--dmp-ok-soft)}",
+      ".dmp-rebuild-box-bad{border-color:var(--dmp-bad-line);background:var(--dmp-bad-soft)}",
+      ".dmp-rebuild-guarantees{display:flex;flex-direction:column;gap:5px;font-size:11.5px;line-height:1.45}",
+      ".dmp-rebuild-guarantee{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}",
+      ".dmp-rebuild-guarantee b{font-weight:650}",
+      ".dmp-rebuild-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px}",
+      ".dmp-rebuild-metric{border:1px solid var(--dmp-border-soft);border-radius:8px;padding:6px 8px;background:var(--dmp-surface);display:flex;flex-direction:column;gap:2px}",
+      ".dmp-rebuild-metric-val{font-size:14px;font-weight:650;line-height:1.2}",
+      ".dmp-rebuild-metric-lbl{font-size:10.5px;color:var(--dmp-muted)}",
+      ".dmp-rebuild-samples{display:flex;gap:4px;flex-wrap:wrap;align-items:center;font-size:11px}",
+      ".dmp-rebuild-bar{width:100%;height:7px;border-radius:99px;background:var(--dmp-surface-3);overflow:hidden}",
+      ".dmp-rebuild-bar-fill{height:100%;border-radius:99px;background:var(--dmp-accent);transition:width .2s ease}",
+      ".dmp-rebuild-bar-fill.ok{background:var(--dmp-ok)}",
+      ".dmp-rebuild-bar-fill.bad{background:var(--dmp-bad)}",
+      ".dmp-rebuild-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:2px}",
+      ".dmp-rebuild-confirm{display:flex;flex-direction:column;gap:7px;border:1px solid var(--dmp-warn-line);border-radius:9px;padding:8px 10px;background:var(--dmp-warn-soft);font-size:11.5px}",
+      ".dmp-btn-danger{border-color:var(--dmp-bad-line);background:var(--dmp-bad-soft);color:var(--dmp-bad);font-weight:600}",
+      ".dmp-btn-danger:hover{filter:brightness(.97)}",
+      ".dmp-rebuild-check{display:flex;align-items:flex-start;gap:7px;font-size:11.5px;line-height:1.45;padding:7px 9px;border:1px solid var(--dmp-warn-line);border-radius:8px;background:var(--dmp-warn-soft);cursor:pointer}",
+      ".dmp-rebuild-check input{margin-top:2px;flex:0 0 auto}",
+    ];
+
+    function rebuildScrubText(value) {
+      return String(value == null ? "" : value)
+        .replace(/\n\s*at\s[\s\S]*$/, "")
+        .replace(/\b(?:https?|wss?):\/\/(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s"'，。；;）)]*/gi, "本机服务")
+        .replace(/\b(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0)(?::\d+)?/gi, "本机服务")
+        .replace(/(^|[^A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'，。；;）)]*/g, "$1…")
+        .replace(/(^|[^A-Za-z0-9_])\\\\[^\s"'，。；;）)]+/g, "$1…")
+        .replace(/(^|[^A-Za-z0-9_])\/(?:Users|home|root|tmp|var|opt|private|mnt|srv|etc)\/[^\s"'，。；;）)]*/g, "$1…")
+        .trim();
+    }
+
+    function rebuildErrorByCode(code, fallback) {
+      const map = {
+        FORBIDDEN: T_REBUILD.errForbidden,
+        CROSS_SPACE_DENIED: T_REBUILD.errCrossSpace,
+        SESSION_UNAVAILABLE: T_REBUILD.errNoSession,
+        SPACE_NOT_READY: T_REBUILD.errOffline,
+        SPACE_PAUSED: T_REBUILD.errPaused,
+        MODEL_UNCONFIGURED: T_REBUILD.errNoModel,
+        SPACE_BINDING_CHANGED: "空间绑定或配置已变化，请刷新后重试。",
+        PREVIEW_EXPIRED: "预览已过期或与当前空间不匹配，请重新生成预览。",
+        CONFLICT: "当前空间已有正在执行的重整任务，已同步最新进度。",
+        JOB_NOT_FOUND: "未找到对应的重整任务。",
+        ROLLBACK_UNAVAILABLE: "该任务当前不可回滚或回滚快照已失效。",
+        MODEL_CONFIRMATION_REQUIRED: "必须先勾选确认调用摘要模型，才可执行摘要重整。",
+        REAL_MODEL_DISABLED: "当前后端未开启真模型重提或尚未接入摘要模型执行器，未触发真实模型调用。",
+        QUEUE_ONLY_NOT_COMPLETED: "当前后端处于仅入队模式（queue_only），未调用摘要模型，摘要尚未重新生成。",
+        REEXTRACT_UNSUPPORTED: "当前空间的记忆服务尚未启用 direct_reextract 接口。",
+        REBUILD_FAILED: "摘要重整未完成，旧库与受保护笔记保持完好。",
+        INVALID_REQUEST: "请求参数无效，已拒绝执行。",
+        UNAVAILABLE: "记忆服务暂时无响应，请稍后重试。",
+      };
+      if (code && map[code]) return map[code];
+      const cleaned = rebuildScrubText(fallback);
+      return cleaned || T_REBUILD.errGeneric;
+    }
+
+    function rebuildMakeError(code, message, status) {
+      const err = new Error(rebuildErrorByCode(code, message));
+      err.code = code || "REBUILD_FAILED";
+      err.status = typeof status === "number" ? status : 0;
+      return err;
+    }
+
+    function rebuildFormatDuration(seconds) {
+      const sec = Number(seconds);
+      if (!Number.isFinite(sec) || sec <= 0) return "—";
+      if (sec < 60) return "约 " + String(Math.ceil(sec)) + " 秒";
+      const min = Math.floor(sec / 60);
+      const rem = Math.ceil(sec % 60);
+      return rem > 0 ? "约 " + String(min) + " 分 " + String(rem) + " 秒" : "约 " + String(min) + " 分钟";
+    }
+
+    function rebuildFormatCount(value) {
+      const num = Number(value);
+      return Number.isFinite(num) && num >= 0 ? String(Math.floor(num)) : "0";
+    }
+
+    function rebuildReadSavedJob(spaceId, storage) {
+      if (!spaceId) return null;
+      const store = storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null);
+      if (!store || typeof store.getItem !== "function") return null;
+      try {
+        const raw = store.getItem(REBUILD_JOB_PREFIX + spaceId);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return null;
+        if (parsed.spaceId !== spaceId || typeof parsed.jobId !== "string" || !parsed.jobId.trim()) return null;
+        return parsed.jobId.trim();
+      } catch {
+        return null;
+      }
+    }
+
+    function rebuildWriteSavedJob(spaceId, jobId, storage) {
+      if (!spaceId) return;
+      const store = storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null);
+      if (!store) return;
+      try {
+        if (!jobId) {
+          if (typeof store.removeItem === "function") store.removeItem(REBUILD_JOB_PREFIX + spaceId);
+          return;
+        }
+        if (typeof store.setItem === "function") {
+          store.setItem(REBUILD_JOB_PREFIX + spaceId, JSON.stringify({
+            jobId: String(jobId),
+            spaceId: String(spaceId),
+            updatedAt: new Date().toISOString(),
+          }));
+        }
+      } catch { /* ignore storage quota/privacy errors */ }
+    }
+
+    function rebuildMainSessionId(ctx) {
+      try {
+        const sessions = ctx && typeof ctx.get === "function" ? ctx.get("sessions") : undefined;
+        const snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function"
+          ? sessions.list.getSnapshot()
+          : null;
+        const byId = snap && snap.byId && typeof snap.byId === "object" ? snap.byId : {};
+        const row = Object.values(byId).find((item) => Boolean(item) && ((item.retainedBy && item.retainedBy.mainView) || 0) > 0);
+        return row && typeof row.id === "string" ? row.id : "";
+      } catch {
+        return "";
+      }
+    }
+
+    /**
+     * Evaluate whether the current panel snapshot authorizes summary rebuild.
+     * Strictly fail-closed: only the current session's bound writable & ready space is allowed.
+     */
+    function evaluateRebuildEligibility(snapshot, store) {
+      const deny = (code, reason, spaceLabel) => ({
+        allowed: false,
+        code,
+        reason,
+        spaceId: snapshot && snapshot.space ? String(snapshot.space) : "",
+        boundSpaceId: "",
+        spaceLabel: spaceLabel || "",
+      });
+
+      if (!snapshot || typeof snapshot !== "object") return deny("NOT_READY", T_REBUILD.errSpaceNotReady);
+      if (!store || typeof store.rebuild !== "function") return deny("NO_API", T_REBUILD.errNoStoreApi);
+
+      const spacesState = snapshot.spaces || {};
+      const list = Array.isArray(spacesState.list) ? spacesState.list : [];
+      const currentSpaceId = typeof snapshot.space === "string" ? snapshot.space : "";
+      const spaceEntry = list.find((item) => item && item.id === currentSpaceId) || null;
+      const spaceLabel = typeof displayName === "function" ? (currentSpaceId ? displayName(list, currentSpaceId, spaceEntry && (spaceEntry.label || spaceEntry.name)) : "") : ((spaceEntry && (spaceEntry.label || spaceEntry.name)) || currentSpaceId);
+
+      if (spacesState.status === "loading") return deny("LOADING", T_REBUILD.errSpaceLoading, spaceLabel);
+      if (spacesState.status !== "ready") return deny("NOT_READY", T_REBUILD.errSpaceNotReady, spaceLabel);
+      if (spacesState.enabled === false) return deny("DISABLED", T_REBUILD.errSpaceDisabled, spaceLabel);
+      if (!currentSpaceId) return deny("NO_SPACE", T_REBUILD.errNoSpace, "");
+
+      const auth = snapshot.rebuildAuth && typeof snapshot.rebuildAuth === "object" ? snapshot.rebuildAuth : null;
+      const sessionScope = snapshot.sessionSpace && typeof snapshot.sessionSpace === "object" ? snapshot.sessionSpace : null;
+
+      let boundSpaceId = "";
+      let writable = null;
+      let ready = null;
+      let spaceStatus = "";
+      let llmConfigured = null;
+      let explicitReason = "";
+      let boundLabel = spaceLabel;
+
+      if (sessionScope) {
+        if (sessionScope.status === "loading" && (!sessionScope.space || !sessionScope.space.id)) return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        if ((sessionScope.status !== "ready" && sessionScope.status !== "loading") || !sessionScope.space || typeof sessionScope.space.id !== "string" || !sessionScope.space.id) {
+          return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+        }
+        if (sessionScope.space.id !== currentSpaceId && !(auth?.ownerSelection && auth.boundSpaceId === currentSpaceId)) {
+          return {
+            allowed: false,
+            code: "CROSS_SPACE_DENIED",
+            reason: T_REBUILD.errCrossSpace,
+            spaceId: currentSpaceId,
+            boundSpaceId: sessionScope.space.id,
+            spaceLabel,
+          };
+        }
+      }
+      if (auth) {
+        if (sessionScope && sessionScope.sessionId && auth.sessionId && auth.sessionId !== sessionScope.sessionId) {
+          return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        }
+        if (!auth.ownerSelection && sessionScope && sessionScope.space && auth.boundSpaceId && auth.boundSpaceId !== sessionScope.space.id) {
+          return deny("CROSS_SPACE_DENIED", T_REBUILD.errCrossSpace, spaceLabel);
+        }
+        boundSpaceId = typeof auth.boundSpaceId === "string" ? auth.boundSpaceId : "";
+        writable = auth.writable === true;
+        ready = auth.ready === true;
+        spaceStatus = typeof auth.spaceStatus === "string" ? auth.spaceStatus : "";
+        llmConfigured = auth.llmConfigured === undefined ? null : Boolean(auth.llmConfigured);
+        explicitReason = typeof auth.reason === "string" ? auth.reason : "";
+        if (typeof auth.spaceLabel === "string" && auth.spaceLabel.trim()) boundLabel = auth.spaceLabel.trim();
+      } else if (sessionScope) {
+        if (sessionScope.status === "loading") return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        if (sessionScope.status !== "ready" || !sessionScope.space || typeof sessionScope.space.id !== "string" || !sessionScope.space.id) {
+          return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+        }
+        const bound = sessionScope.space;
+        boundSpaceId = bound.id;
+        if (typeof bound.name === "string" && bound.name.trim()) boundLabel = bound.name.trim();
+        spaceStatus = typeof bound.spaceStatus === "string" ? bound.spaceStatus : "";
+        const permissionOk = !bound.permission || bound.permission === "owner";
+        writable = permissionOk && bound.writable !== false && bound.canRebuild !== false;
+        ready = bound.ready !== undefined ? Boolean(bound.ready) : (spaceStatus ? spaceStatus === "ready" : true);
+        llmConfigured = bound.llmConfigured === undefined ? null : Boolean(bound.llmConfigured);
+      } else {
+        return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+      }
+
+      if (!boundSpaceId) return deny("SESSION_UNAVAILABLE", explicitReason || T_REBUILD.errNoSession, boundLabel);
+      if (currentSpaceId !== boundSpaceId) {
+        return {
+          allowed: false,
+          code: "CROSS_SPACE_DENIED",
+          reason: T_REBUILD.errCrossSpace,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (!writable || (spaceEntry && (spaceEntry.writable === false || spaceEntry.canRebuild === false))) {
+        return {
+          allowed: false,
+          code: "FORBIDDEN",
+          reason: explicitReason || T_REBUILD.errForbidden,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      const effectiveStatus = spaceStatus || (spaceEntry && spaceEntry.spaceStatus) || "";
+      if (effectiveStatus && effectiveStatus !== "ready") {
+        const statusReason = effectiveStatus === "starting" ? T_REBUILD.errStarting
+          : effectiveStatus === "paused" ? T_REBUILD.errPaused
+          : effectiveStatus === "invalid_config" ? T_REBUILD.errInvalidConfig
+          : T_REBUILD.errOffline;
+        return {
+          allowed: false,
+          code: "SPACE_NOT_READY",
+          reason: explicitReason || statusReason,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (!ready) {
+        return {
+          allowed: false,
+          code: "SPACE_NOT_READY",
+          reason: explicitReason || T_REBUILD.errOffline,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (llmConfigured === false || (spaceEntry && spaceEntry.llmConfigured === false)) {
+        return {
+          allowed: false,
+          code: "MODEL_UNCONFIGURED",
+          reason: explicitReason || T_REBUILD.errNoModel,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      const diag = snapshot.diag;
+      if (diag && diag.space === currentSpaceId && diag.status === "ready" && diag.data) {
+        const health = diag.data.health;
+        const healthMeta = health && health.metadata && health.metadata.health;
+        if ((health && health.ok === false) || (healthMeta && healthMeta.healthy === false)) {
+          return {
+            allowed: false,
+            code: "SPACE_NOT_READY",
+            reason: T_REBUILD.errUnhealthy,
+            spaceId: currentSpaceId,
+            boundSpaceId,
+            spaceLabel: boundLabel,
+          };
+        }
+      }
+
+      return {
+        allowed: true,
+        code: "OK",
+        reason: "",
+        spaceId: currentSpaceId,
+        boundSpaceId,
+        spaceLabel: boundLabel,
+      };
+    }
+
+    /**
+     * Build the store.rebuild({ action, previewId?, jobId? }) bridge for createStore().
+     * Returns already-unwrapped domain data and rejects on gateway/business error or space switch.
+     */
+    function createRebuildStoreAction(deps) {
+      const getState = deps.getState;
+      const callRpc = deps.rpcCall || rpcCall;
+      const getSessionId = deps.getSessionId || (() => {
+        const s = getState();
+        return (s.rebuildAuth && s.rebuildAuth.sessionId)
+          || (s.sessionSpace && s.sessionSpace.sessionId)
+          || rebuildMainSessionId(hostCtx);
+      });
+
+      return async function rebuild(params) {
+        const opts = params && typeof params === "object" ? params : {};
+        const action = opts.action;
+        if (REBUILD_ACTIONS.indexOf(action) === -1) {
+          throw rebuildMakeError("INVALID_REQUEST", "不支持的重整操作", 400);
+        }
+        const initial = getState();
+        const explicitSpace = typeof opts.spaceId === "string" && opts.spaceId.trim() ? opts.spaceId.trim() : "";
+        const space = explicitSpace || initial.space;
+        const selection = initial.selection;
+        if (!space) throw rebuildMakeError("NO_SPACE", T_REBUILD.errNoSpace, 400);
+
+        const sessionId = getSessionId();
+        if (!sessionId) throw rebuildMakeError("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, 403);
+
+        const input = { sessionId, action, expectedSpaceId: space, ownerSelection: true };
+        if (action === "start") {
+          if (typeof opts.previewId !== "string" || !opts.previewId.trim()) {
+            throw rebuildMakeError("INVALID_REQUEST", "缺少 previewId，请先预览。", 400);
+          }
+          if (opts.confirmRealModel !== true) {
+            throw rebuildMakeError("MODEL_CONFIRMATION_REQUIRED", "", 400);
+          }
+          input.previewId = opts.previewId.trim();
+          input.confirmRealModel = true;
+          if (typeof opts.idempotencyKey === "string" && opts.idempotencyKey.trim()) {
+            input.idempotencyKey = opts.idempotencyKey.trim();
+          }
+        }
+        if (action === "rollback") {
+          if (typeof opts.jobId !== "string" || !opts.jobId.trim()) {
+            throw rebuildMakeError("INVALID_REQUEST", "缺少 jobId，无法执行回滚。", 400);
+          }
+          input.jobId = opts.jobId.trim();
+        }
+        if (action === "status" && typeof opts.jobId === "string" && opts.jobId.trim()) {
+          input.jobId = opts.jobId.trim();
+        }
+
+        const response = await callRpc(REBUILD_GATEWAY + "rebuild", { input }, opts.signal);
+        const after = getState();
+        if (!explicitSpace && (after.selection !== selection || after.space !== space)) {
+          throw new DOMException("Space changed", "AbortError");
+        }
+        if (!response || response.ok !== true) {
+          throw rebuildMakeError("UNAVAILABLE", gatewayError(response), 503);
+        }
+        const envelope = response.value;
+        if (!envelope || typeof envelope !== "object") {
+          throw rebuildMakeError("UNAVAILABLE", T.badResponse, 502);
+        }
+        if (envelope.ok !== true) {
+          const errObj = envelope.error && typeof envelope.error === "object" ? envelope.error : {};
+          throw rebuildMakeError(
+            errObj.code || envelope.code || "REBUILD_FAILED",
+            errObj.message || envelope.error || T_REBUILD.errGeneric,
+            envelope.status || 0
+          );
+        }
+        const data = envelope.data && typeof envelope.data === "object" ? envelope.data : envelope;
+        if (data.spaceId && data.spaceId !== space) {
+          throw rebuildMakeError("CROSS_SPACE_DENIED", T_REBUILD.errCrossSpace, 403);
+        }
+        return data;
+      };
+    }
+
+    function normalizePreviewData(raw, fallbackSpaceId, fallbackLabel) {
+      const data = raw && typeof raw === "object" ? raw : {};
+      const summary = data.summary && typeof data.summary === "object" ? data.summary : data;
+      const estimate = data.estimate && typeof data.estimate === "object" ? data.estimate : data;
+      const sources = data.sources && typeof data.sources === "object" ? data.sources : {};
+      const protection = data.protection && typeof data.protection === "object" ? data.protection : {};
+      const impact = data.impact && typeof data.impact === "object" ? data.impact : {};
+      const protectedHandwritten = Number(summary.protectedHandwrittenCount ?? summary.handwrittenCount ?? protection.manualNotesCount ?? 0) || 0;
+      const protectedSourceless = Number(summary.protectedSourcelessCount ?? summary.sourcelessCount ?? protection.unsourcedNotesCount ?? 0) || 0;
+      const protectedCount = Number(summary.protectedCount ?? protection.protectedCount ?? (protectedHandwritten + protectedSourceless)) || 0;
+      const rebuildCount = Number(summary.rebuildCount ?? summary.toRebuild ?? sources.authorizedTurns ?? impact.existingManagedDirectCount ?? 0) || 0;
+      const unchangedCount = Number(summary.unchangedCount ?? protection.legacySessionSummariesPreserved ?? 0) || 0;
+      const totalNotes = Number(summary.totalNotes ?? (rebuildCount + protectedCount + unchangedCount)) || 0;
+      const willInvokeRealModel = data.willInvokeRealModel !== undefined
+        ? Boolean(data.willInvokeRealModel)
+        : (data.mode ? data.mode === "llm" : true);
+      const llmCalls = Number(estimate.llmCalls ?? estimate.estimatedLlmCalls ?? (willInvokeRealModel ? rebuildCount : 0)) || 0;
+      const estimatedTokens = Number(estimate.estimatedTokens ?? estimate.tokens ?? 0) || 0;
+      const estimatedDurationSec = Number(estimate.estimatedDurationSec ?? estimate.durationSec ?? 0) || 0;
+      const rawSamples = Array.isArray(data.protectedSamples)
+        ? data.protectedSamples
+        : (Array.isArray(protection.protectedPathsSample) ? protection.protectedPathsSample : []);
+      return {
+        previewId: typeof data.previewId === "string" ? data.previewId : "",
+        spaceId: typeof data.spaceId === "string" && data.spaceId ? data.spaceId : fallbackSpaceId,
+        spaceLabel: typeof data.spaceLabel === "string" && data.spaceLabel.trim() ? data.spaceLabel.trim() : fallbackLabel,
+        expiresAt: typeof data.expiresAt === "string" ? data.expiresAt : "",
+        mode: typeof data.mode === "string" ? data.mode : (willInvokeRealModel ? "llm" : "queue_only"),
+        willInvokeRealModel,
+        totalNotes,
+        rebuildCount,
+        protectedCount,
+        protectedHandwrittenCount: protectedHandwritten,
+        protectedSourcelessCount: protectedSourceless,
+        unchangedCount,
+        rawUntouched: summary.rawUntouched !== false && impact.willTouchProtectedFiles !== true,
+        llmCalls,
+        estimatedTokens,
+        estimatedDurationSec,
+        modelHint: typeof estimate.modelHint === "string" ? rebuildScrubText(estimate.modelHint) : "",
+        protectedSamples: rawSamples.filter((s) => typeof s === "string" && s.trim()).slice(0, 6),
+        warnings: Array.isArray(data.warnings)
+          ? data.warnings.map((w) => rebuildScrubText(w)).filter(Boolean).slice(0, 5)
+          : [],
+        executionMode: typeof (data.executionMode ?? data.mode) === "string" ? (data.executionMode ?? data.mode) : "",
+        queueOnly: Boolean(data.queueOnly || data.executionMode === "queue_only" || data.mode === "queue_only"),
+        realModelAllowed: data.realModelAllowed !== false,
+        requiresModelConfirmation: data.requiresModelConfirmation !== false,
+        blockingReasons: Array.isArray(data.blockingReasons)
+          ? data.blockingReasons.map((r) => rebuildScrubText(r)).filter(Boolean).slice(0, 6)
+          : [],
+        canStart: data.canStart !== false && !data.queueOnly && data.executionMode !== "queue_only" && data.mode !== "queue_only" && rebuildCount > 0 && Boolean(data.previewId),
+      };
+    }
+
+    function normalizeJobData(raw, fallbackSpaceId, fallbackLabel) {
+      const data = raw && typeof raw === "object" ? raw : {};
+      const queueOnly = Boolean(data.queueOnly || data.executionMode === "queue_only" || data.mode === "queue_only");
+      let status = typeof data.status === "string" && data.status ? data.status : "idle";
+      if (queueOnly && status === "completed") status = "queued_only";
+      const progress = data.progress && typeof data.progress === "object" ? data.progress : data;
+      const counts = data.counts && typeof data.counts === "object" ? data.counts : {};
+      const total = Math.max(0, Number(progress.total ?? progress.totalTurns ?? counts.authorizedTurns ?? 0) || 0);
+      const processed = Math.max(0, Number(progress.processed ?? progress.processedTurns ?? 0) || 0);
+      let percent = Number(progress.percent);
+      if (!Number.isFinite(percent)) {
+        percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (status === "completed" || status === "rolled_back" ? 100 : 0);
+      }
+      percent = Math.max(0, Math.min(100, Math.round(percent)));
+      const succeeded = Math.max(0, Number(progress.succeeded ?? counts.committedRecords ?? counts.queuedOrders ?? (status === "completed" ? processed : 0)) || 0);
+      const protectedSkipped = Math.max(0, Number(progress.protectedSkipped ?? counts.protectedFilesPreserved ?? data.protectedFilesVerified ?? 0) || 0);
+      const restoredCount = Math.max(0, Number(data.restoredCount ?? data.restoredFiles ?? 0) || 0);
+      return {
+        jobId: typeof data.jobId === "string" ? data.jobId : "",
+        spaceId: typeof data.spaceId === "string" && data.spaceId ? data.spaceId : fallbackSpaceId,
+        spaceLabel: typeof data.spaceLabel === "string" && data.spaceLabel.trim() ? data.spaceLabel.trim() : fallbackLabel,
+        status,
+        phase: typeof (data.phase ?? data.stage) === "string" ? (data.phase ?? data.stage) : status,
+        processed,
+        total,
+        percent,
+        succeeded,
+        failed: Math.max(0, Number(progress.failed ?? 0) || 0),
+        protectedSkipped,
+        queuedOrders: Math.max(0, Number(progress.queuedOrders ?? (data.counts && data.counts.queuedOrders) ?? 0) || 0),
+        queueOnly,
+        executionMode: typeof (data.executionMode ?? data.mode) === "string" ? (data.executionMode ?? data.mode) : "",
+        completedRebuild: status === "completed" && !queueOnly,
+        restoredCount,
+        stageLabel: typeof progress.stageLabel === "string" ? rebuildScrubText(progress.stageLabel) : "",
+        canRollback: Boolean(data.canRollback ?? data.rollbackAvailable),
+        error: typeof data.error === "string" ? rebuildScrubText(data.error) : "",
+        startedAt: typeof data.startedAt === "string" ? data.startedAt : "",
+        updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : "",
+        finishedAt: typeof (data.finishedAt ?? data.rolledBackAt) === "string" ? (data.finishedAt ?? data.rolledBackAt) : "",
+      };
+    }
+
+    function rebuildStatusMeta(status) {
+      if (status === "queued") return { label: T_REBUILD.statusQueued, tone: "muted" };
+      if (status === "running") return { label: T_REBUILD.statusRunning, tone: "accent" };
+      if (status === "rolling_back") return { label: T_REBUILD.statusRollingBack, tone: "violet" };
+      if (status === "queued_only") return { label: T_REBUILD.statusQueuedOnly, tone: "violet" };
+      if (status === "completed") return { label: T_REBUILD.statusCompleted, tone: "green" };
+      if (status === "failed") return { label: T_REBUILD.statusFailed, tone: "bad" };
+      if (status === "rolled_back") return { label: T_REBUILD.statusRolledBack, tone: "green" };
+      if (status === "cancelled") return { label: T_REBUILD.statusCancelled, tone: "muted" };
+      return { label: T_REBUILD.statusIdle, tone: "muted" };
+    }
+
+    /* ---- Module-level singleton: All-spaces sequential background rebuild ---- */
+    const BATCH_REBUILD_CTRL = (() => {
+      let state = {
+        phase: "idle", // idle | previewing | preview | running | done
+        confirmed: false,
+        stopRequested: false,
+        currentIndex: -1,
+        items: [], // { spaceId, label, status, percent, turns, legacyReplace, protectedCount, canStart, jobId, canRollback, message }
+        error: "",
+      };
+      const listeners = new Set();
+      let runToken = 0;
+
+      function emit() {
+        const snap = { ...state, items: state.items.map((x) => ({ ...x })) };
+        listeners.forEach((fn) => { try { fn(snap); } catch {} });
+      }
+      function getSnapshot() {
+        return { ...state, items: state.items.map((x) => ({ ...x })) };
+      }
+      function subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      }
+      function setConfirmed(val) {
+        state = { ...state, confirmed: Boolean(val), error: "" };
+        emit();
+      }
+      function dismiss() {
+        if (state.phase === "running" || state.phase === "previewing") return;
+        state = { phase: "idle", confirmed: false, stopRequested: false, currentIndex: -1, items: [], error: "" };
+        emit();
+      }
+      function requestStop() {
+        if (state.phase !== "running") return;
+        state = { ...state, stopRequested: true };
+        emit();
+      }
+      function updateItem(spaceId, patch) {
+        state = {
+          ...state,
+          items: state.items.map((it) => (it.spaceId === spaceId ? { ...it, ...patch } : it)),
+        };
+        emit();
+      }
+      function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+      }
+
+      async function previewAll(store, spacesList) {
+        if (!store || typeof store.rebuild !== "function") return;
+        if (state.phase === "running" || state.phase === "previewing") return;
+        const list = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && typeof s.id === "string" && s.id.trim());
+        if (!list.length) {
+          state = { ...state, error: "当前没有可用的记忆空间。" };
+          emit();
+          return;
+        }
+        const token = ++runToken;
+        state = {
+          phase: "previewing",
+          confirmed: false,
+          stopRequested: false,
+          currentIndex: -1,
+          error: "",
+          items: list.map((s) => ({
+            spaceId: s.id,
+            label: typeof displayName === "function" ? displayName(list, s.id, s.label || s.name) : (s.label || s.name || s.id),
+            status: "previewing",
+            percent: 0,
+            turns: 0,
+            legacyReplace: 0,
+            protectedCount: 0,
+            canStart: false,
+            jobId: "",
+            canRollback: false,
+            message: "正在预检…",
+          })),
+        };
+        emit();
+
+        for (let i = 0; i < list.length; i++) {
+          if (token !== runToken) return;
+          const sp = list[i];
+          const label = state.items[i] ? state.items[i].label : sp.id;
+          if (sp.writable === false || sp.canRebuild === false || (sp.spaceStatus && sp.spaceStatus !== "ready")) {
+            updateItem(sp.id, { status: "skipped", canStart: false, message: "未就绪或只读，已跳过" });
+            continue;
+          }
+          try {
+            const raw = await store.rebuild({ action: "preview", spaceId: sp.id });
+            if (token !== runToken) return;
+            const norm = normalizePreviewData(raw, sp.id, label);
+            const prot = raw && raw.protection && typeof raw.protection === "object" ? raw.protection : {};
+            const impact = raw && raw.impact && typeof raw.impact === "object" ? raw.impact : {};
+            const legacyReplace = Number(
+              impact.existingManagedDirectCount
+              ?? ((Number(prot.legacyDigestSummariesReplaced || 0) || 0) + (Number(prot.legacySessionSummariesReplaced || 0) || 0))
+            ) || 0;
+            const turns = Number((raw && raw.sources && raw.sources.authorizedTurns) ?? norm.rebuildCount ?? 0) || 0;
+            if (!norm.canStart || norm.queueOnly) {
+              const why = (norm.blockingReasons && norm.blockingReasons.length)
+                ? norm.blockingReasons.join("；")
+                : (turns === 0 ? "无授权对话轮次，跳过" : "当前不可重整，跳过");
+              updateItem(sp.id, {
+                status: "skipped",
+                turns,
+                legacyReplace,
+                protectedCount: norm.protectedCount,
+                canStart: false,
+                message: why,
+              });
+            } else {
+              updateItem(sp.id, {
+                status: "ready",
+                turns,
+                legacyReplace,
+                protectedCount: norm.protectedCount,
+                canStart: true,
+                message: "待重整（" + String(turns) + " 轮 · 淘汰旧摘要 " + String(legacyReplace) + " · 保留人工 " + String(norm.protectedCount) + "）",
+              });
+            }
+          } catch (err) {
+            if (token !== runToken) return;
+            updateItem(sp.id, {
+              status: "skipped",
+              canStart: false,
+              message: rebuildErrorByCode(err && err.code, messageOf(err)),
+            });
+          }
+        }
+        if (token !== runToken) return;
+        state = { ...state, phase: "preview" };
+        emit();
+      }
+
+      async function startAll(store) {
+        if (!store || typeof store.rebuild !== "function") return;
+        if (state.phase !== "preview" || !state.confirmed) return;
+        const runnable = state.items.filter((it) => it.canStart);
+        if (!runnable.length) {
+          state = { ...state, error: "没有可执行重整的空间。" };
+          emit();
+          return;
+        }
+        const token = ++runToken;
+        state = {
+          ...state,
+          phase: "running",
+          stopRequested: false,
+          currentIndex: 0,
+          error: "",
+          items: state.items.map((it) => (it.canStart ? { ...it, status: "queued", percent: 0, message: "排队等待中…" } : it)),
+        };
+        emit();
+
+        for (let i = 0; i < state.items.length; i++) {
+          if (token !== runToken) return;
+          const item = state.items[i];
+          if (!item.canStart) continue;
+          if (state.stopRequested) {
+            updateItem(item.spaceId, { status: "cancelled", message: "已按请求停止，未改动该空间" });
+            continue;
+          }
+          state = { ...state, currentIndex: i };
+          updateItem(item.spaceId, { status: "running", percent: 2, message: "获取最新预览并启动…" });
+
+          try {
+            // Always take a fresh preview immediately before starting this space so previewId never expires.
+            const freshRaw = await store.rebuild({ action: "preview", spaceId: item.spaceId });
+            if (token !== runToken) return;
+            const freshNorm = normalizePreviewData(freshRaw, item.spaceId, item.label);
+            if (!freshNorm.canStart || freshNorm.queueOnly || !freshNorm.previewId) {
+              updateItem(item.spaceId, {
+                status: "skipped",
+                message: (freshNorm.blockingReasons && freshNorm.blockingReasons.join("；")) || "预览阻塞，已跳过",
+              });
+              continue;
+            }
+            const idemKey = "batch-" + String(freshNorm.previewId).replace(/[^A-Za-z0-9._:-]/g, "");
+            const started = await store.rebuild({
+              action: "start",
+              spaceId: item.spaceId,
+              previewId: freshNorm.previewId,
+              confirmRealModel: true,
+              idempotencyKey: idemKey,
+            });
+            if (token !== runToken) return;
+            let job = normalizeJobData(started, item.spaceId, item.label);
+            if (job.jobId) rebuildWriteSavedJob(item.spaceId, job.jobId);
+            updateItem(item.spaceId, {
+              status: job.status,
+              percent: job.percent,
+              jobId: job.jobId,
+              canRollback: job.canRollback,
+              message: "整理中 " + String(job.processed) + "/" + String(job.total) + "（" + String(job.percent) + "%）",
+            });
+
+            while (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+              await sleep(REBUILD_POLL_MS);
+              if (token !== runToken) return;
+              const polled = await store.rebuild({ action: "status", spaceId: item.spaceId, jobId: job.jobId || undefined });
+              if (token !== runToken) return;
+              job = normalizeJobData(polled, item.spaceId, item.label);
+              if (job.jobId) rebuildWriteSavedJob(item.spaceId, job.jobId);
+              updateItem(item.spaceId, {
+                status: job.status,
+                percent: job.percent,
+                jobId: job.jobId,
+                canRollback: job.canRollback,
+                message: REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1
+                  ? ("整理中 " + String(job.processed) + "/" + String(job.total) + "（" + String(job.percent) + "%）")
+                  : (job.status === "completed"
+                    ? ("已完成 · 新摘要 " + String(job.succeeded) + " · 保留人工 " + String(job.protectedSkipped))
+                    : (job.error || "执行未完成")),
+              });
+            }
+
+            if (job && job.status === "completed") {
+              if (typeof store.invalidateSpaceCache === "function") store.invalidateSpaceCache(item.spaceId);
+              const cur = typeof store.getSnapshot === "function" ? store.getSnapshot() : null;
+              if (cur && cur.space === item.spaceId) {
+                if (typeof store.loadList === "function") void store.loadList();
+                if (typeof store.loadHot === "function") void store.loadHot({ refresh: true });
+                if (typeof store.loadDiagnostics === "function") void store.loadDiagnostics();
+              }
+            }
+          } catch (err) {
+            if (token !== runToken) return;
+            updateItem(item.spaceId, {
+              status: "failed",
+              message: rebuildErrorByCode(err && err.code, messageOf(err)),
+            });
+          }
+        }
+        if (token !== runToken) return;
+        state = { ...state, phase: "done", currentIndex: -1 };
+        emit();
+      }
+
+      async function rollbackOne(store, spaceId, jobId) {
+        if (!store || typeof store.rebuild !== "function" || !spaceId || !jobId) return;
+        if (state.phase !== "done" || !state.items.some((it) => it.spaceId === spaceId && it.jobId === jobId && it.canRollback && (it.status === "completed" || it.rollbackFailed))) return;
+        updateItem(spaceId, { status: "rolling_back", rollbackFailed: false, message: "正在回滚…" });
+        try {
+          const raw = await store.rebuild({ action: "rollback", spaceId, jobId });
+          const job = normalizeJobData(raw, spaceId, spaceId);
+          if (job.status !== "rolled_back") throw new Error(job.error || "未能确认回滚结果，请重新核实");
+          rebuildWriteSavedJob(spaceId, "");
+          updateItem(spaceId, {
+            status: "rolled_back",
+            canRollback: false,
+            percent: 100,
+            message: "已回滚（恢复 " + String(job.restoredCount || 0) + " 份原文件）",
+          });
+          if (typeof store.invalidateSpaceCache === "function") store.invalidateSpaceCache(spaceId);
+        } catch (err) {
+          updateItem(spaceId, {
+            status: "failed", rollbackFailed: true,
+            message: "回滚失败：" + rebuildErrorByCode(err && err.code, messageOf(err)),
+          });
+        }
+      }
+
+      async function rollbackSelection(store, items) {
+        if (state.phase !== "done" || state.items.some((it) => it.status === "rolling_back")) return;
+        for (const {spaceId, jobId} of items) await rollbackOne(store, spaceId, jobId);
+      }
+
+      return { rollbackSelection, getSnapshot, subscribe, setConfirmed, dismiss, requestStop, previewAll, startAll, rollbackOne };
+    })();
+
+    function BatchHeaderButton(props) {
+      const [bv, setBv] = React.useState(() => BATCH_REBUILD_CTRL.getSnapshot());
+      React.useEffect(() => BATCH_REBUILD_CTRL.subscribe(setBv), []);
+      if (bv.phase === "idle") return null;
+      const runnable = bv.items.filter((x) => x.canStart).length;
+      const done = bv.items.filter((x) => x.status === "completed").length;
+      const rolling = bv.items.some((x) => x.status === "rolling_back");
+      const pending = rolling || bv.phase === "running" || bv.phase === "previewing";
+      const text = rolling ? "回滚中" : bv.phase === "previewing" ? "批量预检中"
+        : bv.phase === "preview" ? "待确认" : bv.phase === "running" ? "整理中"
+        : done === runnable && done > 0 ? "整理完成" : "批次结束";
+      return h("button", { type: "button", className: "dmp-ga-pill", onClick: props.onOpen, title: "查看全部空间整理状态" },
+        pending ? h(Spinner, null) : h("span", { className: "dmp-ga-dot" + (text === "整理完成" ? " ok" : "") }),
+        h("span", null, text + (runnable ? " " + done + "/" + runnable : "")));
+    }
+
+    /**
+     * RebuildControl({ snapshot, store })
+     *
+     * Optional test/host overrides accepted on props without breaking the contract:
+     *   - pollIntervalMs: number (default 2500)
+     *   - storage: localStorage-compatible object
+     */
+    function RebuildControl(props) {
+      const snapshot = props && props.snapshot ? props.snapshot : null;
+      const store = props && props.store ? props.store : null;
+      const pollIntervalMs = props && Number.isFinite(props.pollIntervalMs) && props.pollIntervalMs > 0
+        ? props.pollIntervalMs
+        : REBUILD_POLL_MS;
+      const storage = props && props.storage !== undefined ? props.storage : undefined;
+      const sessionRef = React.useRef(null);
+      sessionRef.current = props && props.session ? props.session : null;
+
+      const eligibility = React.useMemo(
+        () => evaluateRebuildEligibility(snapshot, store),
+        [snapshot, store]
+      );
+
+      const spaceId = snapshot && typeof snapshot.space === "string" ? snapshot.space : "";
+      const selection = snapshot && typeof snapshot.selection === "number" ? snapshot.selection : 0;
+      const scopeKey = String(selection) + "::" + spaceId;
+
+      const [view, setView] = React.useState(() => ({
+        scopeKey,
+        phase: "idle", // idle | previewing | preview | starting | job
+        preview: null,
+        job: null,
+        error: "",
+        errorCode: "",
+        rollbackConfirm: false,
+        rollingBack: false,
+        resumed: false,
+        checkingResume: false,
+        modelConfirmed: false,
+      }));
+
+      const scopeRef = React.useRef({ scopeKey, spaceId, selection });
+      scopeRef.current = { scopeKey, spaceId, selection };
+      const seqRef = React.useRef(0);
+      const pollTimerRef = React.useRef(null);
+      const prevStatusRef = React.useRef("");
+      const refreshedTerminalRef = React.useRef("");
+
+      const clearPoll = React.useCallback(() => {
+        if (pollTimerRef.current !== null) {
+          clearTimeout(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+      }, []);
+
+      const isCurrent = React.useCallback((capturedScopeKey, capturedSpaceId, seq) => {
+        if (seq !== undefined && seqRef.current !== seq) return false;
+        return scopeRef.current.scopeKey === capturedScopeKey && scopeRef.current.spaceId === capturedSpaceId;
+      }, []);
+
+      const refreshWorkspaceAfterTerminal = React.useCallback((job, capturedSpaceId, opts) => {
+        const nextStatus = job ? job.status : "";
+        const wasActive = REBUILD_ACTIVE_STATUSES.indexOf(prevStatusRef.current) !== -1;
+        prevStatusRef.current = nextStatus;
+        if (!job || job.queueOnly) return;
+        const isMutatingTerminal = (nextStatus === "completed" && job.completedRebuild !== false) || nextStatus === "rolled_back";
+        if (!isMutatingTerminal) return;
+        if (opts && opts.fromInitialResume && !wasActive) return;
+        const key = String(capturedSpaceId || "") + "::" + String(job.jobId || "") + "::" + nextStatus;
+        if (refreshedTerminalRef.current === key) return;
+        refreshedTerminalRef.current = key;
+        if (store && typeof store.invalidateSpaceCache === "function") store.invalidateSpaceCache(capturedSpaceId);
+        if (store && typeof store.loadList === "function") void store.loadList();
+        if (store && typeof store.loadHot === "function") void store.loadHot({ refresh: true });
+        if (store && typeof store.loadDiagnostics === "function") void store.loadDiagnostics();
+      }, [store]);
+
+      const applyJobResult = React.useCallback((raw, capturedScopeKey, capturedSpaceId, opts) => {
+        const options = opts || {};
+        if (raw && raw.spaceId && raw.spaceId !== capturedSpaceId) {
+          clearPoll();
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            error: T_REBUILD.crossSpaceWarning,
+            errorCode: "CROSS_SPACE_DENIED",
+            checkingResume: false,
+            rollingBack: false,
+          }));
+          return null;
+        }
+        const job = normalizeJobData(raw, capturedSpaceId, eligibility.spaceLabel);
+        if (job.status === "idle" || !job.jobId) {
+          clearPoll();
+          rebuildWriteSavedJob(capturedSpaceId, "", storage);
+          prevStatusRef.current = "idle";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: prev.preview ? "preview" : "idle",
+            job: null,
+            checkingResume: false,
+            rollingBack: false,
+            resumed: false,
+          }));
+          return job;
+        }
+        const active = REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1;
+        if (active || job.canRollback) {
+          rebuildWriteSavedJob(capturedSpaceId, job.jobId, storage);
+        } else {
+          rebuildWriteSavedJob(capturedSpaceId, "", storage);
+        }
+        refreshWorkspaceAfterTerminal(job, capturedSpaceId, options);
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "job",
+          preview: null,
+          job,
+          error: job.status === "failed" ? (job.error || T_REBUILD.errGeneric) : "",
+          errorCode: job.status === "failed" ? "JOB_FAILED" : "",
+          rollbackConfirm: false,
+          rollingBack: job.status === "rolling_back",
+          resumed: Boolean(options.resumed || prev.resumed),
+          checkingResume: false,
+        }));
+        return job;
+      }, [clearPoll, eligibility.spaceLabel, refreshWorkspaceAfterTerminal, storage]);
+
+      const pollStatus = React.useCallback((jobId, capturedScopeKey, capturedSpaceId, opts) => {
+        if (!store || typeof store.rebuild !== "function") return Promise.resolve(null);
+        clearPoll();
+        const seq = ++seqRef.current;
+        const payload = jobId ? { action: "status", jobId } : { action: "status" };
+        return Promise.resolve().then(() => store.rebuild(payload)).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return null;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, opts);
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: opts && opts.resumed });
+            }, pollIntervalMs);
+          }
+          return job;
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return null;
+          if (isAbort(cause)) return null;
+          const code = cause && cause.code ? String(cause.code) : "";
+          if (code === "JOB_NOT_FOUND") {
+            rebuildWriteSavedJob(capturedSpaceId, "", storage);
+            setView((prev) => ({
+              ...prev,
+              scopeKey: capturedScopeKey,
+              phase: "idle",
+              job: null,
+              error: "",
+              errorCode: "",
+              checkingResume: false,
+            }));
+            return null;
+          }
+          // On initial background resume check, stay calm unless it is a permission error.
+          if (opts && opts.silentOnIdleError && code !== "FORBIDDEN" && code !== "CROSS_SPACE_DENIED") {
+            setView((prev) => ({ ...prev, scopeKey: capturedScopeKey, checkingResume: false }));
+            return null;
+          }
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+            checkingResume: false,
+            rollingBack: false,
+          }));
+          return null;
+        });
+      }, [applyJobResult, clearPoll, isCurrent, pollIntervalMs, storage, store]);
+
+      // Reset synchronously on space/selection change and check resumable job when entering an eligible bound space.
+      React.useEffect(() => {
+        clearPoll();
+        seqRef.current += 1;
+        prevStatusRef.current = "";
+        setView({
+          scopeKey,
+          phase: "idle",
+          preview: null,
+          job: null,
+          error: "",
+          errorCode: "",
+          rollbackConfirm: false,
+          rollingBack: false,
+          resumed: false,
+          checkingResume: Boolean(eligibility.allowed),
+          modelConfirmed: false,
+        });
+        if (!eligibility.allowed || !spaceId) return () => { clearPoll(); seqRef.current += 1; };
+        const savedJobId = rebuildReadSavedJob(spaceId, storage);
+        void pollStatus(savedJobId || undefined, scopeKey, spaceId, {
+          resumed: Boolean(savedJobId),
+          silentOnIdleError: !savedJobId,
+          fromInitialResume: true,
+        });
+        return () => {
+          clearPoll();
+          seqRef.current += 1;
+        };
+      }, [scopeKey, spaceId, eligibility.allowed, clearPoll, pollStatus, storage]);
+
+      const handlePreview = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "previewing",
+          error: "",
+          errorCode: "",
+          rollbackConfirm: false,
+        }));
+        Promise.resolve().then(() => store.rebuild({ action: "preview" })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (data && data.spaceId && data.spaceId !== capturedSpaceId) {
+            setView((prev) => ({
+              ...prev,
+              scopeKey: capturedScopeKey,
+              phase: "idle",
+              preview: null,
+              error: T_REBUILD.crossSpaceWarning,
+              errorCode: "CROSS_SPACE_DENIED",
+            }));
+            return;
+          }
+          const preview = normalizePreviewData(data, capturedSpaceId, eligibility.spaceLabel);
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: "preview",
+            preview,
+            modelConfirmed: false,
+            error: "",
+            errorCode: "",
+          }));
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: prev.job ? "job" : "idle",
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [clearPoll, eligibility.allowed, eligibility.spaceLabel, isCurrent, store]);
+
+      const handleStart = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        const currentPreview = view.preview;
+        if (!currentPreview || !currentPreview.canStart || currentPreview.queueOnly || !currentPreview.previewId) return;
+        if (view.modelConfirmed !== true) {
+          setView((prev) => ({
+            ...prev,
+            error: rebuildErrorByCode("MODEL_CONFIRMATION_REQUIRED", ""),
+            errorCode: "MODEL_CONFIRMATION_REQUIRED",
+          }));
+          return;
+        }
+        if (currentPreview.spaceId && currentPreview.spaceId !== scopeRef.current.spaceId) {
+          setView((prev) => ({
+            ...prev,
+            phase: "idle",
+            preview: null,
+            error: T_REBUILD.crossSpaceWarning,
+            errorCode: "CROSS_SPACE_DENIED",
+          }));
+          return;
+        }
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "starting",
+          error: "",
+          errorCode: "",
+        }));
+        const idempotencyKey = "ui-" + String(currentPreview.previewId).replace(/[^A-Za-z0-9._:-]/g, "");
+        Promise.resolve().then(() => store.rebuild({ action: "start", previewId: currentPreview.previewId, confirmRealModel: true, idempotencyKey })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, { resumed: false });
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: false });
+            }, pollIntervalMs);
+          }
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          if (code === "CONFLICT") {
+            void pollStatus(undefined, capturedScopeKey, capturedSpaceId, { resumed: true });
+            return;
+          }
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: code === "PREVIEW_EXPIRED" ? "idle" : "preview",
+            preview: code === "PREVIEW_EXPIRED" ? null : prev.preview,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [applyJobResult, clearPoll, eligibility.allowed, isCurrent, pollIntervalMs, pollStatus, store, view.preview, view.modelConfirmed]);
+
+      const handleRollback = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        const currentJob = view.job;
+        if (!currentJob || !currentJob.jobId || !currentJob.canRollback) return;
+        if (currentJob.spaceId && currentJob.spaceId !== scopeRef.current.spaceId) {
+          setView((prev) => ({ ...prev, error: T_REBUILD.crossSpaceWarning, errorCode: "CROSS_SPACE_DENIED" }));
+          return;
+        }
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        prevStatusRef.current = "rolling_back";
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          rollingBack: true,
+          rollbackConfirm: false,
+          error: "",
+          errorCode: "",
+        }));
+        Promise.resolve().then(() => store.rebuild({ action: "rollback", jobId: currentJob.jobId })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, { resumed: false });
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: false });
+            }, pollIntervalMs);
+          }
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            rollingBack: false,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [applyJobResult, clearPoll, eligibility.allowed, isCurrent, pollIntervalMs, pollStatus, store, view.job]);
+
+      const handleCancelPreview = React.useCallback(() => {
+        setView((prev) => ({
+          ...prev,
+          phase: prev.job ? "job" : "idle",
+          preview: null,
+          error: "",
+          errorCode: "",
+        }));
+      }, []);
+
+      const handleRefreshStatus = React.useCallback(() => {
+        if (!eligibility.allowed) return;
+        const currentJobId = view.job && view.job.jobId ? view.job.jobId : rebuildReadSavedJob(spaceId, storage);
+        void pollStatus(currentJobId || undefined, scopeRef.current.scopeKey, scopeRef.current.spaceId, { resumed: view.resumed });
+      }, [eligibility.allowed, pollStatus, spaceId, storage, view.job, view.resumed]);
+
+      // Guard synchronous render across space switch (before effect commits): never paint old space's preview/job.
+      const effectiveView = view.scopeKey === scopeKey ? view : {
+        scopeKey,
+        phase: "idle",
+        preview: null,
+        job: null,
+        error: "",
+        errorCode: "",
+        rollbackConfirm: false,
+        rollingBack: false,
+        resumed: false,
+        checkingResume: false,
+        modelConfirmed: false,
+      };
+
+      const job = effectiveView.job;
+      const jobActive = Boolean(job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1);
+      const busy = effectiveView.phase === "previewing" || effectiveView.phase === "starting" || effectiveView.rollingBack || jobActive;
+      const [batchView, setBatchView] = React.useState(() => BATCH_REBUILD_CTRL.getSnapshot());
+      React.useEffect(() => BATCH_REBUILD_CTRL.subscribe(setBatchView), []);
+
+      const spacesList = snapshot && snapshot.spaces && Array.isArray(snapshot.spaces.list) ? snapshot.spaces.list : [];
+      const batchBusy = batchView.phase === "previewing" || batchView.phase === "running" || batchView.items.some((it) => it.status === "rolling_back");
+      const [localScope, setLocalScope] = React.useState("current");
+      const [rollbackTarget, setRollbackTarget] = React.useState(null);
+      const hasAll = spacesList.length > 1 || batchView.phase !== "idle";
+      const showAll = hasAll && (props.rebuildScope || localScope) === "all";
+      const selectScope = (scope) => { setRollbackTarget(null); (props.setRebuildScope || setLocalScope)(scope); };
+      const rollbackItems = batchView.items.filter((it) => it.canRollback && it.jobId && (it.status === "completed" || it.rollbackFailed));
+      const confirmItems = rollbackTarget ? rollbackItems.filter((it) => rollbackTarget.some((t) => t.jobId === it.jobId && t.spaceId === it.spaceId)) : [];
+      const primaryDisabled = !eligibility.allowed || busy;
+      const primaryLabel = effectiveView.phase === "previewing" ? T_REBUILD.actionPreviewing : T_REBUILD.actionPrimary;
+
+      const statusBadge = job
+        ? rebuildStatusMeta(job.status)
+        : (eligibility.allowed ? { label: T_REBUILD.scopeBadge, tone: "green" } : { label: "不可操作", tone: "muted" });
+
+      const previewBlock = effectiveView.phase === "preview" || effectiveView.phase === "starting"
+        ? (() => {
+            const p = effectiveView.preview;
+            if (!p) return null;
+            return h("div", { className: "dmp-rebuild-box", "data-testid": "rebuild-preview" },
+              h("div", { className: "dmp-card-title" },
+                T_REBUILD.previewTitle,
+                h(Chip, { tone: "accent" }, T_REBUILD.previewSpace + "：" + p.spaceLabel)),
+              h("div", { className: "dmp-rebuild-guarantees" },
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "green" }, T_REBUILD.rawUntouchedTitle),
+                  h("span", null, T_REBUILD.rawUntouchedDesc)),
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "green" }, T_REBUILD.protectedTitle + "（" + rebuildFormatCount(p.protectedCount) + " 条）"),
+                  h("span", null, T_REBUILD.protectedDesc + "（手写 " + rebuildFormatCount(p.protectedHandwrittenCount) + " · 无源 " + rebuildFormatCount(p.protectedSourcelessCount) + "）")),
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "violet" }, T_REBUILD.modelNoticeTitle),
+                  h("span", null, (p.willInvokeRealModel ? T_REBUILD.modelNoticeDesc : T_REBUILD.modelNoticeQueueDesc) + (p.modelHint ? " [" + p.modelHint + "]" : "")))),
+              h("div", { className: "dmp-rebuild-metrics" },
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.rebuildCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewRebuild)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.protectedCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewProtected)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.unchangedCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewUnchanged)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.llmCalls) + " 次"),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewLlmCalls)),
+                p.estimatedTokens > 0
+                  ? h("div", { className: "dmp-rebuild-metric" },
+                      h("span", { className: "dmp-rebuild-metric-val" }, "~" + rebuildFormatCount(p.estimatedTokens)),
+                      h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewTokens))
+                  : null,
+                p.estimatedDurationSec > 0
+                  ? h("div", { className: "dmp-rebuild-metric" },
+                      h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatDuration(p.estimatedDurationSec)),
+                      h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewDuration))
+                  : null),
+              p.protectedSamples.length > 0
+                ? h("div", { className: "dmp-rebuild-samples" },
+                    h("span", { className: "dmp-hint-inline" }, T_REBUILD.previewSamples + "："),
+                    p.protectedSamples.map((sample) => h(Chip, { key: sample, tone: "muted" }, sample)))
+                : null,
+              p.warnings.length > 0
+                ? p.warnings.map((warn, idx) => h(Notice, { key: "w" + String(idx), text: warn }))
+                : null,
+              p.queueOnly || (p.blockingReasons && p.blockingReasons.length > 0)
+                ? h("div", { className: "dmp-rebuild-box dmp-rebuild-box-warn", "data-testid": "rebuild-model-blocked" },
+                    h("span", null, p.blockingReasons && p.blockingReasons.length > 0 ? p.blockingReasons.join("；") : T_REBUILD.queueOnlyBlockedHint))
+                : null,
+              p.canStart && !p.queueOnly
+                ? h("label", { className: "dmp-rebuild-check", "data-testid": "rebuild-confirm-model-label" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: Boolean(effectiveView.modelConfirmed),
+                      disabled: effectiveView.phase === "starting",
+                      onChange: (event) => setView((prev) => ({ ...prev, modelConfirmed: Boolean(event && event.target ? event.target.checked : !prev.modelConfirmed), error: "", errorCode: "" })),
+                      "data-testid": "rebuild-confirm-model-checkbox",
+                    }),
+                    h("span", null, T_REBUILD.confirmModelCheckbox))
+                : null,
+              p.rebuildCount === 0
+                ? h("div", { className: "dmp-hint-inline" }, T_REBUILD.previewNothing)
+                : null,
+              h("div", { className: "dmp-rebuild-foot" },
+                h("span", { className: "dmp-hint-inline" },
+                  T_REBUILD.previewTotal + " " + rebuildFormatCount(p.totalNotes) + " 条"
+                  + (p.expiresAt ? " · 预览有效期至 " + formatClock(p.expiresAt) : "")),
+                h("div", { className: "dmp-rebuild-actions" },
+                  h("button", {
+                    type: "button",
+                    className: "dmp-btn dmp-btn-small",
+                    disabled: effectiveView.phase === "starting",
+                    onClick: handleCancelPreview,
+                    "data-testid": "rebuild-cancel-preview",
+                  }, T_REBUILD.actionCancel),
+                  h("button", {
+                    type: "button",
+                    className: "dmp-btn dmp-btn-small dmp-btn-primary",
+                    disabled: batchBusy || !p.canStart || p.queueOnly || !effectiveView.modelConfirmed || effectiveView.phase === "starting",
+                    onClick: handleStart,
+                    "data-testid": "rebuild-confirm-start",
+                  }, effectiveView.phase === "starting" ? T_REBUILD.actionStarting : T_REBUILD.actionConfirm))));
+          })()
+        : null;
+
+      const jobBlock = job
+        ? (() => {
+            const toneClass = job.status === "failed" ? " dmp-rebuild-box-bad"
+              : job.status === "queued_only" ? " dmp-rebuild-box-warn"
+              : (job.status === "completed" || job.status === "rolled_back") ? " dmp-rebuild-box-ok"
+              : "";
+            const barClass = job.status === "failed" ? " bad"
+              : (job.status === "completed" || job.status === "rolled_back") ? " ok"
+              : "";
+            return h("div", { className: "dmp-rebuild-box" + toneClass, "data-testid": "rebuild-job", "data-job-status": job.status },
+              h("div", { className: "dmp-card-title" },
+                h("span", null,
+                  jobActive ? h(Spinner, null) : null,
+                  (jobActive ? " " : "") + (job.stageLabel || rebuildStatusMeta(job.status).label)),
+                h("span", { className: "dmp-card-title-hint" },
+                  job.spaceLabel + (effectiveView.resumed ? " · " + T_REBUILD.resumedHint : ""))),
+              job.total > 0 || jobActive
+                ? h("div", {
+                    className: "dmp-rebuild-bar",
+                    role: "progressbar",
+                    "aria-valuemin": 0,
+                    "aria-valuemax": 100,
+                    "aria-valuenow": job.percent,
+                  }, h("div", { className: "dmp-rebuild-bar-fill" + barClass, style: { width: String(job.percent) + "%" } }))
+                : null,
+              h("div", { className: "dmp-rebuild-foot" },
+                h("span", { className: "dmp-hint-inline", "data-testid": "rebuild-progress-text" },
+                  job.status === "queued_only"
+                    ? T_REBUILD.queueOnlyJobNotice + "（已入队 " + rebuildFormatCount(job.queuedOrders || job.processed) + " 笔订单 · 受保护跳过 " + rebuildFormatCount(job.protectedSkipped) + "）"
+                    : job.status === "rolled_back"
+                    ? T_REBUILD.rollbackDonePrefix + (job.restoredCount > 0 ? "（恢复 " + rebuildFormatCount(job.restoredCount) + " 条摘要）" : "") + "，原文与受保护笔记未改动。"
+                    : ("进度 " + rebuildFormatCount(job.processed) + " / " + rebuildFormatCount(job.total) + "（" + String(job.percent) + "%）"
+                      + " · 成功 " + rebuildFormatCount(job.succeeded)
+                      + (job.failed > 0 ? " · 失败 " + rebuildFormatCount(job.failed) : "")
+                      + " · 受保护跳过 " + rebuildFormatCount(job.protectedSkipped)
+                      + (job.updatedAt ? " · 更新于 " + formatClock(job.updatedAt) : ""))),
+                h("div", { className: "dmp-rebuild-actions" },
+                  jobActive
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        onClick: handleRefreshStatus,
+                        "data-testid": "rebuild-refresh-status",
+                      }, T_REBUILD.actionRefreshStatus)
+                    : null,
+                  !jobActive && job.canRollback && !effectiveView.rollbackConfirm
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small dmp-ga-rollback",
+                        disabled: batchBusy || !eligibility.allowed || effectiveView.rollingBack,
+                        onClick: () => setView((prev) => ({ ...prev, rollbackConfirm: true })),
+                        "data-testid": "rebuild-rollback-btn",
+                      }, effectiveView.rollingBack ? T_REBUILD.actionRollingBack : T_REBUILD.actionRollback)
+                    : null,
+                  !jobActive && job.status === "failed"
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        disabled: !eligibility.allowed,
+                        onClick: handlePreview,
+                        "data-testid": "rebuild-retry-preview",
+                      }, T_REBUILD.actionRetryPreview)
+                    : null)),
+              effectiveView.rollbackConfirm
+                ? h("div", { className: "dmp-rebuild-confirm", "data-testid": "rebuild-rollback-confirm-box" },
+                    h("span", null, T_REBUILD.rollbackConfirmText),
+                    h("div", { className: "dmp-rebuild-actions" },
+                      h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        onClick: () => setView((prev) => ({ ...prev, rollbackConfirm: false })),
+                        "data-testid": "rebuild-rollback-cancel",
+                      }, T_REBUILD.actionCancel),
+                      h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small dmp-btn-danger",
+                        disabled: batchBusy || effectiveView.rollingBack,
+                        onClick: handleRollback,
+                        "data-testid": "rebuild-rollback-confirm",
+                      }, T_REBUILD.actionRollbackConfirm)))
+                : null);
+          })()
+        : null;
+
+
+      const batchRunnableCount = batchView.items.filter((x) => x.canStart).length;
+      const batchDoneCount = batchView.items.filter((x) => x.status === "completed").length;
+
+      const batchBlock = batchView.phase !== "idle"
+        ? h("div", { className: "dmp-rebuild-box", "data-testid": "rebuild-batch-box" },
+            h("div", { className: "dmp-card-title" },
+              h("span", null,
+                batchBusy ? h(Spinner, null) : null,
+                (batchBusy ? " " : "") + "空间整理明细"),
+              h("span", { className: "dmp-card-title-hint" },
+                batchView.phase === "running"
+                  ? ("已完成 " + String(batchDoneCount) + " / " + String(batchRunnableCount))
+                  : (batchView.phase === "done" ? ("批量重整结束（成功 " + String(batchDoneCount) + " / " + String(batchRunnableCount) + "）") : "批量预检"))),
+            h("div", { style: { display: "flex", flexDirection: "column", gap: "5px" } },
+              batchView.items.map((it) => {
+                const badge = it.status === "completed" ? { label: "已完成", tone: "green" }
+                  : it.status === "rolled_back" ? { label: "已回滚", tone: "green" }
+                  : it.status === "running" ? { label: "整理中 " + String(it.percent) + "%", tone: "accent" }
+                  : it.status === "rolling_back" ? { label: "回滚中", tone: "violet" }
+                  : it.status === "queued" ? { label: "排队中", tone: "muted" }
+                  : it.status === "ready" ? { label: "待重整", tone: "accent" }
+                  : it.status === "failed" ? { label: "失败", tone: "bad" }
+                  : it.status === "cancelled" ? { label: "已停止", tone: "muted" }
+                  : it.status === "previewing" ? { label: "预检中", tone: "muted" }
+                  : { label: "跳过", tone: "muted" };
+                return h("div", {
+                  key: it.spaceId,
+                  style: {
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    flexWrap: "wrap",
+                    padding: "5px 8px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--dmp-border-soft)",
+                    background: "var(--dmp-surface)",
+                    fontSize: "11.5px",
+                  },
+                },
+                  h("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", minWidth: 0 } },
+                    h("b", null, it.label),
+                    h(Chip, { tone: badge.tone }, badge.label),
+                    it.status === "skipped" && /NO_AUTHORIZED_TURNS/.test(it.message)
+                      ? h("details", { className: "dmp-hint-inline" }, h("summary", null, "没有可用的授权对话，保留已有摘要"), it.message)
+                      : h("span", { className: "dmp-hint-inline" }, String(it.message || "").replace(/^已完成 · |^待重整(?=（)/, ""))),
+                  rollbackItems.includes(it) && !batchBusy
+                    ? h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-ga-rollback",
+                        disabled: busy || Boolean(rollbackTarget), onClick: () => setRollbackTarget([it]),
+                      }, "回滚此库…")
+                    : null);
+              })),
+            batchView.error ? h(Notice, { tone: "error", text: batchView.error }) : null,
+            confirmItems.length ? h("div", { className: "dmp-rebuild-confirm" },
+              h("span", null, "确认恢复整理前快照？将依次回滚：" + confirmItems.map((it) => it.label).join("、") + "。每库独立执行，部分失败不会撤销已完成的回滚。"),
+              h("button", { type: "button", className: "dmp-btn dmp-btn-small", onClick: () => setRollbackTarget(null) }, "取消"),
+              h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-btn-danger", disabled: batchBusy || busy,
+                onClick: () => { setRollbackTarget(null); void BATCH_REBUILD_CTRL.rollbackSelection(store, confirmItems); } }, "确认回滚")) : null,
+            batchView.phase === "preview" && batchRunnableCount > 0
+              ? h("label", { className: "dmp-rebuild-check" },
+                  h("input", {
+                    type: "checkbox",
+                    checked: Boolean(batchView.confirmed),
+                    onChange: (ev) => BATCH_REBUILD_CTRL.setConfirmed(Boolean(ev && ev.target ? ev.target.checked : !batchView.confirmed)),
+                  }),
+                  h("span", null, "我确认依次对以上 " + String(batchRunnableCount) + " 个空间调用摘要模型从原文重新提取五字段短摘要并切到 0.6B 索引（淘汰全部旧小作文与旧会话摘要，原文与人工记忆受保护且每库均可单独一键回滚）。"))
+              : null,
+            h("div", { className: "dmp-rebuild-foot" },
+              h("span", { className: "dmp-hint-inline" },
+                batchView.phase === "running"
+                  ? "可随时切走浏览其他空间或页面，后台会自动依次完成全部空间。"
+                  : "单库互不干扰，每个空间都会落盘独立回滚快照。"),
+              h("div", { className: "dmp-rebuild-actions" },
+                batchView.phase === "running"
+                  ? h("button", {
+                      type: "button",
+                      className: "dmp-btn dmp-btn-small dmp-btn-danger",
+                      disabled: batchView.stopRequested,
+                      onClick: () => BATCH_REBUILD_CTRL.requestStop(),
+                    }, batchView.stopRequested ? "已请求停止后续…" : "停止后续空间")
+                  : null,
+                batchView.phase === "done" && rollbackItems.length > 1
+                  ? h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-ga-rollback", disabled: busy || batchBusy || Boolean(rollbackTarget),
+                      onClick: () => setRollbackTarget(rollbackItems) }, "回滚本批可恢复的 " + rollbackItems.length + " 个空间…") : null,
+                batchView.phase === "preview" || batchView.phase === "done"
+                  ? h("button", {
+                      type: "button",
+                      className: "dmp-btn dmp-btn-small",
+                      disabled: batchBusy || Boolean(rollbackTarget),
+                      onClick: () => BATCH_REBUILD_CTRL.dismiss(),
+                    }, batchView.phase === "done" ? "关闭批次明细" : "取消")
+                  : null,
+                batchView.phase === "preview"
+                  ? h("button", {
+                      type: "button",
+                      className: "dmp-btn dmp-btn-small dmp-btn-primary",
+                      disabled: busy || !batchView.confirmed || batchRunnableCount === 0,
+                      onClick: () => void BATCH_REBUILD_CTRL.startAll(store),
+                    }, "确认并一键重整全部（" + String(batchRunnableCount) + " 个空间）")
+                  : null)))
+        : null;
+
+      return h("div", {
+        className: "dmp-rebuild",
+        "data-testid": "rebuild-control",
+        "data-space-id": spaceId,
+        "data-eligible": eligibility.allowed ? "true" : "false",
+      },
+        h("div", { className: "dmp-rebuild-head" },
+          h("span", { className: "dmp-rebuild-title" }, T_REBUILD.title),
+          hasAll ? h("div", { className: "dmp-ga-segment", role: "group", "aria-label": "整理范围" },
+            h("button", { type: "button", "aria-pressed": !showAll, onClick: () => selectScope("current") }, "当前空间" + (eligibility.spaceLabel ? " · " + eligibility.spaceLabel : "")),
+            h("button", { type: "button", "aria-pressed": showAll, "data-testid": "rebuild-all-scope", onClick: () => selectScope("all") }, "全部空间")) : null),
+        showAll ? h("div", { className: "dmp-ga-stack" },
+          batchView.phase === "idle" ? h("div", { className: "dmp-rebuild-head" },
+            h("span", { className: "dmp-hint-inline" }, "逐库预检，确认后依次重整。每个空间单独保留回滚快照。"),
+            h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-btn-primary", disabled: batchBusy || busy,
+              onClick: () => void BATCH_REBUILD_CTRL.previewAll(store, spacesList), "data-testid": "rebuild-all-spaces-btn" }, "重整全部空间…")) : null,
+          batchBlock) : h("div", { className: "dmp-ga-stack" },
+        h("div", { className: "dmp-rebuild-head" },
+          h("div", { className: "dmp-rebuild-titlewrap" },
+            h(Chip, { tone: statusBadge.tone }, statusBadge.label),
+            eligibility.spaceLabel ? h(Chip, { tone: "muted" }, eligibility.spaceLabel) : null),
+          h("div", { className: "dmp-rebuild-actions" },
+            h("button", {
+              type: "button",
+              className: "dmp-btn dmp-btn-small" + (eligibility.allowed && !busy ? " dmp-btn-primary" : ""),
+              disabled: primaryDisabled || batchBusy,
+              title: eligibility.allowed ? T_REBUILD.actionPrimary : eligibility.reason,
+              onClick: handlePreview,
+              "data-testid": "rebuild-primary-btn",
+            }, primaryLabel))),
+        !eligibility.allowed
+          ? h("div", { className: "dmp-rebuild-reason", "data-testid": "rebuild-disabled-reason" }, eligibility.reason)
+          : null,
+        effectiveView.error
+          ? h(Notice, {
+              tone: "error",
+              text: effectiveView.error,
+              onRetry: eligibility.allowed && !jobActive ? handlePreview : undefined,
+            })
+          : null,
+        previewBlock,
+        jobBlock));
+    }
+    /* [steno-direct-connector-client:end] */
 
     /* ------------------------------------------------------------- panel */
 
     function MemoryPanel(props) {
       const options = props || {};
       const storeRef = React.useRef(null);
-      if (storeRef.current === null) storeRef.current = options.store || createStore();
+      if (storeRef.current === null) storeRef.current = options.store || createStore({ spaceCache: defaultSpaceCache });
       const store = storeRef.current;
       const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
@@ -1433,12 +3905,124 @@ window.__ModuleLoader__.load({
       return h(SpacePanel, { key: snapshot.selection, options, store, snapshot, tab, setTab, session });
     }
 
+    // Keep the canonical path, slug and source untouched; shorten only display labels.
+    function displayNoteTitle(value) {
+      const text = String(value || "");
+      return text.replace(/-[a-f0-9]{12}$/i, "") || text;
+    }
+
+    function ReadingBody({ note, onWiki, graphCard }) {
+      const lines = splitLines(stripHtmlComments(note.body || note.text));
+      const heading = lines[0] && lines[0].match(/^# +(.+)$/);
+      if (heading && displayNoteTitle(heading[1].trim()) === displayNoteTitle(note.title)) lines.shift();
+      // Move just the generated direct-note trailer, never user-authored Markdown.
+      const marker = /^digest\/direct\//.test(note.path) ? lines.findIndex(line => /^[-*] +op:/.test(line)) : -1;
+      const trailer = marker >= 0 && lines.slice(marker).some(line => /^[-*] +src:/.test(line)) && lines.slice(marker).some(line => /^[-*] +known_at:/.test(line)) ? lines.splice(marker) : [];
+      return h("div", { className: "dmp-reading" },
+        renderMarkdown(lines.join(NL), { onWiki }), graphCard,
+        h("section", { className: "dmp-origin" },
+          h("strong", null, "来源"),
+          h("code", { className: "dmp-path" }, note.path),
+          note.slug && note.slug !== note.title ? h("div", { className: "dmp-dslug" }, note.slug) : null,
+          trailer.length ? renderMarkdown(trailer.join(NL), { onWiki }) : null));
+    }
+
+    function VirtualNoteList(props) {
+      const items = props.items || [];
+      const listRef = React.useRef(null);
+      const [scrollTop, setScrollTop] = React.useState(props.initialScrollTop || 0);
+      const measured = useSize(listRef, 300, props.viewportHeight || DEFAULT_VIEWPORT_HEIGHT);
+      const viewportHeight = props.viewportHeight || (measured.height > 0 ? measured.height : DEFAULT_VIEWPORT_HEIGHT);
+
+      const offsets = React.useMemo(() => buildVirtualOffsets(items, estimateNoteHeight, 4), [items]);
+      const win = React.useMemo(
+        () => computeVirtualWindow(items, offsets, scrollTop, viewportHeight, props.overscan),
+        [items, offsets, scrollTop, viewportHeight, props.overscan]
+      );
+      const slice = React.useMemo(() => items.slice(win.start, win.end), [items, win.start, win.end]);
+
+      React.useEffect(() => {
+        if (typeof props.onScrollTopSync === "function") props.onScrollTopSync(scrollTop);
+      }, [scrollTop, props.onScrollTopSync]);
+
+      // Reset scroll when filter/sort shrinks total height below current scrollTop.
+      React.useEffect(() => {
+        if (scrollTop > win.totalHeight) {
+          setScrollTop(0);
+          if (listRef.current) listRef.current.scrollTop = 0;
+        }
+      }, [win.totalHeight, scrollTop]);
+
+      // Bring externally selected note (e.g. from search/hub/wikilink) into view.
+      React.useEffect(() => {
+        const selectedPath = props.selected;
+        const node = listRef.current;
+        if (!selectedPath || !node) return;
+        const idx = items.findIndex((item) => item.path === selectedPath);
+        if (idx === -1) return;
+        const itemTop = offsets[idx];
+        const itemBottom = offsets[idx + 1];
+        if (itemTop < node.scrollTop || itemBottom > node.scrollTop + viewportHeight) {
+          const nextTop = Math.max(0, itemTop - Math.floor(viewportHeight / 3));
+          node.scrollTop = nextTop;
+          setScrollTop(nextTop);
+        }
+      }, [props.selected, items, offsets, viewportHeight]);
+
+      // Old-host fallback: progressively hydrate ONLY visible viewport items.
+      React.useEffect(() => {
+        if (props.metaComplete || !slice.length || typeof props.onVisiblePaths !== "function") return;
+        const pending = [];
+        for (const item of slice) if (item.partial) pending.push(item.path);
+        if (pending.length) props.onVisiblePaths(pending);
+      }, [props.metaComplete, slice, props.onVisiblePaths]);
+
+      const onScroll = React.useCallback((event) => {
+        const nextTop = event && event.currentTarget ? event.currentTarget.scrollTop : 0;
+        setScrollTop(nextTop);
+      }, []);
+
+      return h("div", {
+        className: "dmp-list",
+        ref: listRef,
+        onScroll,
+        "data-virtual-start": String(win.start),
+        "data-virtual-end": String(win.end),
+        "data-virtual-rendered": String(slice.length),
+        "data-virtual-total": String(items.length),
+      },
+        props.prefix || null,
+        win.topHeight > 0 ? h("div", { className: "dmp-vspacer", style: { height: String(win.topHeight) + "px" }, "aria-hidden": "true" }) : null,
+        slice.map((note) => h("div", {
+          key: note.path,
+          role: "button",
+          tabIndex: 0,
+          className: "dmp-note" + (props.selected === note.path ? " active" : ""),
+          onClick: () => props.onOpen(note.path),
+          onKeyDown: (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); props.onOpen(note.path); } },
+          title: note.path,
+        },
+          h("span", { className: "dmp-note-title" }, displayNoteTitle(note.title)),
+          note.summary ? h("span", { className: "dmp-note-summary" }, note.summary) : null,
+          h("span", { className: "dmp-note-meta" },
+            h("span", { className: "dmp-note-path" }, note.bucket),
+            note.kind ? h("span", { className: "dmp-note-kind" }, note.kind) : null,
+            props.graph.degree(note.path) ? h("span", { className: "dmp-note-links", title: T.linksOut + " + " + T.linksBack }, "↔ " + String(props.graph.degree(note.path))) : null,
+            props.hotRefs.has(note.path) ? h("span", { className: "dmp-note-kind", title: T.hotRefs }, T.hotTitle + " " + props.hotRefs.get(note.path).join("/")) : null,
+            h("span", null, formatRelative(note.mtimeMs))),
+          note.tags.length
+            ? h("span", { className: "dmp-note-tags" }, note.tags.slice(0, 4).map((name) => h(Chip, { key: name, onClick: (event) => { if (event) event.stopPropagation(); props.onTag(name); } }, name)))
+            : null)),
+        win.bottomHeight > 0 ? h("div", { className: "dmp-vspacer", style: { height: String(win.bottomHeight) + "px" }, "aria-hidden": "true" }) : null);
+    }
+
     function SpacePanel({ options, store, snapshot, tab, setTab, session }) {
       const [filterText, setFilterText] = React.useState("");
       const [bucket, setBucket] = React.useState("");
       const [tag, setTag] = React.useState("");
       const [sort, setSort] = React.useState("recent");
       const [selected, setSelected] = React.useState(options.initialSelected || "");
+      const [reading, setReading] = React.useState(Boolean(options.initialSelected));
       const [detailMode, setDetailMode] = React.useState(options.initialDetailMode || "body");
       const [focus, setFocus] = React.useState(null);
       const [query, setQuery] = React.useState("");
@@ -1519,13 +4103,25 @@ window.__ModuleLoader__.load({
         const sorted = list.slice();
         if (sort === "title") sorted.sort((left, right) => (left.title < right.title ? -1 : left.title > right.title ? 1 : 0));
         else if (sort === "path") sorted.sort((left, right) => (left.path < right.path ? -1 : 1));
-        else sorted.sort((left, right) => right.mtimeMs - left.mtimeMs);
+        else if (snapshot.metaComplete) sorted.sort((left, right) => right.mtimeMs - left.mtimeMs);
+        // When !snapshot.metaComplete (old host fallback), `snapshot.paths` is already
+        // ordered by `sort_by: "mtime"` from backend `list`; preserve that stable order
+        // so hydrating a scrolled item does not teleport it and trigger cascade loads.
         return sorted;
-      }, [notes, filterText, bucket, tag, sort]);
+      }, [notes, filterText, bucket, tag, sort, snapshot.metaComplete]);
+
+      const selectedMeta = selected ? snapshot.notes.get(selected) : null;
+      const selectedMetaKey = selectedMeta
+        ? String(selectedMeta.mtimeMs || 0) + ":" + String(selectedMeta.size || 0) + ":" + (selectedMeta.partial ? "p" : "f")
+        : (snapshot.listStatus === "ready" ? "missing" : "pending");
 
       React.useEffect(() => {
         const path = selected;
         if (!path) { setDetailState({ status: "idle", path: "", error: "", note: null }); return; }
+        if (snapshot.listStatus === "ready" && !snapshot.notes.has(path)) {
+          setDetailState({ status: "error", path, error: T.notFound, note: null });
+          return;
+        }
         const seq = seqRef.current + 1;
         seqRef.current = seq;
         const cached = store.peek(path);
@@ -1539,9 +4135,10 @@ window.__ModuleLoader__.load({
           setDetailState({ status: "ready", path, error: "", note });
         }).catch((cause) => {
           if (seqRef.current !== seq) return;
+          if (isAbort(cause)) return;
           setDetailState({ status: "error", path, error: messageOf(cause), note: null });
         });
-      }, [selected, store]);
+      }, [selected, selectedMetaKey, snapshot.listStatus, store]);
 
       React.useEffect(() => {
         if (!focus) return;
@@ -1562,6 +4159,7 @@ window.__ModuleLoader__.load({
       const openNote = React.useCallback((path, options) => {
         const opts = options || {};
         seqRef.current += 1;
+        setReading(true);
         setSelected(path);
         setCopied(false);
         setFocus(opts.focus || null);
@@ -1596,9 +4194,17 @@ window.__ModuleLoader__.load({
 
       const reloadSession = session ? session.reload : null;
       const refreshAll = React.useCallback(() => {
-        void store.loadSpaces();
+        void store.loadSpaces(false, { refresh: true });
         if (reloadSession) reloadSession();
-      }, [store, reloadSession]);
+        if (typeof store.loadRebuildCapability === "function") void store.loadRebuildCapability(session ? session.sessionId : "");
+      }, [store, reloadSession, session]);
+
+      const activeSessionId = session && typeof session.sessionId === "string" ? session.sessionId : "";
+      const activeSessionSpaceId = session && session.space && typeof session.space.id === "string" ? session.space.id : "";
+      React.useEffect(() => {
+        if (!snapshot.space || typeof store.loadRebuildCapability !== "function") return;
+        void store.loadRebuildCapability(activeSessionId);
+      }, [snapshot.space, snapshot.selection, activeSessionId, activeSessionSpaceId, store]);
 
       React.useEffect(() => {
         if (tab === "status" && snapshot.space && (snapshot.diag.status === "idle" || snapshot.diag.space !== snapshot.space)) void store.loadDiagnostics();
@@ -1638,11 +4244,14 @@ window.__ModuleLoader__.load({
 
       /* --------------------------------------------------------- header */
 
-      const indexReady = snapshot.indexStatus === "ready";
+      const indexReady = snapshot.indexStatus === "ready" && snapshot.metaComplete;
       const progressText = snapshot.indexStatus === "loading"
         ? T.loadingIndex + " " + String(snapshot.indexLoaded) + "/" + String(snapshot.indexTotal)
-        : null;
+        : snapshot.indexStatus === "viewport"
+          ? T.loadingIndex + " " + String(snapshot.indexLoaded) + "/" + String(snapshot.indexTotal)
+          : null;
 
+      const [rebuildScope, setRebuildScope] = React.useState(() => BATCH_REBUILD_CTRL.getSnapshot().phase === "idle" ? "current" : "all");
       const header = h("header", { className: "dmp-head" },
         h("div", { className: "dmp-head-main" },
           h("div", { className: "dmp-head-title" },
@@ -1662,6 +4271,7 @@ window.__ModuleLoader__.load({
                 !snapshot.space ? h("option", { value: "" }, snapshot.spaces.status === "loading" ? T.spaceLoading : T.spacePick) : null,
                 snapshot.spaces.list.map((item) => h("option", { key: item.id, value: item.id, title: workspacePath(item) || undefined },
                   displayName(snapshot.spaces.list, item.id, item.label))))),
+            h(BatchHeaderButton, { onOpen: () => { setRebuildScope("all"); setTab("status"); } }),
             h("button", { type: "button", className: "dmp-btn", onClick: refreshAll }, T.refreshAll))),
         h(ScopeBar, { session, snapshot }),
         snapshot.spaces.status === "ready" && !snapshot.spaces.enabled ? h(Notice, { tone: "error", text: T.spaceDisabled }) : null,
@@ -1735,43 +4345,49 @@ window.__ModuleLoader__.load({
         h("div", { className: "dmp-list-meta" },
           h("span", null, String(visible.length) + " / " + String(notes.length) + " " + T.count),
           snapshot.indexStatus === "loading" ? h("span", { className: "dmp-hint-inline" }, T.notesLoading) : null,
+          snapshot.indexStatus === "viewport" ? h("span", { className: "dmp-hint-inline" }, T.legacyViewportHint) : null,
           bucket || tag || filterText.trim()
             ? h("button", { type: "button", className: "dmp-link-btn", onClick: () => { setFilterText(""); setBucket(""); setTag(""); } }, "清除筛选")
             : null),
-        h("div", { className: "dmp-list" },
-          snapshot.listStatus === "error"
-            ? h(Notice, { tone: "error", text: T.errorPrefix + snapshot.listError, onRetry: () => void store.loadList() })
-            : null,
-          snapshot.listStatus === "loading" && notes.length === 0
-            ? h("div", { className: "dmp-loading" }, h(Spinner, null), T.loadingFiles)
-            : null,
-          snapshot.listStatus === "ready" && notes.length === 0
-            ? h(EmptyState, { title: T.noFiles, hint: "Steno 工作区目录下没有可显示的笔记。" })
-            : null,
-          notes.length > 0 && visible.length === 0
-            ? h(EmptyState, { title: "没有匹配的笔记", hint: "当前筛选条件下 0 条，清除筛选可看到全部 " + String(notes.length) + " 条。" })
-            : null,
-          visible.map((note) => h("div", {
-            key: note.path,
-            role: "button",
-            tabIndex: 0,
-            className: "dmp-note" + (selected === note.path ? " active" : ""),
-            onClick: () => openNote(note.path),
-            onKeyDown: (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openNote(note.path); } },
-            title: note.path,
-          },
-            h("span", { className: "dmp-note-title" }, note.title),
-            note.summary ? h("span", { className: "dmp-note-summary" }, note.summary) : null,
-            h("span", { className: "dmp-note-meta" },
-              h("span", { className: "dmp-note-path" }, note.bucket),
-              note.kind ? h("span", { className: "dmp-note-kind" }, note.kind) : null,
-              graph.degree(note.path) ? h("span", { className: "dmp-note-links", title: T.linksOut + " + " + T.linksBack }, "↔ " + String(graph.degree(note.path))) : null,
-              hotRefs.has(note.path) ? h("span", { className: "dmp-note-kind", title: T.hotRefs }, T.hotTitle + " " + hotRefs.get(note.path).join("/")) : null,
-              h("span", null, formatRelative(note.mtimeMs))),
-            note.tags.length
-              ? h("span", { className: "dmp-note-tags" }, note.tags.slice(0, 4).map((name) => h(Chip, { key: name, onClick: (event) => { if (event) event.stopPropagation(); setTag(name); } }, name)))
-              : null))));
+        h(VirtualNoteList, {
+          items: visible,
+          selected,
+          graph,
+          hotRefs,
+          metaComplete: snapshot.metaComplete,
+          viewportHeight: options.viewportHeight,
+          initialScrollTop: options.initialScrollTop,
+          onOpen: openNote,
+          onTag: setTag,
+          onVisiblePaths: store.hydrateViewport,
+          prefix: [
+            snapshot.listStatus === "error"
+              ? h(Notice, { key: "err", tone: "error", text: T.errorPrefix + snapshot.listError, onRetry: () => void store.loadList() })
+              : null,
+            snapshot.listStatus === "loading" && notes.length === 0
+              ? h("div", { key: "load", className: "dmp-loading" }, h(Spinner, null), T.loadingFiles)
+              : null,
+            snapshot.listStatus === "ready" && notes.length === 0
+              ? h(EmptyState, { key: "empty", title: T.noFiles, hint: "Steno 工作区目录下没有可显示的笔记。" })
+              : null,
+            notes.length > 0 && visible.length === 0
+              ? h(EmptyState, { key: "nomatch", title: "没有匹配的笔记", hint: "当前筛选条件下 0 条，清除筛选可看到全部 " + String(notes.length) + " 条。" })
+              : null,
+          ],
+        }));
 
+      const [graphCollapsed, setGraphCollapsed] = React.useState(false);
+      const [graphBig, setGraphBig] = React.useState(false);
+      const graphNote = detailState.status === "ready" ? detailState.note : null;
+      const noteGraphProps = {
+        note: graphNote, graph, notesMap: snapshot.notes, indexReady,
+        onOpen: (path) => openNote(path, { mode: detailMode === "links" ? "links" : "body" }),
+        onOpenCenter: () => setDetailMode("body"),
+      };
+      const returnToList = h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-list-return", onClick: () => setReading(false) }, "← 列表");
+      const inlineGraph = graphNote ? h(NoteGraphCard, Object.assign({}, noteGraphProps, {
+        collapsed: graphCollapsed, onToggle: () => setGraphCollapsed(!graphCollapsed), onExpand: () => setGraphBig(true),
+      })) : null;
       const detail = detailState.status === "ready" && detailState.note
         ? (() => {
             const note = detailState.note;
@@ -1782,19 +4398,19 @@ window.__ModuleLoader__.load({
             const noteOuts = outs.filter((item) => item.kind === "note");
             const refs = hotRefs.get(note.path) || [];
             const linkCount = noteOuts.length + backs.length;
-            return h("div", { className: "dmp-detail" },
+            return h("div", { key: note.path, className: "dmp-detail" },
               h("div", { className: "dmp-detail-head" },
                 h("div", { className: "dmp-detail-titlerow" },
                   h("div", { className: "dmp-dtitle-wrap" },
-                    h("h3", { className: "dmp-dtitle" }, note.title),
-                    note.slug && note.slug !== note.title ? h("div", { className: "dmp-dslug" }, note.slug) : null),
+                    h("h3", { className: "dmp-dtitle", title: note.title }, displayNoteTitle(note.title))),
                   h("div", { className: "dmp-detail-actions" },
+                    returnToList,
                     h("button", { type: "button", className: "dmp-btn dmp-btn-small" + (bodyMode ? " active" : ""), onClick: () => setDetailMode("body"), disabled: note.plain }, T.tabBody),
                     h("button", { type: "button", className: "dmp-btn dmp-btn-small" + (!bodyMode && !linksMode ? " active" : ""), onClick: () => setDetailMode("source") }, T.tabSource),
                     h("button", { type: "button", className: "dmp-btn dmp-btn-small" + (linksMode ? " active" : ""), onClick: () => setDetailMode("links") }, T.linksTab + (linkCount ? " " + String(linkCount) : "")),
                     h("button", { type: "button", className: "dmp-btn dmp-btn-small", onClick: () => copyPath(note.path) }, copied ? T.copied : T.copyPath))),
                 h("div", { className: "dmp-detail-meta" },
-                  h("code", { className: "dmp-path" }, note.path),
+                  !bodyMode ? h("code", { className: "dmp-path" }, note.path) : null,
                   note.kind ? h(Chip, { tone: "muted" }, note.kind) : null,
                   h(Chip, { tone: "muted" }, String(note.lineCount) + " " + T.lines),
                   h(Chip, { tone: "muted" }, formatTime(note.mtimeMs)),
@@ -1817,29 +4433,17 @@ window.__ModuleLoader__.load({
                       onLine: (line) => { setFocus({ from: line, to: line }); setDetailMode("source"); },
                     })
                   : bodyMode
-                    ? renderMarkdown(stripHtmlComments(note.body || note.text), { onWiki: resolveWiki })
-                    : h(SourceView, { text: note.text, from: focus ? focus.from : 0, to: focus ? focus.to : 0 })));
+                    ? h(ReadingBody, { note, onWiki: resolveWiki, graphCard: inlineGraph })
+                    : h(SourceView, { text: note.text, from: focus ? focus.from : 0, to: focus ? focus.to : 0 }),
+                !bodyMode ? inlineGraph : null));
           })()
         : detailState.status === "loading"
-          ? h("div", { className: "dmp-detail" }, h("div", { className: "dmp-loading" }, h(Spinner, null), "正在读取 " + detailState.path))
+          ? h("div", { className: "dmp-detail" }, returnToList, h("div", { className: "dmp-loading" }, h(Spinner, null), "正在读取 " + detailState.path))
           : detailState.status === "error"
-            ? h("div", { className: "dmp-detail" }, h(Notice, { tone: "error", text: T.errorPrefix + detailState.error, onRetry: () => { const path = detailState.path; setSelected(""); setTimeout(() => setSelected(path), 0); } }))
+            ? h("div", { className: "dmp-detail" }, returnToList, h(Notice, { tone: "error", text: T.errorPrefix + detailState.error, onRetry: () => { const path = detailState.path; setSelected(""); setTimeout(() => setSelected(path), 0); } }))
             : h("div", { className: "dmp-detail dmp-detail-empty" }, h(EmptyState, { title: T.selectNote, hint: "左侧是笔记列表，可先按桶或标签筛选。" }));
 
-      const [graphCollapsed, setGraphCollapsed] = React.useState(false);
-      const [graphBig, setGraphBig] = React.useState(false);
-      const graphNote = detailState.status === "ready" ? detailState.note : null;
-      const noteGraphProps = {
-        note: graphNote, graph, notesMap: snapshot.notes, indexReady,
-        onOpen: (path) => openNote(path, { mode: detailMode === "links" ? "links" : "body" }),
-        onOpenCenter: () => setDetailMode("body"),
-      };
-      const notesView = h("div", { className: "dmp-scroll dmp-notesview" },
-        h(NoteGraphCard, Object.assign({}, noteGraphProps, {
-          collapsed: graphCollapsed,
-          onToggle: () => setGraphCollapsed(!graphCollapsed),
-          onExpand: () => setGraphBig(true),
-        })),
+      const notesView = h("div", { className: "dmp-scroll dmp-notesview" + (reading && selected ? " is-reading" : "") },
         h("div", { className: "dmp-split dmp-split-tall" }, listCard, detail),
         graphBig && graphNote
           ? h(GraphOverlay, { title: graphNote.title + " · " + T.linksGraph, hint: "点节点切换到那条笔记", onClose: () => setGraphBig(false) },
@@ -1954,7 +4558,6 @@ window.__ModuleLoader__.load({
       const spaceInfo = snapshot.spaces.list.find((item) => item.id === snapshot.space) || null;
       const componentRows = [];
       if (healthInfo && healthInfo.components && typeof healthInfo.components === "object") {
-        // Instance keys and model names may be local paths or opaque identifiers.
         for (const [group, label] of Object.entries(componentLabels)) {
           const instances = healthInfo.components[group] || {};
           const entries = Object.values(instances);
@@ -1972,17 +4575,21 @@ window.__ModuleLoader__.load({
             componentRows.push(h("div", { className: "dmp-comp", key: group + "/" + index },
               h("span", { className: "dmp-comp-dot" + (item.is_healthy === false ? " bad" : item.is_started === false ? " idle" : " ok") }),
               h("span", { className: "dmp-comp-name" }, label + (entries.length > 1 ? " " + (index + 1) : "")),
-              h("span", { className: "dmp-comp-facts" }, facts.join(" \u00b7 ") || (item.is_started ? T.started || "\u5df2\u542f\u52a8" : "\u2014"))));
+              h("span", { className: "dmp-comp-facts" }, facts.join(" · ") || (item.is_started ? T.started || "已启动" : "—"))));
           }
         }
       }
 
+      const rebuildSnapshot = session ? Object.assign({}, snapshot, { sessionSpace: session }) : snapshot;
       const statusView = h("div", { className: "dmp-scroll dmp-statusview" },
         h("div", { className: "dmp-hint-inline" }, T.diagHint),
+        h(RebuildControl, { snapshot: rebuildSnapshot, store, session, rebuildScope, setRebuildScope }),
         diag.status === "error" ? h(Notice, { tone: "error", text: T.errorPrefix + diag.error, onRetry: () => void store.loadDiagnostics() }) : null,
         diag.status === "loading" && !diagData ? h("div", { className: "dmp-loading" }, h(Spinner, null), T.diagTitle) : null,
         diagData
-          ? h("div", { className: "dmp-grid dmp-grid-status" },
+          ? h("details", { className: "dmp-ga-diag" },
+              h("summary", null, T.diagTitle + " · " + (health && health.ok ? (healthInfo && healthInfo.healthy === false ? T.diagUnhealthy : T.diagHealthy) : "待检查") + " · " + componentRows.length + " 个组件 · " + snapshot.paths.length + (snapshot.limited ? "+" : "") + " 条笔记"),
+              h("div", { className: "dmp-grid dmp-grid-status" },
               h("div", { className: "dmp-col" },
                 h("div", { className: "dmp-card" },
                   h("div", { className: "dmp-card-title" }, T.diagTitle + " · " + scopeName(snapshot.space, spaceInfo?.label),
@@ -2000,7 +4607,7 @@ window.__ModuleLoader__.load({
               h("div", { className: "dmp-col" },
                 h("div", { className: "dmp-card" },
                   h("div", { className: "dmp-card-title" }, T.diagComponents, h("span", { className: "dmp-card-title-hint" }, String(componentRows.length))),
-                  componentRows.length ? h("div", { className: "dmp-comps" }, componentRows) : h("div", { className: "dmp-empty-hint" }, "\u670d\u52a1\u6ca1\u6709\u8fd4\u56de\u7ec4\u4ef6\u660e\u7ec6\u3002"))))
+                  componentRows.length ? h("div", { className: "dmp-comps" }, componentRows) : h("div", { className: "dmp-empty-hint" }, "\u670d\u52a1\u6ca1\u6709\u8fd4\u56de\u7ec4\u4ef6\u660e\u7ec6\u3002")))))
           : null);
 
       /* ------------------------------------------------------------- hot */
@@ -2257,11 +4864,16 @@ window.__ModuleLoader__.load({
 
     /* Left-to-right flow: notes that cite this one -> this note -> notes it cites.
        Mutual citations sit in the middle column under the note itself. */
+    function graphKeyboard(action) {
+      return (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); action(); }
+      };
+    }
     function FlowGraph(props) {
       const boxRef = React.useRef(null);
       const size = useSize(boxRef, 760, 600);
       const big = Boolean(props.big);
-      const width = Math.max(520, size.width);
+      const width = Math.max(360, size.width);
       const perColumn = big ? 400 : (props.limit || 12);
       const all = props.neighbors;
       const pick = (relation) => all.filter((item) => item.relation === relation);
@@ -2272,17 +4884,17 @@ window.__ModuleLoader__.load({
       const out = outAll.slice(0, perColumn);
       const both = bothAll.slice(0, big ? 400 : Math.max(3, Math.floor(perColumn / 2)));
       const rowH = 30;
-      const top = 44;
-      const centerH = 40;
+      const top = 32;
+      const centerH = 32;
       const colW = width / 3;
       const lx = Math.round(colW - 10);
       const rx = Math.round(colW * 2 + 10);
       const mx = Math.round(width / 2);
       const sideRoom = colW - 26;
       const midRoom = colW - 28;
-      const centerY = top + centerH / 2;
+      const centerY = both.length ? top + centerH / 2 : top + Math.max(back.length, out.length, 2) * rowH / 2;
       const midRows = both.length;
-      const rows = Math.max(back.length, out.length, midRows + 2, 3);
+      const rows = Math.max(back.length, out.length, midRows + 2, 2);
       const height = top + rows * rowH + 24;
       const sideY = (list, index) => {
         const offset = Math.max(0, (rows - list.length) * rowH / 2);
@@ -2300,11 +4912,12 @@ window.__ModuleLoader__.load({
         const y = sideY(side === "l" ? back : out, index);
         return h("g", {
           key: side + item.path, className: "dmp-flownode" + (hover === item.path ? " on" : ""),
+          role: "button", tabIndex: 0, "aria-label": item.title, onKeyDown: graphKeyboard(() => props.onOpen(item.path)),
           onClick: () => props.onOpen(item.path), onMouseEnter: () => props.onHover(item.path), onMouseLeave: () => props.onHover(""),
         },
           h("title", null, item.title + "\n" + item.path),
-          h("circle", { cx: x, cy: y, r: 6, fill: GRAPH_COLORS[item.relation] }),
-          h("text", { x: x + (side === "l" ? -11 : 11), y: y + 4.5, textAnchor: side === "l" ? "end" : "start" }, fitLabel(item.title, sideRoom)));
+          h("rect", { x: side === "l" ? x - sideRoom : x, y: y - 12, width: sideRoom, height: 24, rx: 6, fill: "var(--dmp-surface)", stroke: GRAPH_COLORS[item.relation] }),
+          h("text", { x: x + (side === "l" ? -sideRoom : sideRoom) / 2, y: y + 4.5, textAnchor: "middle" }, fitLabel(displayNoteTitle(item.title), sideRoom - 14)));
       };
       const edges = [];
       back.forEach((item, index) => {
@@ -2317,10 +4930,11 @@ window.__ModuleLoader__.load({
       });
       const midNodes = both.map((item, index) => {
         const y = top + centerH + 14 + index * rowH + rowH / 2;
-        const label = fitLabel(item.title, midRoom - 34);
+        const label = fitLabel(displayNoteTitle(item.title), midRoom - 34);
         const w = Math.min(midRoom, textWidth(label) + 34);
         return h("g", {
           key: "m" + item.path, className: "dmp-flownode dmp-flowmid" + (hover === item.path ? " on" : ""),
+          role: "button", tabIndex: 0, "aria-label": item.title, onKeyDown: graphKeyboard(() => props.onOpen(item.path)),
           onClick: () => props.onOpen(item.path), onMouseEnter: () => props.onHover(item.path), onMouseLeave: () => props.onHover(""),
         },
           h("title", null, item.title + "\n" + item.path),
@@ -2331,7 +4945,7 @@ window.__ModuleLoader__.load({
       const more = (count, shown, label) => (count > shown ? label + " \u8fd8\u6709 " + String(count - shown) + " \u6761" : "");
       const hidden = [more(backAll.length, back.length, T.linksBack), more(bothAll.length, both.length, T.linksBoth), more(outAll.length, out.length, T.linksOut)].filter(Boolean);
       return h("div", { className: "dmp-graphbox" + (big ? " big" : ""), ref: boxRef },
-        h("svg", { className: "dmp-graph dmp-flowgraph", width, height, viewBox: "0 0 " + String(width) + " " + String(height), role: "img", "aria-label": T.linksGraph },
+        h("svg", { className: "dmp-graph dmp-flowgraph", width, height, viewBox: "0 0 " + String(width) + " " + String(height), role: "group", "aria-label": T.linksGraph },
           h("defs", null,
             h("marker", { id: "dmp-arrow-back", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, h("path", { d: "M0,0 L10,5 L0,10 z", fill: GRAPH_COLORS.back })),
             h("marker", { id: "dmp-arrow-out", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, h("path", { d: "M0,0 L10,5 L0,10 z", fill: GRAPH_COLORS.out }))),
@@ -2342,8 +4956,8 @@ window.__ModuleLoader__.load({
           both.length ? h("line", { x1: mx, y1: top + centerH, x2: mx, y2: spineEnd, className: "dmp-flowspine" }) : null,
           h("g", { className: "dmp-flowcenter", onClick: props.onOpenCenter },
             h("title", null, props.center.title + "\n" + props.center.path),
-            h("rect", { x: centerLeft, y: top, width: midRoom, height: centerH, rx: 10 }),
-            h("text", { x: mx, y: top + centerH / 2 + 5, textAnchor: "middle" }, fitLabel(props.center.title, midRoom - 20))),
+            h("rect", { x: centerLeft, y: centerY - centerH / 2, width: midRoom, height: centerH, rx: 10 }),
+            h("text", { x: mx, y: centerY + 5, textAnchor: "middle" }, fitLabel(displayNoteTitle(props.center.title), midRoom - 20))),
           back.map((item, index) => sideNode(item, index, "l")),
           out.map((item, index) => sideNode(item, index, "r")),
           midNodes),
@@ -2379,7 +4993,7 @@ window.__ModuleLoader__.load({
       const neighbors = noteNeighbors(note, props.graph, props.notesMap);
       return h("div", { className: "dmp-card dmp-notegraph" },
         h("div", { className: "dmp-card-title" },
-          note ? T.linksGraph + " · " + note.title : T.linksGraph,
+          T.linksGraph,
           h("span", { className: "dmp-card-title-hint" }, note ? String(neighbors.length) + " 条关联" + (props.indexReady ? "" : "（统计中）") : "")),
         props.collapsed ? null
           : !note
@@ -2387,11 +5001,20 @@ window.__ModuleLoader__.load({
             : neighbors.length
               ? h(FlowGraph, { center: note, neighbors, hover, onHover: setHover, onOpen: props.onOpen, onOpenCenter: props.onOpenCenter, onExpand: props.onExpand })
               : h("div", { className: "dmp-empty-hint" }, props.indexReady ? T.linksNone : T.linksPending),
+        !props.collapsed && neighbors.length ? h("div", { className: "dmp-relrows" },
+          neighbors.map(item => {
+            const linked = props.notesMap.get(item.path);
+            return h("button", { type: "button", className: "dmp-relrow", key: item.path, title: item.path, onClick: () => props.onOpen(item.path) },
+              h("span", { style: { color: GRAPH_COLORS[item.relation] } }, item.relation === "both" ? "⇄ " + T.linksBoth : item.relation === "back" ? "← " + T.linksBack : "→ " + T.linksOut),
+              h("span", null, displayNoteTitle(item.title)),
+              linked && linked.mtimeMs ? h("time", null, formatTime(linked.mtimeMs).slice(0, 5)) : null);
+          })) : null,
         h("div", { className: "dmp-graph-legend" },
           h("span", null, h("i", { style: { background: GRAPH_COLORS.out } }), T.linksOut),
           h("span", null, h("i", { style: { background: GRAPH_COLORS.back } }), T.linksBack),
           h("span", null, h("i", { style: { background: GRAPH_COLORS.both } }), T.linksBoth),
           h("span", { className: "dmp-hint-inline" }, "点节点切换到那条笔记"),
+          !props.collapsed && neighbors.length ? h("button", { type: "button", className: "dmp-link-btn", onClick: props.onExpand }, "放大") : null,
           h("button", { type: "button", className: "dmp-btn dmp-btn-small dmp-expand", onClick: props.onToggle }, props.collapsed ? "展开关联图" : "收起")));
     }
 
@@ -2631,8 +5254,7 @@ window.__ModuleLoader__.load({
       return h("div", { className: "dmp-scroll dmp-hotview", ref: rootRef },
         h("div", { className: "dmp-card" },
           h("div", { className: "dmp-card-title" }, T.hotGraph,
-            h("span", { className: "dmp-card-title-hint" },
-              isCount(release?.count) ? T.hotRelease + " " + release.count + " 条 · " : "", formatTime(data.modified?.rules))),
+            h("span", { className: "dmp-card-title-hint" }, isCount(release?.count) ? T.hotRelease + " " + release.count + " 条 · " : "", formatTime(data.modified?.rules))),
           h("div", { className: "dmp-hint-inline" }, T.hotHint + " \u70b9\u8282\u70b9\u53ef\u9ad8\u4eae\u5173\u8054\u3002"),
           h(HotGraph, { data, focus: props.focus, onFocus: props.onFocus }),
           h("div", { className: "dmp-graph-legend" },
@@ -2679,8 +5301,7 @@ window.__ModuleLoader__.load({
             r.anchor ? h("div", { className: "dmp-hotcard-row" }, h("span", { className: "dmp-hotlabel" }, T.hotAnchor), h("span", null, r.anchor)) : null,
             related.length ? h("div", { className: "dmp-hotcard-row" }, h("span", { className: "dmp-hotlabel" }, T.hotRelated), related.map(idChip)) : null);
         })),
-        h("div", { className: "dmp-hint-inline dmp-hotfiles" },
-          ["persona", "rules", "public"].filter(key => data.files?.[key]).map(key => key + ".json").join(" · ")));
+        h("div", { className: "dmp-hint-inline dmp-hotfiles" }, ["persona", "rules", "public"].filter((key) => data.files && data.files[key]).map((key) => key + ".json").join(" · ")));
     }
 
     function ProvenanceCard(props) {
@@ -2718,13 +5339,27 @@ window.__ModuleLoader__.load({
       const notes = props.notes || [];
       const buckets = props.buckets || [];
       const tagCounts = props.tagCounts || [];
+      const wrapRef = React.useRef(null);
+      const [scrollTop, setScrollTop] = React.useState(0);
+      const measured = useSize(wrapRef, 600, 440);
+      const viewportHeight = measured.height > 0 ? measured.height : 440;
+      const offsets = React.useMemo(() => buildVirtualOffsets(notes, () => INDEX_ROW_HEIGHT, 0), [notes]);
+      const win = React.useMemo(
+        () => computeVirtualWindow(notes, offsets, scrollTop, viewportHeight, VIRTUAL_OVERSCAN),
+        [notes, offsets, scrollTop, viewportHeight]
+      );
+      const slice = React.useMemo(() => notes.slice(win.start, win.end), [notes, win.start, win.end]);
+      const onScroll = React.useCallback((event) => {
+        setScrollTop(event && event.currentTarget ? event.currentTarget.scrollTop : 0);
+      }, []);
+
       const head = h("tr", null,
         h("th", null, T.columnPath),
         h("th", null, T.columnBucket),
         h("th", null, T.columnTags),
         h("th", { className: "num" }, T.columnLines),
         h("th", null, T.columnMtime));
-      const rows = notes.map((note) => h("tr", {
+      const rows = slice.map((note) => h("tr", {
         key: note.path,
         className: props.selected === note.path ? "active" : "",
         onClick: () => props.onOpen(note.path),
@@ -2765,10 +5400,19 @@ window.__ModuleLoader__.load({
             tagCounts.map((entry) => h("option", { key: entry.name, value: entry.name }, entry.name)))),
         notes.length === 0
           ? h(EmptyState, { title: "没有匹配的索引条目", hint: "清除筛选条件后重试。" })
-          : h("div", { className: "dmp-tablewrap" },
+          : h("div", {
+              className: "dmp-tablewrap",
+              ref: wrapRef,
+              onScroll,
+              "data-virtual-rendered": String(slice.length),
+              "data-virtual-total": String(notes.length),
+            },
               h("table", { className: "dmp-table dmp-indextable" },
                 h("thead", null, head),
-                h("tbody", null, rows))));
+                h("tbody", null,
+                  win.topHeight > 0 ? h("tr", { className: "dmp-vspacer-row", "aria-hidden": "true" }, h("td", { colSpan: 5, style: { height: String(win.topHeight) + "px", padding: 0, border: 0 } })) : null,
+                  rows,
+                  win.bottomHeight > 0 ? h("tr", { className: "dmp-vspacer-row", "aria-hidden": "true" }, h("td", { colSpan: 5, style: { height: String(win.bottomHeight) + "px", padding: 0, border: 0 } })) : null))));
     }
 
     function BucketCard(props) {
@@ -2879,13 +5523,20 @@ window.__ModuleLoader__.load({
         ".dmp-root{--dmp-bg:transparent;--dmp-border:#e6dfd8;--dmp-border-soft:rgba(95,75,60,.18);--dmp-surface:#f5f0e8;--dmp-surface-2:rgba(20,20,19,.05);--dmp-surface-3:rgba(20,20,19,.08);--dmp-accent:#a44a26;--dmp-accent-soft:rgba(217,119,87,.16);--dmp-on-accent:#fff;--dmp-ok:#2c7a50;--dmp-ok-soft:rgba(44,122,80,.14);--dmp-ok-line:rgba(44,122,80,.45);--dmp-warn:#8a6118;--dmp-warn-soft:rgba(138,97,24,.14);--dmp-warn-line:rgba(138,97,24,.45);--dmp-bad:#a63a2e;--dmp-bad-soft:rgba(166,58,46,.12);--dmp-bad-line:rgba(166,58,46,.45);--dmp-mark:rgba(224,167,102,.45);--dmp-badge-hybrid-bg:#9c4220;--dmp-badge-hybrid-fg:#fff6ef;--dmp-badge-hybrid-line:#7c3216;--dmp-badge-vector-bg:#c9764a;--dmp-badge-vector-fg:#231208;--dmp-badge-vector-line:#a85e36;--dmp-badge-keyword-bg:#f2e0cb;--dmp-badge-keyword-fg:#402613;--dmp-badge-keyword-line:#dfc7a8;--dmp-code-bg:#f1eae0;--dmp-text:#141413;--dmp-muted:rgba(20,20,19,.62);display:flex;flex-direction:column;height:100%;min-height:0;padding:14px 18px 12px;gap:10px;box-sizing:border-box;font-size:13px;color:var(--dmp-text);background:var(--dmp-bg)}",
         "body[data-ds-dark-theme] .dmp-root{--dmp-border:rgba(250,249,245,.17);--dmp-border-soft:rgba(250,249,245,.10);--dmp-surface:#1f1e1b;--dmp-surface-2:rgba(250,249,245,.07);--dmp-surface-3:rgba(250,249,245,.10);--dmp-accent:#e08963;--dmp-accent-soft:rgba(224,137,99,.18);--dmp-on-accent:#1a1917;--dmp-ok:#7bc49a;--dmp-ok-soft:rgba(123,196,154,.16);--dmp-ok-line:rgba(123,196,154,.42);--dmp-warn:#e0a766;--dmp-warn-soft:rgba(224,167,102,.16);--dmp-warn-line:rgba(224,167,102,.42);--dmp-bad:#e58e82;--dmp-bad-soft:rgba(229,142,130,.16);--dmp-bad-line:rgba(229,142,130,.42);--dmp-mark:rgba(224,167,102,.32);--dmp-badge-hybrid-bg:#a8411a;--dmp-badge-hybrid-fg:#fff3ea;--dmp-badge-hybrid-line:#c25a2c;--dmp-badge-vector-bg:#e09a70;--dmp-badge-vector-fg:#1e1006;--dmp-badge-vector-line:#c78559;--dmp-badge-keyword-bg:#f2dcc2;--dmp-badge-keyword-fg:#3a2210;--dmp-badge-keyword-line:#d8be9e;--dmp-code-bg:#26241f;--dmp-text:#faf9f5;--dmp-muted:rgba(250,249,245,.62)}",
         ".dmp-head{display:flex;flex-direction:column;gap:8px;flex:0 0 auto}",
-        ".dmp-head-main{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}",
+        ".dmp-head-main{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}",
         ".dmp-head-title{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}",
         ".dmp-title{margin:0;font-size:17px;font-weight:650;letter-spacing:.01em}",
         ".dmp-head-sub{font-size:12px;opacity:.6}",
-        ".dmp-head-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%}",
+        ".dmp-head-tools{display:flex;align-items:center;gap:8px}",
+        ".dmp-root .dmp-head-main,.dmp-root .dmp-head-tools{align-items:center;flex-wrap:wrap}",
+        ".dmp-ga-pill{display:inline-flex;align-items:center;justify-content:center;gap:6px;font:inherit;font-size:12px;line-height:1;min-height:28px;padding:4px 10px;border-radius:99px;color:inherit;background:transparent;border:1px solid var(--dmp-border-soft);cursor:pointer}",
+        ".dmp-ga-dot{border-radius:50%;width:7px;height:7px;background:var(--dmp-warn)}.dmp-ga-dot.ok{background:var(--dmp-ok)}",
+        ".dmp-ga-stack{display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}.dmp-ga-segment{display:flex;flex-wrap:wrap;gap:2px;padding:3px;border-radius:10px;background:var(--dmp-surface-2)}",
+        ".dmp-ga-segment button{border:0;background:none;font:inherit;color:var(--dmp-muted);cursor:pointer;border-radius:7px;padding:5px 10px}.dmp-ga-segment button[aria-pressed=true]{background:var(--dmp-surface);color:var(--dmp-accent);box-shadow:0 1px 3px var(--dmp-border-soft)}",
+        ".dmp-root .dmp-ga-rollback{color:var(--dmp-muted);background:transparent;border-color:transparent}.dmp-root .dmp-ga-rollback:hover{color:var(--dmp-bad);background:var(--dmp-bad-soft)}",
+        ".dmp-ga-diag summary,.dmp-ga-stack summary{cursor:pointer}.dmp-ga-diag summary{padding:12px 2px;border-top:1px solid var(--dmp-border-soft);color:var(--dmp-muted)}",
         ".dmp-progress{display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:.66}",
-        ".dmp-tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dmp-border-soft);padding-bottom:0}",
+        ".dmp-tabs{display:flex;gap:4px;border-bottom:1px solid var(--dmp-border-soft);padding-bottom:0}",
         ".dmp-tab{appearance:none;border:0;background:transparent;color:inherit;font:inherit;font-size:13px;padding:6px 12px 7px;border-radius:8px 8px 0 0;cursor:pointer;opacity:.66;display:inline-flex;align-items:center;gap:6px;border-bottom:2px solid transparent}",
         ".dmp-tab:hover{opacity:.9;background:var(--dmp-surface)}",
         ".dmp-tab.active{opacity:1;font-weight:600;border-bottom-color:var(--dmp-accent);background:var(--dmp-surface)}",
@@ -3027,7 +5678,7 @@ window.__ModuleLoader__.load({
         ".dmp-switchfoot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:4px}",
         ".dmp-kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:11.5px}",
         ".dmp-kv span{opacity:.6}",
-        ".dmp-kv b{font-weight:600;overflow-wrap:anywhere}",
+        ".dmp-kv b{font-weight:600}",
         ".dmp-timeline{display:flex;flex-direction:column;gap:2px;max-height:46vh;overflow:auto;padding-left:2px}",
         ".dmp-tl{display:flex;gap:9px;padding:5px 0}",
         ".dmp-tl-dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:5px;background:var(--dmp-border)}",
@@ -3053,7 +5704,7 @@ window.__ModuleLoader__.load({
         ".dmp-notice-text{flex:1;min-width:0;word-break:break-word}",
         ".dmp-ok{color:var(--dmp-ok);font-size:11.5px}",
         ".dmp-bad{color:var(--dmp-bad);font-size:11.5px}",
-        ".dmp-space{display:inline-flex;align-items:center;gap:6px;font-size:12px;min-width:0;max-width:100%}",
+        ".dmp-space{display:inline-flex;align-items:center;gap:6px;font-size:12px}",
         ".dmp-space-label{opacity:.62}",
         ".dmp-space-select{flex:0 1 auto;min-width:min(118px,60%);max-width:28ch;font-size:12px;padding:4px 8px}",
         ".dmp-scope{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;min-width:0;font-size:12px;line-height:1.5;padding:6px 11px;border:1px solid var(--dmp-border-soft);border-radius:10px;background:var(--dmp-surface-2)}",
@@ -3121,10 +5772,35 @@ window.__ModuleLoader__.load({
         ".dmp-flowmid.on rect,.dmp-flowmid:hover rect{stroke-width:2.2}",
         ".dmp-flowspine{stroke:var(--dmp-warn);stroke-width:1.5;stroke-dasharray:3 3}",
         ".dmp-flowcenter{cursor:pointer}",
-        ".dmp-flowcenter rect{fill:var(--dmp-text)}",
-        ".dmp-flowcenter text{fill:var(--dmp-surface) !important;fill-opacity:1 !important;font-weight:650;font-size:13.5px}",
+        ".dmp-flowcenter rect{fill:#fae9de;stroke:#dda58a}",
+        ".dmp-flowcenter text{fill:#904025 !important;fill-opacity:1 !important;font-weight:650;font-size:13.5px}",
         ".dmp-notegraph{flex:0 0 auto}",
         ".dmp-split-tall{flex:0 0 auto;height:78vh;min-height:420px}",
+        ".dmp-notesview{container:notes / inline-size;overflow:hidden}",
+        ".dmp-notesview .dmp-split-tall{grid-template-columns:minmax(220px,32%) minmax(0,1fr);height:auto;flex:1;min-height:0;gap:0;background:var(--dmp-surface);border:1px solid var(--dmp-border-soft);border-radius:12px;overflow:hidden}",
+        ".dmp-notesview .dmp-listpane,.dmp-notesview .dmp-detail{border:0;border-radius:0;min-width:0}",
+        ".dmp-notesview .dmp-listpane{border-right:1px solid var(--dmp-border-soft)}",
+        ".dmp-notesview .dmp-note.active{border-color:transparent;box-shadow:inset 3px 0 var(--dmp-accent)}",
+        ".dmp-notesview .dmp-note-title{font-size:13px}",
+        ".dmp-notesview .dmp-detail-head{padding:14px 18px 10px;max-height:45%;overflow:auto}",
+        ".dmp-notesview .dmp-detail-titlerow{flex-direction:column-reverse;align-items:stretch;gap:12px}",
+        ".dmp-notesview .dmp-detail-actions{flex-wrap:wrap;align-items:center}",
+        ".dmp-notesview .dmp-dtitle{font:500 21px/1.4 Georgia,Songti SC,SimSun,serif;overflow-wrap:anywhere}",
+        ".dmp-notesview .dmp-detail-body{padding:18px 20px 32px}",
+        ".dmp-reading{font-size:14.5px;line-height:1.85;overflow-wrap:anywhere}",
+        ".dmp-reading .dmp-notegraph,.dmp-origin{margin-top:24px;padding:12px;border-radius:10px;border:1px solid var(--dmp-border-soft);font-size:12px;line-height:1.6}",
+        ".dmp-origin{display:grid;grid-template-columns:minmax(0,1fr);gap:7px;background:var(--dmp-surface-2)}",
+        ".dmp-origin .dmp-path{white-space:normal;overflow-wrap:anywhere}",
+        ".dmp-relrows{display:flex;flex-direction:column;max-height:220px;overflow:auto}",
+        ".dmp-relrow{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;display:flex;gap:10px;align-items:center;text-align:left;padding:7px 6px;border-radius:7px}",
+        ".dmp-relrow span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+        ".dmp-relrow time{opacity:.65;font-size:11px}",
+        ".dmp-relrow:hover{background:var(--dmp-surface-2)}",
+        ".dmp-flownode:hover rect,.dmp-flownode:focus rect{stroke-width:2;fill:var(--dmp-accent-soft)}",
+        ".dmp-flowgraph text{pointer-events:none}",
+        ".dmp-reading .dmp-flowgraph{width:100%;height:auto}",
+        ".dmp-notesview .dmp-list-return{display:none}",
+        "@container notes (max-width:639px){.dmp-notesview .dmp-split-tall{grid-template-columns:minmax(0,1fr)}.dmp-notesview.is-reading .dmp-listpane,.dmp-notesview:not(.is-reading) .dmp-detail{display:none}.dmp-notesview .dmp-list-return{display:inline-flex}.dmp-notesview .dmp-detail-body{padding:12px}.dmp-notesview .dmp-listpane{border:0}}",
         ".dmp-graphpage{gap:10px}",
         ".dmp-graphpick{position:relative;display:flex;flex-direction:column;gap:4px}",
         ".dmp-graphpick-list{display:flex;flex-direction:column;gap:1px;border:1px solid var(--dmp-border-soft);border-radius:10px;background:var(--dmp-surface);padding:4px;max-height:320px;overflow:auto}",
@@ -3177,7 +5853,8 @@ window.__ModuleLoader__.load({
         ".dmp-comp-name{font-family:var(--dsh-font-family-code-default,ui-monospace,Menlo,monospace);white-space:nowrap}",
         ".dmp-comp-facts{opacity:.66;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
         ".dmp-note-links{opacity:.8}",
-      ].join(NL);
+        ".dmp-vspacer{flex:0 0 auto;pointer-events:none}",
+      ].concat(REBUILD_STYLES).join(NL);
       document.head.appendChild(style);
     }
 
@@ -4064,7 +6741,30 @@ window.__ModuleLoader__.load({
       );
     }
 
-    module.exports = { inject: ["slots", "connection", "configForms"], apply, NS, __test: { createStore, buildLinkGraph, wikiTargetsOf, MemoryPanel, HotGraph, GraphOverlay, LinkGraph, TimelineCard, setHost: (ctx) => { hostCtx = ctx; }, ScopeBar, scrubText, mainSessionIdOf } };
+    module.exports = {
+      inject: ["slots", "connection", "configForms"],
+      apply,
+      NS,
+      __test: {
+        createStore,
+        createSpaceCache,
+        clearDefaultCache,
+        buildLinkGraph,
+        wikiTargetsOf,
+        buildCatalogNote,
+        buildNote,
+        computeVirtualWindow,
+        buildVirtualOffsets,
+        estimateNoteHeight,
+        VirtualNoteList,
+        MemoryPanel,
+        HotGraph,
+        GraphOverlay,
+        LinkGraph,
+        TimelineCard,
+        RebuildControl, evaluateRebuildEligibility, createRebuildStoreAction, setHost: (ctx) => { hostCtx = ctx; }, ScopeBar, scrubText, mainSessionIdOf
+      },
+    };
     return module.exports;
   },
 });

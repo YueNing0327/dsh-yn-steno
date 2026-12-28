@@ -5,9 +5,9 @@
  *   - sidebar.panellist / id "memory" / order 21
  *   - main / key "memory"
  *
- * Reads through the host's remePanel RPC gateway (plugin reme-panel-spaces):
+ * Reads through the host's merged remePanel RPC gateway (@local/dsh-memory-panel):
  * spaces / list / load / search / diagnostics / hot, scoped to the workspace
- * space the user picks in the header. 0.2.0 adds the 热层 tab and note links.
+ * space the user picks in the header. No auto-memory or dream jobs.
  *
  * Hand-written wrapper: no bundler. The host loads this file through
  * window.__ModuleLoader__.load({ id, factory }) and re-reads it on change.
@@ -15,9 +15,8 @@
 window.__ModuleLoader__.load({
   id: "@local/dsh-memory-panel",
   factory: (require) => {
-    var module = { exports: {} };
-    var exports = module.exports;
     "use strict";
+    var module = { exports: {} };
 
     const React = require("react");
     const h = React.createElement;
@@ -27,17 +26,18 @@ window.__ModuleLoader__.load({
     const NS = "dsh-memory-panel";
 
     const T = {
-      nav: "记忆",
-      title: "记忆",
-      subtitle: "ReMe 长期记忆：热层、笔记、关联与整理状态",
+      nav: "Steno",
+      title: "Steno",
+      subtitle: "Steno 长期记忆：热层、笔记、关联与整理状态",
       tabOverview: "概览",
       tabHot: "热层",
-      spaceLabel: "专区",
-      spaceLoading: "读取专区…",
+      spaceLabel: "空间",
+      spaceLoading: "读取空间…",
+      spacePick: "选择记忆空间",
       spaceDisabled: "分区记忆未启用",
-      gatewayMissing: "面板网关 remePanel 未加载：需要安装本地插件 reme-panel-spaces 并重启桌面端。",
+      gatewayMissing: "面板网关 remePanel 未加载：请确认宿主已启用记忆侧栏。",
       hotTitle: "热层",
-      hotHint: "热层是每个会话都会被提醒的共享背景：人物画像、软规矩和公共记忆。所有专区共用同一份，由 publish-hot 发布，面板只读。",
+      hotHint: "这里只读展示所选空间的人物画像、软规矩和公共记忆。各空间默认使用独立热层。",
       hotPublic: "公共记忆",
       hotPersona: "人物画像",
       hotRules: "软规矩",
@@ -70,15 +70,15 @@ window.__ModuleLoader__.load({
       diagEndpoint: "服务地址",
       diagProcess: "进程内存",
       diagComponents: "组件",
-      diagHint: "自动记忆写入和梦境整理由各专区的 ReMe 服务自行调度；面板只读，不触发整理。",
+      diagHint: "自动记忆和梦境按空间独立配置；面板只读，不触发写入或整理。",
       tabNotes: "笔记",
       tabSearch: "检索",
       tabIndex: "索引",
       tabStatus: "状态",
       refresh: "刷新",
       refreshAll: "重新读取",
-      gatewayUnavailable: "ReMe 网关未连接。",
-      badResponse: "ReMe 网关返回了无效响应。",
+      gatewayUnavailable: "Steno 网关未连接。",
+      badResponse: "Steno 网关返回了无效响应。",
       loadingFiles: "正在读取记忆文件列表…",
       loadingIndex: "正在建立索引",
       noFiles: "还没有记忆文件。",
@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
       statusLastResult: "上次结果",
       statusSwitchOn: "开启",
       statusSwitchOff: "关闭",
-      statusSwitchHint: "开关写入 设置 › 记忆（reme-memory），与设置页同一个存储。",
+      statusSwitchHint: "开关写入 设置 › Steno，与设置页同一个存储。",
       statusWriteOk: "已写入设置",
       statusWriteFail: "写入设置失败：",
       statusReadOnly: "设置当前只读，无法从面板切换。",
@@ -180,19 +180,27 @@ window.__ModuleLoader__.load({
       tagNone: "无标签",
       loadFailed: "读取失败",
       bucketUnknown: "根",
+      legacyViewportHint: "旧宿主兼容模式：按视口渐进读取元数据，点开即读全文",
     };
 
     let hostCtx = null;
-    let currentSpace = "";
     const GATEWAY = "remePanel/";
     const SPACE_KEY = "dmp.space";
+    const MAX_CACHED_SPACES = 8;
+    const MAX_DETAIL_NOTES = 50;
+    const MAX_DETAIL_BYTES = 10 * 1024 * 1024;
+    const VIRTUAL_OVERSCAN = 6;
+    const DEFAULT_VIEWPORT_HEIGHT = 560;
+    const INDEX_ROW_HEIGHT = 46;
+    const VIEWPORT_HYDRATE_CONCURRENCY = 3;
+    const VIEWPORT_HYDRATE_CAP = 24;
 
     function rememberSpace(id) {
-      try { if (typeof localStorage !== "undefined") localStorage.setItem(SPACE_KEY, id); } catch (cause) { /* ignore */ }
+      try { if (typeof localStorage !== "undefined") localStorage.setItem(SPACE_KEY, id); } catch { /* ignore */ }
     }
 
     function recallSpace() {
-      try { return typeof localStorage !== "undefined" ? String(localStorage.getItem(SPACE_KEY) || "") : ""; } catch (cause) { return ""; }
+      try { return typeof localStorage !== "undefined" ? String(localStorage.getItem(SPACE_KEY) || "") : ""; } catch { return ""; }
     }
 
     function gatewayError(response) {
@@ -202,31 +210,44 @@ window.__ModuleLoader__.load({
       return text || T.gatewayUnavailable;
     }
 
+    function createPanelError(message, extra) {
+      const err = new Error(message);
+      if (extra && typeof extra === "object") Object.assign(err, extra);
+      return err;
+    }
+
+    function isUnsupportedMethodError(cause) {
+      if (!cause) return false;
+      if (cause.status === 404 || cause.status === 501) return true;
+      const code = String(cause.code || "");
+      const raw = String(cause.rawError || cause.message || "");
+      if (/^remePanel\/(?:catalog|overview)$/i.test(raw.trim())) return true;
+      return /method.?not.?found|not.?found|unknown|no such|missing|unimplemented|not supported/i.test(code + " " + raw);
+    }
+
+    function isCatalogEnvelope(result) {
+      if (!result || typeof result !== "object") return false;
+      if (result.unchanged === true) return true;
+      if (typeof result.mode === "string" && (result.mode === "full" || result.mode === "delta" || result.mode === "unchanged" || result.mode === "slice")) return true;
+      return Array.isArray(result.items);
+    }
+
+    function isSafeNotePath(path) {
+      return typeof path === "string" && /\.(md|markdown|txt|ya?ml)$/i.test(path)
+        && !/[:\\\p{Cc}]/u.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
+    }
+
+    function isAuthOrRevocationError(cause) {
+      if (!cause) return false;
+      if (cause.status === 401 || cause.status === 403 || cause.status === 409) return true;
+      const text = String(cause.rawError || cause.message || "");
+      return /撤回|revoked|expired|配置已更新|未启用|未知的记忆空间|凭据|forbidden|unauthorized/i.test(text);
+    }
+
     function rpcCall(method, args, signal) {
       const rpc = hostCtx && typeof hostCtx.get === "function" ? hostCtx.get("connection") ? hostCtx.get("connection").rpc : undefined : undefined;
       if (!rpc || typeof rpc.call !== "function") return Promise.reject(new Error(T.gatewayUnavailable));
       return rpc.call("/api", method, { args: args || {} }, signal);
-    }
-
-    function withSpace(args) {
-      const next = Object.assign({}, args || {});
-      next.input = Object.assign({}, next.input || {}, { space: currentSpace });
-      return next;
-    }
-
-    async function callEnvelope(method, input, signal) {
-      const response = await rpcCall(GATEWAY + method, withSpace(input), signal);
-      if (!response || !response.ok) throw new Error(gatewayError(response));
-      const result = response.value;
-      if (typeof result !== "object" || result === null) throw new Error(T.badResponse);
-      if (result.ok !== true) throw new Error(result.error || ("HTTP " + String(result.status || 0)));
-      return result;
-    }
-
-    async function callRaw(method, input, signal) {
-      const response = await rpcCall(GATEWAY + method, withSpace(input), signal);
-      if (!response || !response.ok) throw new Error(gatewayError(response));
-      return response.value;
     }
 
     function messageOf(cause) {
@@ -450,7 +471,7 @@ window.__ModuleLoader__.load({
       const text = String(description || "").replace(/\s+/g, " ").replace(/^['"]+|['"]+$/g, "").trim();
       if (!text) return slug;
       if (/^\d{4}-\d{2}-\d{2}$/.test(slug)) return slug;
-      const sluggy = /^codex-[0-9a-f]{12,}/i.test(slug) || (/^[\x00-\x7f]+$/.test(slug) && /[-_]/.test(slug) && slug.indexOf(" ") === -1);
+      const sluggy = /^codex-[0-9a-f]{12,}/i.test(slug) || (/^\p{ASCII}+$/u.test(slug) && /[-_]/.test(slug) && slug.indexOf(" ") === -1);
       if (!sluggy) return slug;
       let first = text.split(/——|。|；|; /)[0].trim();
       if (first.length < 6) first = text;
@@ -479,6 +500,8 @@ window.__ModuleLoader__.load({
       const mtimeMs = parseTime(result.mtime);
       const slug = title;
       const readable = readableName(slug, description);
+      const wikiLinks = extractWikiLinksFromLines(lines);
+      const size = typeof result.size === "number" && Number.isFinite(result.size) ? result.size : byteLength(text);
       return {
         path,
         bucket: dirName(path) || T.bucketUnknown,
@@ -491,12 +514,87 @@ window.__ModuleLoader__.load({
         summary: readable !== slug ? (noteSummary(text, fm.bodyStart) || description) : (description || noteSummary(text, fm.bodyStart)),
         mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
         mtimeText: Number.isFinite(mtimeMs) ? formatTime(mtimeMs) : "—",
-        size: byteLength(text),
+        size,
         body: lines.slice(fm.bodyStart).join(NL),
         lineCount: lines.length,
         bodyStart: fm.bodyStart,
         text,
         plain: isPlainText(path),
+        wikiLinks,
+        partial: false,
+        hasBody: true,
+      };
+    }
+
+    function buildCatalogNote(raw) {
+      const path = String(raw && raw.path ? raw.path : "");
+      const mtimeMs = Number.isFinite(raw && raw.mtimeMs) ? raw.mtimeMs : 0;
+      const title = typeof raw?.title === "string" && raw.title.length ? raw.title : stemName(path);
+      return {
+        path,
+        bucket: typeof raw?.bucket === "string" && raw.bucket.length ? raw.bucket : (dirName(path) || T.bucketUnknown),
+        group: typeof raw?.group === "string" && raw.group.length ? raw.group : firstSegment(path),
+        title,
+        slug: typeof raw?.slug === "string" && raw.slug.length ? raw.slug : title,
+        description: typeof raw?.description === "string" ? raw.description : "",
+        kind: typeof raw?.kind === "string" ? raw.kind : "",
+        tags: Array.isArray(raw?.tags) ? raw.tags : [],
+        summary: typeof raw?.summary === "string" ? raw.summary : "",
+        mtimeMs,
+        mtimeText: mtimeMs > 0 ? formatTime(mtimeMs) : "—",
+        size: Number.isFinite(raw?.size) ? raw.size : 0,
+        lineCount: Number.isFinite(raw?.lineCount) ? raw.lineCount : 0,
+        plain: typeof raw?.plain === "boolean" ? raw.plain : isPlainText(path),
+        wikiLinks: Array.isArray(raw?.wikiLinks) ? raw.wikiLinks : [],
+        partial: Boolean(raw?.partial),
+        hasBody: false,
+      };
+    }
+
+    function buildStubNote(path) {
+      const stem = stemName(path);
+      return {
+        path,
+        bucket: dirName(path) || T.bucketUnknown,
+        group: firstSegment(path),
+        title: stem,
+        slug: stem,
+        description: "",
+        kind: "",
+        tags: [],
+        summary: "",
+        mtimeMs: 0,
+        mtimeText: "—",
+        size: 0,
+        lineCount: 0,
+        plain: isPlainText(path),
+        wikiLinks: [],
+        partial: true,
+        hasBody: false,
+      };
+    }
+
+    function stripBodyToMeta(note) {
+      if (!note) return note;
+      if (!note.hasBody && note.text === undefined && note.body === undefined) return note;
+      return {
+        path: note.path,
+        bucket: note.bucket,
+        group: note.group,
+        title: note.title,
+        slug: note.slug,
+        description: note.description,
+        kind: note.kind,
+        tags: note.tags,
+        summary: note.summary,
+        mtimeMs: note.mtimeMs,
+        mtimeText: note.mtimeText,
+        size: note.size,
+        lineCount: note.lineCount,
+        plain: note.plain,
+        wikiLinks: Array.isArray(note.wikiLinks) ? note.wikiLinks : wikiTargetsOf(note),
+        partial: false,
+        hasBody: false,
       };
     }
 
@@ -505,10 +603,8 @@ window.__ModuleLoader__.load({
     const WIKI_PATTERN = /\[\[([^\]\n]+?)\]\]/g;
     const linkCache = new WeakMap();
 
-    function wikiTargetsOf(note) {
-      if (linkCache.has(note)) return linkCache.get(note);
+    function extractWikiLinksFromLines(lines) {
       const found = [];
-      const lines = splitLines(note.text);
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
         if (line.indexOf("[[") === -1) continue;
@@ -522,6 +618,15 @@ window.__ModuleLoader__.load({
           match = WIKI_PATTERN.exec(line);
         }
       }
+      return found;
+    }
+
+    function wikiTargetsOf(note) {
+      if (!note) return [];
+      if (Array.isArray(note.wikiLinks)) return note.wikiLinks;
+      if (typeof note.text !== "string") return [];
+      if (linkCache.has(note)) return linkCache.get(note);
+      const found = extractWikiLinksFromLines(splitLines(note.text));
       linkCache.set(note, found);
       return found;
     }
@@ -591,15 +696,242 @@ window.__ModuleLoader__.load({
       return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
     }
 
+    /* --------------------------------------------------------- space cache */
+
+    function createSpaceCache(limits) {
+      const maxSpaces = limits && limits.maxSpaces > 0 ? limits.maxSpaces : MAX_CACHED_SPACES;
+      const maxDetails = limits && limits.maxDetails > 0 ? limits.maxDetails : MAX_DETAIL_NOTES;
+      const maxDetailBytes = limits && limits.maxDetailBytes > 0 ? limits.maxDetailBytes : MAX_DETAIL_BYTES;
+      const spaces = new Map();
+
+      function touchSpace(spaceId, record) {
+        spaces.delete(spaceId);
+        spaces.set(spaceId, record);
+        while (spaces.size > maxSpaces) {
+          const oldest = spaces.keys().next().value;
+          spaces.delete(oldest);
+        }
+      }
+
+      function createEntry(spaceId, fingerprint) {
+        return {
+          spaceId,
+          fingerprint: fingerprint || "",
+          version: "",
+          hostMode: "unknown",
+          metaComplete: false,
+          limited: false,
+          paths: [],
+          notes: new Map(),
+          overview: null,
+          hot: null,
+          details: new Map(),
+          detailBytes: 0,
+        };
+      }
+
+      function get(spaceId, expectedFingerprint) {
+        if (!spaceId) return null;
+        const entry = spaces.get(spaceId);
+        if (!entry) return null;
+        if (expectedFingerprint && entry.fingerprint && entry.fingerprint !== expectedFingerprint) {
+          spaces.delete(spaceId);
+          return null;
+        }
+        touchSpace(spaceId, entry);
+        return entry;
+      }
+
+      function ensure(spaceId, fingerprint) {
+        let entry = get(spaceId, fingerprint);
+        if (!entry) {
+          entry = createEntry(spaceId, fingerprint);
+          touchSpace(spaceId, entry);
+        } else if (fingerprint && !entry.fingerprint) {
+          entry.fingerprint = fingerprint;
+        }
+        return entry;
+      }
+
+      function purgeSpace(spaceId) {
+        if (!spaceId) return false;
+        return spaces.delete(spaceId);
+      }
+
+      function retainOnly(validIds) {
+        const keep = new Set(validIds || []);
+        for (const id of Array.from(spaces.keys())) {
+          if (!keep.has(id)) spaces.delete(id);
+        }
+      }
+
+      function clear() {
+        spaces.clear();
+      }
+
+      function getDetail(spaceId, path, expectedMeta) {
+        const entry = spaces.get(spaceId);
+        if (!entry) return null;
+        const slot = entry.details.get(path);
+        if (!slot) return null;
+        if (expectedMeta && !expectedMeta.partial) {
+          const metaMtime = Number.isFinite(expectedMeta.mtimeMs) ? expectedMeta.mtimeMs : 0;
+          const metaSize = Number.isFinite(expectedMeta.size) ? expectedMeta.size : 0;
+          if ((metaMtime > 0 && slot.mtimeMs > 0 && slot.mtimeMs !== metaMtime) ||
+              (metaSize > 0 && slot.size > 0 && slot.size !== metaSize)) {
+            entry.details.delete(path);
+            entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            return null;
+          }
+        }
+        entry.details.delete(path);
+        entry.details.set(path, slot);
+        return slot.note;
+      }
+
+      function setDetail(spaceId, path, fullNote, fingerprint) {
+        if (!spaceId || !path || !fullNote) return;
+        const entry = ensure(spaceId, fingerprint);
+        const existing = entry.details.get(path);
+        if (existing) {
+          entry.details.delete(path);
+          entry.detailBytes = Math.max(0, entry.detailBytes - existing.bytes);
+        }
+        const bytes = Number.isFinite(fullNote.size) && fullNote.size > 0 ? fullNote.size : byteLength(fullNote.text || "");
+        entry.details.set(path, {
+          note: fullNote,
+          mtimeMs: Number.isFinite(fullNote.mtimeMs) ? fullNote.mtimeMs : 0,
+          size: bytes,
+          bytes,
+        });
+        entry.detailBytes += bytes;
+        while (entry.details.size > maxDetails || (entry.detailBytes > maxDetailBytes && entry.details.size > 1)) {
+          const oldestKey = entry.details.keys().next().value;
+          const oldest = entry.details.get(oldestKey);
+          entry.details.delete(oldestKey);
+          entry.detailBytes = Math.max(0, entry.detailBytes - (oldest ? oldest.bytes : 0));
+        }
+      }
+
+      function evictDetails(spaceId, pathsIterable) {
+        const entry = spaces.get(spaceId);
+        if (!entry || !pathsIterable) return;
+        for (const path of pathsIterable) {
+          const slot = entry.details.get(path);
+          if (!slot) continue;
+          entry.details.delete(path);
+          entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+        }
+      }
+
+      function pruneDetailsNotIn(spaceId, validPathsSet, notesMap) {
+        const entry = spaces.get(spaceId);
+        if (!entry) return;
+        for (const [path, slot] of Array.from(entry.details.entries())) {
+          if (!validPathsSet.has(path)) {
+            entry.details.delete(path);
+            entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            continue;
+          }
+          const meta = notesMap ? notesMap.get(path) : null;
+          if (meta && !meta.partial) {
+            if ((meta.mtimeMs > 0 && slot.mtimeMs > 0 && slot.mtimeMs !== meta.mtimeMs) ||
+                (meta.size > 0 && slot.size > 0 && slot.size !== meta.size)) {
+              entry.details.delete(path);
+              entry.detailBytes = Math.max(0, entry.detailBytes - slot.bytes);
+            }
+          }
+        }
+      }
+
+      return {
+        get,
+        ensure,
+        purgeSpace,
+        retainOnly,
+        clear,
+        getDetail,
+        setDetail,
+        evictDetails,
+        pruneDetailsNotIn,
+        size: () => spaces.size,
+        detailCount: (spaceId) => (spaces.get(spaceId) ? spaces.get(spaceId).details.size : 0),
+      };
+    }
+
+    const defaultSpaceCache = createSpaceCache();
+
+    function clearDefaultCache() {
+      defaultSpaceCache.clear();
+    }
+
+    /* ----------------------------------------------------------- virtualizer */
+
+    function estimateNoteHeight(note) {
+      let height = 52;
+      if (note && note.summary) height += 32;
+      if (note && Array.isArray(note.tags) && note.tags.length > 0) height += 22;
+      return height;
+    }
+
+    function buildVirtualOffsets(items, heightFn, gap) {
+      const count = items.length;
+      const offsets = new Float64Array(count + 1);
+      const spacing = typeof gap === "number" ? gap : 0;
+      let acc = 0;
+      for (let i = 0; i < count; i += 1) {
+        offsets[i] = acc;
+        acc += heightFn(items[i], i) + (i + 1 < count ? spacing : 0);
+      }
+      offsets[count] = acc;
+      return offsets;
+    }
+
+    function lowerBound(offsets, target) {
+      let lo = 0;
+      let hi = offsets.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    function computeVirtualWindow(items, offsets, scrollTop, viewportHeight, overscan) {
+      const total = items.length;
+      if (total === 0) {
+        return { start: 0, end: 0, topHeight: 0, bottomHeight: 0, totalHeight: 0 };
+      }
+      const totalHeight = offsets[total];
+      const viewH = Math.max(120, Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT);
+      const top = Math.max(0, Math.min(Number.isFinite(scrollTop) ? scrollTop : 0, totalHeight));
+      const pad = Number.isFinite(overscan) ? overscan : VIRTUAL_OVERSCAN;
+      const firstVisible = Math.max(0, lowerBound(offsets, top) - 1);
+      const lastVisible = Math.min(total, lowerBound(offsets, top + viewH) + 1);
+      const start = Math.max(0, firstVisible - pad);
+      const end = Math.min(total, lastVisible + pad);
+      const topHeight = offsets[start];
+      const bottomHeight = Math.max(0, totalHeight - offsets[end]);
+      return { start, end, topHeight, bottomHeight, totalHeight };
+    }
+
     /* --------------------------------------------------------------- store */
 
-    function createStore() {
+    function createStore(storeOptions) {
+      const opts = storeOptions || {};
+      const spaceCache = opts.spaceCache || createSpaceCache();
       const state = {
         listStatus: "idle",
         listError: "",
         paths: [],
         limited: false,
         notes: new Map(),
+        overview: null,
+        catalogVersion: "",
+        spaceFingerprint: "",
+        hostMode: "unknown",
+        metaComplete: true,
         indexStatus: "idle",
         indexLoaded: 0,
         indexTotal: 0,
@@ -607,14 +939,49 @@ window.__ModuleLoader__.load({
         search: { status: "idle", query: "", error: "", results: [], counts: null, empty: null, answer: "" },
         spaces: { status: "idle", error: "", list: [], enabled: true },
         space: "",
+        selection: 0,
         hot: { status: "idle", error: "", data: null },
         diag: { status: "idle", error: "", data: null, space: "" },
+        rebuildAuth: null,
         generation: 0,
         revision: 0,
       };
       let snapshot = null;
       const listeners = new Set();
       let listController = null;
+      let hydrateController = null;
+      let discovery = 0;
+      let hostSupportsCatalog = null; // null = unknown, true = supports catalog, false = old host fallback
+      let catalogInFlight = false;
+      const inFlightLoads = new Map();
+
+      function fingerprintOf(spaceId) {
+        const hit = state.spaces.list.find((item) => item.id === spaceId);
+        return hit && typeof hit.fingerprint === "string" ? hit.fingerprint : "";
+      }
+
+      // A selection belongs to a panel instance. Ignore late replies even
+      // after an A -> B -> A switch, or a same-ID configuration refresh.
+      async function callEnvelope(method, input = {}, signal) {
+        const { space, selection } = state;
+        if (!space) throw createPanelError(T.spacePick, { status: 400 });
+        const response = await rpcCall(GATEWAY + method, { input: { ...input, space } }, signal);
+        if (selection !== state.selection) throw new DOMException("Space changed", "AbortError");
+        if (!response || !response.ok) {
+          const rawErr = response && response.error ? String(response.error.message || response.error.code || "") : "";
+          const code = response && response.error && response.error.code ? String(response.error.code) : "";
+          throw createPanelError(gatewayError(response), { code, rawError: rawErr });
+        }
+        const result = response.value;
+        if (typeof result !== "object" || result === null) throw createPanelError(T.badResponse);
+        if (result.ok !== true) {
+          throw createPanelError(result.error || ("HTTP " + String(result.status || 0)), {
+            status: result.status || 0,
+            rawError: result.error || "",
+          });
+        }
+        return result;
+      }
 
       function snapshotOf() {
         return {
@@ -622,7 +989,12 @@ window.__ModuleLoader__.load({
           listError: state.listError,
           paths: state.paths,
           limited: state.limited,
-          notes: new Map(state.notes),
+          notes: state.notes,
+          overview: state.overview,
+          catalogVersion: state.catalogVersion,
+          spaceFingerprint: state.spaceFingerprint,
+          hostMode: state.hostMode,
+          metaComplete: state.metaComplete,
           indexStatus: state.indexStatus,
           indexLoaded: state.indexLoaded,
           indexTotal: state.indexTotal,
@@ -630,8 +1002,10 @@ window.__ModuleLoader__.load({
           search: state.search,
           spaces: state.spaces,
           space: state.space,
+          selection: state.selection,
           hot: state.hot,
           diag: state.diag,
+          rebuildAuth: state.rebuildAuth,
           revision: state.revision,
         };
       }
@@ -652,63 +1026,93 @@ window.__ModuleLoader__.load({
         return snapshot;
       }
 
-      async function loadIndex() {
-        const generation = state.generation;
-        const missing = [];
-        for (const path of state.paths) if (!state.notes.has(path)) missing.push(path);
-        state.indexTotal = state.paths.length;
-        state.indexLoaded = state.notes.size;
-        state.indexStatus = missing.length ? "loading" : "ready";
-        state.indexError = "";
-        publish();
-        if (!missing.length) return;
-        let cursor = 0;
-        let failed = 0;
-        let sincePublish = 0;
-        const worker = async () => {
-          for (;;) {
-            const index = cursor;
-            cursor += 1;
-            if (index >= missing.length) return;
-            if (generation !== state.generation) return;
-            const path = missing[index];
-            try {
-              const result = await callEnvelope("load", { input: { path } });
-              if (generation !== state.generation) return;
-              state.notes.set(path, buildNote(path, result));
-            } catch (cause) {
-              if (generation !== state.generation) return;
-              if (isAbort(cause)) return;
-              failed += 1;
-            }
-            state.indexLoaded = state.notes.size;
-            sincePublish += 1;
-            if (sincePublish >= 6) { sincePublish = 0; publish(); }
-          }
-        };
-        const workers = [];
-        for (let i = 0; i < 5; i += 1) workers.push(worker());
-        await Promise.all(workers);
-        if (generation !== state.generation) return;
-        state.indexStatus = "ready";
-        state.indexError = failed ? String(failed) + " 个文件读取失败" : "";
+      function syncCacheFromState() {
+        if (!state.space) return;
+        const entry = spaceCache.ensure(state.space, state.spaceFingerprint);
+        entry.fingerprint = state.spaceFingerprint || entry.fingerprint;
+        entry.version = state.catalogVersion;
+        entry.hostMode = state.hostMode;
+        entry.metaComplete = state.metaComplete;
+        entry.limited = state.limited;
+        entry.paths = state.paths;
+        entry.notes = state.notes;
+        entry.overview = state.overview;
+        if (state.hot.status === "ready" && state.hot.data) entry.hot = state.hot.data;
+      }
+
+      function clearCurrentSpaceOnRevocation(spaceId, errorText) {
+        spaceCache.purgeSpace(spaceId);
+        if (state.space !== spaceId) return;
+        if (hydrateController) hydrateController.abort();
+        state.paths = [];
+        state.notes = new Map();
+        state.overview = null;
+        state.catalogVersion = "";
+        state.indexLoaded = 0;
+        state.indexTotal = 0;
+        state.indexStatus = "idle";
+        state.listStatus = "error";
+        state.listError = errorText;
+        state.hot = { status: "error", error: errorText, data: null };
         publish();
       }
 
-      async function loadSpaces() {
-        state.spaces = { status: "loading", error: "", list: state.spaces.list, enabled: state.spaces.enabled };
-        publish();
+      async function loadSpaces(onlyIfChanged = false, options = {}) {
+        const sequence = ++discovery;
+        const isRefresh = Boolean(options && options.refresh);
+        if (!onlyIfChanged && !isRefresh) {
+          state.spaces = { status: "loading", error: "", list: state.spaces.list, enabled: state.spaces.enabled };
+          publish();
+        }
         try {
           const response = await rpcCall(GATEWAY + "spaces", {});
-          if (!response || !response.ok) throw new Error(gatewayError(response));
+          if (discovery !== sequence) return;
+          if (!response || !response.ok) throw createPanelError(gatewayError(response));
           const value = response.value || {};
-          const list = Array.isArray(value.spaces) ? value.spaces.filter((item) => item && typeof item.id === "string") : [];
-          state.spaces = { status: "ready", error: "", list, enabled: value.enabled !== false };
-          const saved = recallSpace();
-          const pick = list.some((item) => item.id === saved) ? saved : (list.some((item) => item.id === "dragon") ? "dragon" : (list[0] ? list[0].id : ""));
-          publish();
-          if (pick) await setSpace(pick);
+          if (!value.ok || !Array.isArray(value.spaces)) throw createPanelError(value.error || T.badResponse);
+          const list = value.spaces.filter((item) => item && typeof item.id === "string" && item.id);
+          const spaces = { status: "ready", error: "", list, enabled: value.enabled !== false };
+
+          if (!spaces.enabled) {
+            spaceCache.clear();
+          } else {
+            spaceCache.retainOnly(list.map((item) => item.id));
+            for (const item of list) {
+              if (item.fingerprint) {
+                const cached = spaceCache.get(item.id);
+                if (cached && cached.fingerprint && cached.fingerprint !== item.fingerprint) {
+                  spaceCache.purgeSpace(item.id);
+                }
+              }
+            }
+          }
+
+          if (onlyIfChanged && !isRefresh && JSON.stringify(state.spaces) === JSON.stringify(spaces)) return;
+
+          const prevSpace = state.space;
+          const prevFingerprint = state.spaceFingerprint;
+          state.spaces = spaces;
+
+          const saved = prevSpace || recallSpace();
+          const pick = saved ? list.find((item) => item.id === saved) : list.length === 1 ? list[0] : null;
+          const targetId = spaces.enabled && pick ? pick.id : "";
+          const targetFp = pick && typeof pick.fingerprint === "string" ? pick.fingerprint : "";
+
+          // Explicit refresh on the same valid space: keep cached data visible and
+          // incrementally revalidate instead of wiping everything.
+          if (isRefresh && targetId && targetId === prevSpace && (!targetFp || !prevFingerprint || targetFp === prevFingerprint)) {
+            state.spaceFingerprint = targetFp || prevFingerprint;
+            publish();
+            await Promise.all([loadCatalog({ refresh: true }), loadHot({ refresh: true })]);
+            return;
+          }
+
+          // Never replace a removed/unavailable choice with another space.
+          await setSpace(targetId);
         } catch (cause) {
+          if (discovery !== sequence) return;
+          if (isAuthOrRevocationError(cause)) spaceCache.clear();
+          resetSpace("");
           state.spaces = { status: "error", error: messageOf(cause), list: [], enabled: true };
           state.listStatus = "error";
           state.listError = messageOf(cause);
@@ -716,93 +1120,507 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function setSpace(id) {
-        if (!id) return;
-        rememberSpace(id);
-        currentSpace = id;
+      function resetSpace(id) {
+        if (listController) listController.abort();
+        if (hydrateController) hydrateController.abort();
+        catalogInFlight = false;
+        inFlightLoads.clear();
         state.space = id;
+        state.spaceFingerprint = id ? fingerprintOf(id) : "";
+        state.selection += 1;
         state.generation += 1;
+        state.listStatus = "idle";
+        state.listError = "";
         state.paths = [];
         state.notes = new Map();
+        state.overview = null;
+        state.catalogVersion = "";
+        state.hostMode = "unknown";
+        state.metaComplete = true;
         state.limited = false;
         state.indexStatus = "idle";
+        state.indexError = "";
         state.indexLoaded = 0;
         state.indexTotal = 0;
         state.search = { status: "idle", query: "", error: "", results: [], counts: null, empty: null, answer: "" };
+        state.hot = { status: "idle", error: "", data: null };
         state.diag = { status: "idle", error: "", data: null, space: "" };
-        publish();
-        await loadList();
+        state.rebuildAuth = null;
       }
 
-      async function loadHot() {
-        state.hot = { status: "loading", error: "", data: state.hot.data };
+      async function setSpace(id) {
+        if (id && (!state.spaces.enabled || !state.spaces.list.some((item) => item.id === id))) throw new Error(T.spacePick);
+        resetSpace(id);
+        if (id) rememberSpace(id);
+
+        if (!id) {
+          publish();
+          return;
+        }
+
+        const expectedFp = state.spaceFingerprint;
+        const cached = spaceCache.get(id, expectedFp);
+        if (cached && cached.paths.length > 0 && (cached.version || cached.hostMode === "legacy")) {
+          state.paths = cached.paths;
+          state.notes = cached.notes;
+          state.overview = cached.overview;
+          state.catalogVersion = cached.version;
+          state.spaceFingerprint = cached.fingerprint || expectedFp;
+          state.hostMode = cached.hostMode;
+          state.metaComplete = cached.metaComplete;
+          state.limited = cached.limited;
+          state.listStatus = "ready";
+          state.indexTotal = cached.paths.length;
+          state.indexLoaded = cached.metaComplete ? cached.notes.size : countHydrated(cached.notes);
+          state.indexStatus = cached.metaComplete ? "ready" : "viewport";
+          if (cached.hot) state.hot = { status: "ready", error: "", data: cached.hot };
+          publish();
+          await Promise.all([
+            loadCatalog({ revalidate: true }),
+            cached.hot ? Promise.resolve() : loadHot(),
+            loadRebuildCapability(),
+          ]);
+          return;
+        }
+
+        publish();
+        await Promise.all([loadCatalog(), loadHot(), loadRebuildCapability()]);
+      }
+
+      function countHydrated(notesMap) {
+        let count = 0;
+        for (const note of notesMap.values()) if (!note.partial) count += 1;
+        return count;
+      }
+
+      async function loadHot(options = {}) {
+        if (!state.space) return;
+        const space = state.space;
+        const isRefresh = Boolean(options && options.refresh);
+        const pending = { status: "loading", error: "", data: isRefresh ? state.hot.data : null };
+        state.hot = pending;
         publish();
         try {
-          const response = await rpcCall(GATEWAY + "hot", {});
-          if (!response || !response.ok) throw new Error(gatewayError(response));
-          const value = response.value;
-          if (!value || value.ok !== true) throw new Error((value && value.error) || T.badResponse);
+          const value = await callEnvelope("hot");
+          if (state.hot !== pending) return;
           state.hot = { status: "ready", error: "", data: value };
+          const entry = spaceCache.ensure(space, state.spaceFingerprint);
+          entry.hot = value;
         } catch (cause) {
-          state.hot = { status: "error", error: messageOf(cause), data: state.hot.data };
+          if (isAbort(cause)) return;
+          if (state.hot !== pending) return;
+          if (isAuthOrRevocationError(cause)) {
+            const entry = spaceCache.get(space);
+            if (entry) entry.hot = null;
+          }
+          state.hot = { status: "error", error: messageOf(cause), data: null };
         }
         publish();
       }
 
       async function loadDiagnostics() {
-        const space = currentSpace;
-        state.diag = { status: "loading", error: "", data: state.diag.space === space ? state.diag.data : null, space };
+        const space = state.space;
+        if (!space) return;
+        const pending = { status: "loading", error: "", data: null, space };
+        state.diag = pending;
         publish();
         try {
-          const value = await callRaw("diagnostics", {});
-          if (currentSpace !== space) return;
-          state.diag = { status: "ready", error: value && value.ok ? "" : String((value && value.error) || ""), data: value, space };
+          const value = await callEnvelope("diagnostics");
+          if (state.diag !== pending) return;
+          state.diag = { status: "ready", error: "", data: value, space };
         } catch (cause) {
-          if (currentSpace !== space) return;
+          if (isAbort(cause)) return;
+          if (state.diag !== pending) return;
           state.diag = { status: "error", error: messageOf(cause), data: null, space };
         }
         publish();
       }
 
-      async function loadList() {
-        if (!currentSpace) return;
+      function applyListPaths(space, result, mode) {
+        const files = Array.isArray(result.files) ? result.files.filter(isSafeNotePath) : [];
+        const fileSet = new Set(files);
+        const nextNotes = new Map();
+        let hydrated = 0;
+        for (const path of files) {
+          const existing = state.notes.get(path);
+          if (existing && !existing.partial) {
+            nextNotes.set(path, existing);
+            hydrated += 1;
+          } else {
+            nextNotes.set(path, existing || buildStubNote(path));
+          }
+        }
+        spaceCache.pruneDetailsNotIn(space, fileSet, nextNotes);
+        state.hostMode = mode;
+        state.metaComplete = false;
+        state.paths = files;
+        state.notes = nextNotes;
+        state.overview = null;
+        state.catalogVersion = "";
+        state.limited = Boolean(result.limited);
+        state.listStatus = "ready";
+        state.listError = "";
+        state.generation += 1;
+        state.indexTotal = files.length;
+        state.indexLoaded = hydrated;
+        state.indexStatus = mode === "catalog-warming" ? "catalog" : "viewport";
+        state.indexError = "";
+        if (mode !== "catalog-warming") syncCacheFromState();
+        publish();
+      }
+
+      async function loadListLegacy(controller, space) {
+        const result = await callEnvelope("list", {}, controller.signal);
+        if (controller.signal.aborted) return;
+        applyListPaths(space, result, "legacy");
+      }
+
+      async function loadCatalog(options = {}) {
+        if (!state.space) return;
+        const space = state.space;
+        const revalidate = Boolean(options && options.revalidate);
+        const refresh = Boolean(options && options.refresh);
         if (listController) listController.abort();
         listController = new AbortController();
         const controller = listController;
-        state.listStatus = "loading";
-        state.listError = "";
-        publish();
-        try {
-          const result = await callEnvelope("list", {}, controller.signal);
-          if (controller.signal.aborted) return;
-          const files = Array.isArray(result.files) ? result.files.filter((item) => typeof item === "string") : [];
-          state.paths = files;
-          state.limited = Boolean(result.limited);
-          state.listStatus = "ready";
-          state.generation += 1;
-          const keep = new Map();
-          for (const path of files) if (state.notes.has(path)) keep.set(path, state.notes.get(path));
-          state.notes = keep;
+
+        if (!revalidate && !refresh && state.paths.length === 0) {
+          state.listStatus = "loading";
+          state.listError = "";
           publish();
-          await loadIndex();
+        }
+
+        if (hostSupportsCatalog === false) {
+          try {
+            await loadListLegacy(controller, space);
+          } catch (cause) {
+            if (controller.signal.aborted || isAbort(cause)) return;
+            if (isAuthOrRevocationError(cause)) {
+              clearCurrentSpaceOnRevocation(space, messageOf(cause));
+              return;
+            }
+            state.listStatus = "error";
+            state.listError = messageOf(cause);
+            publish();
+          }
+          return;
+        }
+
+        const isColdOpen = !revalidate && !refresh && state.paths.length === 0;
+        let catalogSettled = false;
+        let fastListPromise = null;
+        let fastListResult = null;
+        let fastListError = null;
+        catalogInFlight = true;
+
+        // Non-blocking cold open: fetch lightweight path list in parallel with `catalog`
+        // so visible virtualized rows render immediately without waiting for cold disk scans.
+        if (isColdOpen) {
+          fastListPromise = callEnvelope("list", {}, controller.signal).then(
+            (res) => {
+              fastListResult = res;
+              if (!controller.signal.aborted && !catalogSettled && state.space === space && state.paths.length === 0) {
+                applyListPaths(space, res, "catalog-warming");
+              }
+              return res;
+            },
+            (err) => {
+              fastListError = err;
+              return null;
+            }
+          );
+        }
+
+        const finishLegacyFallback = async () => {
+          hostSupportsCatalog = false;
+          catalogInFlight = false;
+          if (fastListPromise) {
+            await fastListPromise;
+            if (controller.signal.aborted) return;
+            if (fastListResult) {
+              applyListPaths(space, fastListResult, "legacy");
+              return;
+            }
+            if (fastListError) throw fastListError;
+          }
+          await loadListLegacy(controller, space);
+        };
+
+        try {
+          const req = { includeOverview: true };
+          if (state.catalogVersion) {
+            req.ifVersion = state.catalogVersion;
+            req.sinceVersion = state.catalogVersion;
+          }
+          if (refresh) req.force = true;
+
+          const result = await callEnvelope("catalog", req, controller.signal);
+          catalogSettled = true;
+          catalogInFlight = false;
+          if (controller.signal.aborted) return;
+
+          if (!isCatalogEnvelope(result)) {
+            await finishLegacyFallback();
+            return;
+          }
+
+          hostSupportsCatalog = true;
+          const resultFp = typeof result.spaceFingerprint === "string" ? result.spaceFingerprint : "";
+          if (resultFp && state.spaceFingerprint && resultFp !== state.spaceFingerprint) {
+            // Same spaceId was reconfigured underneath us: purge stale detail cache.
+            spaceCache.purgeSpace(space);
+          }
+          if (resultFp) state.spaceFingerprint = resultFp;
+
+          if (result.mode === "unchanged" || result.unchanged === true) {
+            state.hostMode = "catalog";
+            state.limited = Boolean(result.limited);
+            state.metaComplete = result.metaComplete !== false;
+            if (typeof result.version === "string" && result.version) state.catalogVersion = result.version;
+            const changed = state.listStatus !== "ready" || state.listError !== "";
+            state.listStatus = "ready";
+            state.listError = "";
+            state.indexStatus = state.metaComplete ? "ready" : "viewport";
+            syncCacheFromState();
+            if (changed) publish();
+            return;
+          }
+
+          if (result.mode === "delta") {
+            const files = Array.isArray(result.files) ? result.files.filter(isSafeNotePath) : state.paths;
+            const nextNotes = new Map(state.notes);
+            const removed = Array.isArray(result.removed) ? result.removed : [];
+            const upserted = Array.isArray(result.upserted) ? result.upserted : [];
+            const invalidatePaths = [];
+
+            for (const path of removed) {
+              nextNotes.delete(path);
+              invalidatePaths.push(path);
+            }
+            for (const raw of upserted) {
+              if (!raw || !isSafeNotePath(raw.path)) continue;
+              nextNotes.set(raw.path, buildCatalogNote(raw));
+              invalidatePaths.push(raw.path);
+            }
+            spaceCache.evictDetails(space, invalidatePaths);
+
+            state.hostMode = "catalog";
+            state.paths = files;
+            state.notes = nextNotes;
+            state.overview = result.overview || null;
+            state.catalogVersion = typeof result.version === "string" ? result.version : "";
+            state.limited = Boolean(result.limited);
+            state.metaComplete = result.metaComplete !== false;
+            state.listStatus = "ready";
+            state.listError = "";
+            state.indexTotal = files.length;
+            state.indexLoaded = state.metaComplete ? nextNotes.size : countHydrated(nextNotes);
+            state.indexStatus = state.metaComplete ? "ready" : "viewport";
+            state.indexError = "";
+            syncCacheFromState();
+            publish();
+            return;
+          }
+
+          // Full lightweight catalog response (NO full bodies).
+          const items = Array.isArray(result.items) ? result.items : [];
+          const files = Array.isArray(result.files)
+            ? result.files.filter(isSafeNotePath)
+            : items.map((item) => item && item.path).filter(isSafeNotePath);
+          const nextNotes = new Map();
+          for (const raw of items) {
+            if (!raw || !isSafeNotePath(raw.path)) continue;
+            nextNotes.set(raw.path, buildCatalogNote(raw));
+          }
+          for (const path of files) {
+            if (!nextNotes.has(path)) nextNotes.set(path, buildStubNote(path));
+          }
+          spaceCache.pruneDetailsNotIn(space, new Set(files), nextNotes);
+
+          state.hostMode = "catalog";
+          state.paths = files;
+          state.notes = nextNotes;
+          state.overview = result.overview || null;
+          state.catalogVersion = typeof result.version === "string" ? result.version : "";
+          state.limited = Boolean(result.limited);
+          state.metaComplete = result.metaComplete !== false;
+          state.listStatus = "ready";
+          state.listError = "";
+          state.generation += 1;
+          state.indexTotal = files.length;
+          state.indexLoaded = state.metaComplete ? nextNotes.size : countHydrated(nextNotes);
+          state.indexStatus = state.metaComplete ? "ready" : "viewport";
+          state.indexError = "";
+          syncCacheFromState();
+          publish();
         } catch (cause) {
+          catalogSettled = true;
+          catalogInFlight = false;
           if (controller.signal.aborted || isAbort(cause)) return;
+          // Backward compatibility: fall back to old host's `list` + viewport-only hydration.
+          if (isUnsupportedMethodError(cause)) {
+            try {
+              await finishLegacyFallback();
+              return;
+            } catch (fallbackCause) {
+              if (controller.signal.aborted || isAbort(fallbackCause)) return;
+              if (isAuthOrRevocationError(fallbackCause)) {
+                clearCurrentSpaceOnRevocation(space, messageOf(fallbackCause));
+                return;
+              }
+              state.listStatus = "error";
+              state.listError = messageOf(fallbackCause);
+              publish();
+              return;
+            }
+          }
+          if (isAuthOrRevocationError(cause)) {
+            clearCurrentSpaceOnRevocation(space, messageOf(cause));
+            return;
+          }
+          if (fastListResult && state.paths.length > 0) {
+            state.hostMode = "legacy";
+            state.indexStatus = "viewport";
+            state.indexError = messageOf(cause);
+            syncCacheFromState();
+            publish();
+            return;
+          }
           state.listStatus = "error";
           state.listError = messageOf(cause);
           publish();
         }
       }
 
+      /**
+       * Viewport-scoped progressive metadata hydration.
+       * Complete no-op on new hosts where `metaComplete === true`.
+       * On old hosts, only hydrates the currently visible slice (never 749+ notes at once).
+       */
+      async function hydrateViewport(visiblePaths) {
+        if (!state.space || state.metaComplete || catalogInFlight) return;
+        const targets = [];
+        for (const path of Array.isArray(visiblePaths) ? visiblePaths : []) {
+          const note = state.notes.get(path);
+          if (note && note.partial && targets.indexOf(path) === -1) targets.push(path);
+          if (targets.length >= VIEWPORT_HYDRATE_CAP) break;
+        }
+        if (!targets.length) return;
+
+        if (hydrateController) hydrateController.abort();
+        hydrateController = new AbortController();
+        const controller = hydrateController;
+        const generation = state.generation;
+        const space = state.space;
+
+        let cursor = 0;
+        let updated = 0;
+        let nextNotes = null;
+        const commitBatch = () => {
+          if (!nextNotes || generation !== state.generation) return;
+          state.notes = nextNotes;
+          nextNotes = null;
+          state.indexLoaded = countHydrated(state.notes);
+          state.indexStatus = state.indexLoaded >= state.indexTotal && state.indexTotal > 0 ? "ready" : "viewport";
+          syncCacheFromState();
+          publish();
+        };
+
+        const worker = async () => {
+          for (;;) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= targets.length) return;
+            if (controller.signal.aborted || generation !== state.generation) return;
+            const path = targets[idx];
+            const current = (nextNotes || state.notes).get(path);
+            if (!current || !current.partial) continue;
+            try {
+              const result = await callEnvelope("load", { path }, controller.signal);
+              if (controller.signal.aborted || generation !== state.generation) return;
+              const fullNote = buildNote(path, result);
+              spaceCache.setDetail(space, path, fullNote, state.spaceFingerprint);
+              if (!nextNotes) nextNotes = new Map(state.notes);
+              nextNotes.set(path, stripBodyToMeta(fullNote));
+              updated += 1;
+              if (updated >= 6) {
+                updated = 0;
+                commitBatch();
+              }
+            } catch (cause) {
+              if (controller.signal.aborted || isAbort(cause) || generation !== state.generation) return;
+              if (isAuthOrRevocationError(cause)) {
+                clearCurrentSpaceOnRevocation(space, messageOf(cause));
+                return;
+              }
+            }
+          }
+        };
+
+        const workers = [];
+        const concurrency = Math.min(VIEWPORT_HYDRATE_CONCURRENCY, targets.length);
+        for (let i = 0; i < concurrency; i += 1) workers.push(worker());
+        await Promise.all(workers);
+        commitBatch();
+      }
+
+      async function loadList() {
+        return loadCatalog({ refresh: true });
+      }
+
+      // Kept on store API for backward compatibility; never triggers a full-space scan.
+      async function loadIndex() {
+        if (state.metaComplete) return;
+        await hydrateViewport(state.paths.slice(0, VIEWPORT_HYDRATE_CAP));
+      }
+
+      function peekDetail(path) {
+        if (!state.space || !path) return null;
+        return spaceCache.getDetail(state.space, path, state.notes.get(path));
+      }
+
       async function ensureNote(path) {
-        const existing = state.notes.get(path);
-        if (existing) return existing;
-        const space = currentSpace;
-        const result = await callEnvelope("load", { input: { path } });
-        const note = buildNote(path, result);
-        if (space !== currentSpace) return note;
-        state.notes.set(path, note);
-        publish();
-        return note;
+        if (!state.space) throw new Error(T.spacePick);
+        const space = state.space;
+        const selection = state.selection;
+        const meta = state.notes.get(path);
+        const cached = spaceCache.getDetail(space, path, meta);
+        if (cached) return cached;
+
+        const key = String(selection) + ":" + path;
+        if (inFlightLoads.has(key)) return inFlightLoads.get(key);
+
+        const promise = (async () => {
+          try {
+            const result = await callEnvelope("load", { path });
+            if (selection !== state.selection) throw new DOMException("Space changed", "AbortError");
+            const fullNote = buildNote(path, result);
+            spaceCache.setDetail(space, path, fullNote, state.spaceFingerprint);
+            const currentMeta = state.notes.get(path);
+            if (!currentMeta || currentMeta.partial || currentMeta.mtimeMs !== fullNote.mtimeMs || currentMeta.size !== fullNote.size) {
+              const nextNotes = new Map(state.notes);
+              nextNotes.set(path, stripBodyToMeta(fullNote));
+              state.notes = nextNotes;
+              if (!state.metaComplete) {
+                state.indexLoaded = countHydrated(state.notes);
+                if (state.indexLoaded >= state.indexTotal && state.indexTotal > 0) state.indexStatus = "ready";
+              }
+              syncCacheFromState();
+              publish();
+            }
+            return fullNote;
+          } catch (cause) {
+            if (!isAbort(cause) && isAuthOrRevocationError(cause)) {
+              clearCurrentSpaceOnRevocation(space, messageOf(cause));
+            }
+            throw cause;
+          } finally {
+            inFlightLoads.delete(key);
+          }
+        })();
+
+        inFlightLoads.set(key, promise);
+        return promise;
       }
 
       async function runSearch(query) {
@@ -812,11 +1630,12 @@ window.__ModuleLoader__.load({
           publish();
           return;
         }
-        state.search = { status: "loading", query: text, error: "", results: [], counts: null, empty: null, answer: "" };
+        const pending = { status: "loading", query: text, error: "", results: [], counts: null, empty: null, answer: "" };
+        state.search = pending;
         publish();
         try {
-          const result = await callEnvelope("search", { input: { query: text, limit: 30 } });
-          if (state.search.query !== text) return;
+          const result = await callEnvelope("search", { query: text, limit: 30 });
+          if (state.search !== pending) return;
           const metadata = result.metadata || {};
           const results = Array.isArray(metadata.results) ? metadata.results : [];
           state.search = {
@@ -831,43 +1650,73 @@ window.__ModuleLoader__.load({
           publish();
         } catch (cause) {
           if (isAbort(cause)) return;
-          if (state.search.query !== text) return;
+          if (state.search !== pending) return;
           state.search = { status: "error", query: text, error: messageOf(cause), results: [], counts: null, empty: null, answer: "" };
           publish();
         }
       }
 
-      return { subscribe, getSnapshot, loadSpaces, setSpace, loadList, loadIndex, ensureNote, runSearch, loadHot, loadDiagnostics, peek: (path) => state.notes.get(path) };
-    }
-
-    /* ------------------------------------------------------------ settings */
-
-    async function settingsDescribe() {
-      const response = await rpcCall("settings/describe", {});
-      if (!response || !response.ok) {
-        throw new Error((response && response.error && (response.error.message || response.error.code)) || "settings/describe failed");
+      function invalidateSpaceCache(targetSpaceId) {
+        const id = typeof targetSpaceId === "string" && targetSpaceId ? targetSpaceId : state.space;
+        if (id) spaceCache.purgeSpace(id);
+        if (id && id === state.space) {
+          state.notes = new Map();
+          state.catalogVersion = "";
+          state.overview = null;
+          state.diag = { status: "idle", error: "", data: null, space: "" };
+          publish();
+        }
       }
-      return response.value;
-    }
 
-    async function updateRemeSettings(patch) {
-      const view = await settingsDescribe();
-      const namespaces = Array.isArray(view && view.namespaces) ? view.namespaces : [];
-      let target = null;
-      for (const entry of namespaces) {
-        if (entry && entry.value && typeof entry.value === "object" && Object.prototype.hasOwnProperty.call(entry.value, "autoDreamEnabled")) target = entry;
+      async function loadRebuildCapability(explicitSessionId) {
+        const { space, selection } = state;
+        if (!space) return;
+        const sessionId = (typeof explicitSessionId === "string" && explicitSessionId.trim())
+          ? explicitSessionId.trim()
+          : rebuildMainSessionId(hostCtx);
+        if (!sessionId) {
+          state.rebuildAuth = { sessionId: "", boundSpaceId: "", writable: false, ready: false, reason: T_REBUILD.errNoSession };
+          publish();
+          return;
+        }
+        try {
+          const response = await rpcCall(REBUILD_GATEWAY + "capability", { input: { sessionId, expectedSpaceId: space } });
+          if (selection !== state.selection || space !== state.space) return;
+          const envelope = response && response.ok ? response.value : null;
+          if (envelope && envelope.ok === true && envelope.data) {
+            state.rebuildAuth = envelope.data;
+          } else {
+            const errObj = envelope && envelope.error && typeof envelope.error === "object" ? envelope.error : {};
+            state.rebuildAuth = { sessionId, boundSpaceId: "", writable: false, ready: false, reason: rebuildErrorByCode(errObj.code, errObj.message) };
+          }
+        } catch {
+          if (selection !== state.selection || space !== state.space) return;
+          state.rebuildAuth = { sessionId, boundSpaceId: "", writable: false, ready: false, reason: T_REBUILD.errNoSession };
+        }
+        publish();
       }
-      if (!target) throw new Error("未找到 reme-memory 设置命名空间");
-      if (view.writable !== true) throw new Error(T.statusReadOnly);
-      const response = await rpcCall("settings/update", {
-        ns: target.ns,
-        patch,
-        expectedRevision: target.revision,
-      });
-      if (!response || !response.ok) {
-        throw new Error((response && response.error && (response.error.message || response.error.code)) || "settings/update failed");
-      }
-      return response.value;
+
+      const rebuild = createRebuildStoreAction({ getState: () => state, rpcCall });
+
+      return {
+        subscribe,
+        getSnapshot,
+        loadSpaces,
+        setSpace,
+        loadList,
+        loadCatalog,
+        loadIndex,
+        hydrateViewport,
+        ensureNote,
+        runSearch,
+        loadHot,
+        loadDiagnostics,
+        invalidateSpaceCache,
+        loadRebuildCapability,
+        rebuild,
+        peek: peekDetail,
+        _cache: spaceCache,
+      };
     }
 
     /* ------------------------------------------------------------ markdown */
@@ -1239,16 +2088,1320 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    /* [steno-direct-connector-client:begin] */
+    /* ================================================================
+     * Rebuild Summaries Control (pure JS snippet for panel/client.js closure)
+     *
+     * Contract:
+     *   - Component: RebuildControl({ snapshot, store })
+     *   - Store API: store.rebuild({ action: "preview" | "start" | "status" | "rollback", previewId?, jobId? })
+     *                -> Promise<unwrappedPayload>
+     *   - Scope: strictly bound to the current session's writable space (no cross-space).
+     *   - Insertion: drop directly into window.__ModuleLoader__.load factory closure in panel/client.js.
+     * ================================================================ */
+
+    const REBUILD_GATEWAY = "stenoRebuild/";
+    const REBUILD_JOB_PREFIX = "dmp.rebuild.job.";
+    const REBUILD_POLL_MS = 2500;
+    const REBUILD_ACTIONS = Object.freeze(["preview", "start", "status", "rollback"]);
+    const REBUILD_ACTIVE_STATUSES = Object.freeze(["queued", "running", "rolling_back"]);
+
+    const T_REBUILD = {
+      title: "摘要重整",
+      actionPrimary: "重新整理摘要",
+      actionPreviewing: "正在生成预览…",
+      actionConfirm: "确认并后台整理",
+      actionStarting: "正在启动后台任务…",
+      actionCancel: "取消",
+      actionRefreshStatus: "刷新状态",
+      actionRetryPreview: "重新预览",
+      actionRollback: "回滚本次整理",
+      actionRollbackConfirm: "确认回滚",
+      actionRollingBack: "正在回滚…",
+      actionCloseResult: "收起结果",
+      scopeBadge: "仅限当前会话可写空间",
+      rawUntouchedTitle: "原文不动",
+      rawUntouchedDesc: "会话原文与原始记录保持只读，不会被修改或删除。",
+      protectedTitle: "受保护条目自动跳过",
+      protectedDesc: "无源笔记与手写/人工编辑笔记受保护，本次重整不会覆盖。",
+      modelNoticeTitle: "模型调用提示",
+      modelNoticeDesc: "确认后将在宿主后台调用摘要模型重新生成摘要，期间可继续浏览笔记；刷新面板后可自动接续进度。",
+      modelNoticeQueueDesc: "当前为离线工作队列模式（queue_only），仅按授权原文生成校验订单入队，不直接调用外部真实模型；确认后后台执行，刷新面板可接续进度。",
+      previewTitle: "重整前预览确认",
+      previewSpace: "目标空间",
+      previewTotal: "空间笔记总数",
+      previewRebuild: "预计重整摘要",
+      previewProtected: "受保护跳过",
+      previewProtectedDetail: "手写 / 无源",
+      previewUnchanged: "无需改动",
+      previewLlmCalls: "预计模型调用",
+      previewTokens: "预计 Token",
+      previewDuration: "预计耗时",
+      previewModel: "模型状态",
+      previewSamples: "受保护示例",
+      previewNothing: "当前空间没有需要重整的摘要（受保护条目与已是最新条目均保持不动）。",
+      statusIdle: "待命",
+      statusQueued: "排队中",
+      statusRunning: "后台整理中",
+      statusRollingBack: "正在回滚",
+      statusCompleted: "整理完成",
+      statusFailed: "整理失败",
+      statusRolledBack: "已回滚",
+      statusCancelled: "已取消",
+      statusQueuedOnly: "仅已入队（未完成重整）",
+      confirmModelCheckbox: "我确认调用已配置摘要模型从授权原文重新生成长期摘要（可能产生模型调用费用；原文与受保护手写/无源笔记保持不变）。",
+      queueOnlyBlockedHint: "当前后端处于仅入队模式（queue_only）或未启用真模型，不会调用模型生成摘要，已阻止误报完成。",
+      queueOnlyJobNotice: "仅将授权轮次写入离线工作队列（queue_only），未调用摘要模型，摘要尚未重新生成。",
+      rollbackConfirmText: "确认将本次重整修改的摘要恢复到整理前快照？原文与受保护无源/手写笔记未受影响。",
+      rollbackDonePrefix: "已成功回滚本次摘要重整",
+      resumedHint: "已接续刷新前的后台重整任务",
+      crossSpaceWarning: "检测到空间切换或跨空间响应，已拦截并丢弃以防串库。",
+      errNoSpace: "请先选择一个记忆空间。",
+      errSpaceDisabled: "分区记忆当前未启用，无法执行摘要重整。",
+      errSpaceLoading: "正在读取记忆空间列表…",
+      errSpaceNotReady: "记忆空间列表尚未就绪。",
+      errNoSession: "当前会话未绑定可写空间，无法执行摘要重整。",
+      errSessionLoading: "正在确认当前会话绑定空间…",
+      errCrossSpace: "仅限当前会话绑定的可写空间，禁止跨空间整理（请切回当前会话空间）。",
+      errForbidden: "当前无写入权限，仅允许只读查看。",
+      errStarting: "当前记忆库正在启动，请稍候就绪后再试。",
+      errOffline: "当前记忆库服务离线，暂不可整理。",
+      errPaused: "当前独立记忆库已暂停，暂不可整理。",
+      errInvalidConfig: "当前记忆库配置无效，请先修复配置。",
+      errNoModel: "当前空间未配置摘要模型，暂不可重新整理摘要。",
+      errUnhealthy: "记忆服务健康检查异常，暂不可整理。",
+      errNoStoreApi: "摘要重整接口尚未接入。",
+      errGeneric: "摘要重整请求失败，请稍后重试。",
+    };
+
+    const REBUILD_STYLES = [
+      ".dmp-rebuild{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dmp-border-soft);border-radius:12px;padding:10px 12px;background:var(--dmp-surface)}",
+      ".dmp-rebuild-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}",
+      ".dmp-rebuild-titlewrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
+      ".dmp-rebuild-title{font-size:12.5px;font-weight:650}",
+      ".dmp-rebuild-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}",
+      ".dmp-rebuild-reason{font-size:11.5px;color:var(--dmp-muted);line-height:1.45}",
+      ".dmp-rebuild-box{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dmp-border-soft);border-radius:10px;padding:10px 11px;background:var(--dmp-surface-2)}",
+      ".dmp-rebuild-box-warn{border-color:var(--dmp-warn-line);background:var(--dmp-warn-soft)}",
+      ".dmp-rebuild-box-ok{border-color:var(--dmp-ok-line);background:var(--dmp-ok-soft)}",
+      ".dmp-rebuild-box-bad{border-color:var(--dmp-bad-line);background:var(--dmp-bad-soft)}",
+      ".dmp-rebuild-guarantees{display:flex;flex-direction:column;gap:5px;font-size:11.5px;line-height:1.45}",
+      ".dmp-rebuild-guarantee{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}",
+      ".dmp-rebuild-guarantee b{font-weight:650}",
+      ".dmp-rebuild-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px}",
+      ".dmp-rebuild-metric{border:1px solid var(--dmp-border-soft);border-radius:8px;padding:6px 8px;background:var(--dmp-surface);display:flex;flex-direction:column;gap:2px}",
+      ".dmp-rebuild-metric-val{font-size:14px;font-weight:650;line-height:1.2}",
+      ".dmp-rebuild-metric-lbl{font-size:10.5px;color:var(--dmp-muted)}",
+      ".dmp-rebuild-samples{display:flex;gap:4px;flex-wrap:wrap;align-items:center;font-size:11px}",
+      ".dmp-rebuild-bar{width:100%;height:7px;border-radius:99px;background:var(--dmp-surface-3);overflow:hidden}",
+      ".dmp-rebuild-bar-fill{height:100%;border-radius:99px;background:var(--dmp-accent);transition:width .2s ease}",
+      ".dmp-rebuild-bar-fill.ok{background:var(--dmp-ok)}",
+      ".dmp-rebuild-bar-fill.bad{background:var(--dmp-bad)}",
+      ".dmp-rebuild-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:2px}",
+      ".dmp-rebuild-confirm{display:flex;flex-direction:column;gap:7px;border:1px solid var(--dmp-warn-line);border-radius:9px;padding:8px 10px;background:var(--dmp-warn-soft);font-size:11.5px}",
+      ".dmp-btn-danger{border-color:var(--dmp-bad-line);background:var(--dmp-bad-soft);color:var(--dmp-bad);font-weight:600}",
+      ".dmp-btn-danger:hover{filter:brightness(.97)}",
+      ".dmp-rebuild-check{display:flex;align-items:flex-start;gap:7px;font-size:11.5px;line-height:1.45;padding:7px 9px;border:1px solid var(--dmp-warn-line);border-radius:8px;background:var(--dmp-warn-soft);cursor:pointer}",
+      ".dmp-rebuild-check input{margin-top:2px;flex:0 0 auto}",
+    ];
+
+    function rebuildScrubText(value) {
+      return String(value == null ? "" : value)
+        .replace(/\n\s*at\s[\s\S]*$/, "")
+        .replace(/\b(?:https?|wss?):\/\/(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s"'，。；;）)]*/gi, "本机服务")
+        .replace(/\b(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0)(?::\d+)?/gi, "本机服务")
+        .replace(/(^|[^A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'，。；;）)]*/g, "$1…")
+        .replace(/(^|[^A-Za-z0-9_])\\\\[^\s"'，。；;）)]+/g, "$1…")
+        .replace(/(^|[^A-Za-z0-9_])\/(?:Users|home|root|tmp|var|opt|private|mnt|srv|etc)\/[^\s"'，。；;）)]*/g, "$1…")
+        .trim();
+    }
+
+    function rebuildErrorByCode(code, fallback) {
+      const map = {
+        FORBIDDEN: T_REBUILD.errForbidden,
+        CROSS_SPACE_DENIED: T_REBUILD.errCrossSpace,
+        SESSION_UNAVAILABLE: T_REBUILD.errNoSession,
+        SPACE_NOT_READY: T_REBUILD.errOffline,
+        SPACE_PAUSED: T_REBUILD.errPaused,
+        MODEL_UNCONFIGURED: T_REBUILD.errNoModel,
+        SPACE_BINDING_CHANGED: "空间绑定或配置已变化，请刷新后重试。",
+        PREVIEW_EXPIRED: "预览已过期或与当前空间不匹配，请重新生成预览。",
+        CONFLICT: "当前空间已有正在执行的重整任务，已同步最新进度。",
+        JOB_NOT_FOUND: "未找到对应的重整任务。",
+        ROLLBACK_UNAVAILABLE: "该任务当前不可回滚或回滚快照已失效。",
+        MODEL_CONFIRMATION_REQUIRED: "必须先勾选确认调用摘要模型，才可执行摘要重整。",
+        REAL_MODEL_DISABLED: "当前后端未开启真模型重提或尚未接入摘要模型执行器，未触发真实模型调用。",
+        QUEUE_ONLY_NOT_COMPLETED: "当前后端处于仅入队模式（queue_only），未调用摘要模型，摘要尚未重新生成。",
+        REEXTRACT_UNSUPPORTED: "当前空间的记忆服务尚未启用 direct_reextract 接口。",
+        REBUILD_FAILED: "摘要重整未完成，旧库与受保护笔记保持完好。",
+        INVALID_REQUEST: "请求参数无效，已拒绝执行。",
+        UNAVAILABLE: "记忆服务暂时无响应，请稍后重试。",
+      };
+      if (code && map[code]) return map[code];
+      const cleaned = rebuildScrubText(fallback);
+      return cleaned || T_REBUILD.errGeneric;
+    }
+
+    function rebuildMakeError(code, message, status) {
+      const err = new Error(rebuildErrorByCode(code, message));
+      err.code = code || "REBUILD_FAILED";
+      err.status = typeof status === "number" ? status : 0;
+      return err;
+    }
+
+    function rebuildFormatDuration(seconds) {
+      const sec = Number(seconds);
+      if (!Number.isFinite(sec) || sec <= 0) return "—";
+      if (sec < 60) return "约 " + String(Math.ceil(sec)) + " 秒";
+      const min = Math.floor(sec / 60);
+      const rem = Math.ceil(sec % 60);
+      return rem > 0 ? "约 " + String(min) + " 分 " + String(rem) + " 秒" : "约 " + String(min) + " 分钟";
+    }
+
+    function rebuildFormatCount(value) {
+      const num = Number(value);
+      return Number.isFinite(num) && num >= 0 ? String(Math.floor(num)) : "0";
+    }
+
+    function rebuildReadSavedJob(spaceId, storage) {
+      if (!spaceId) return null;
+      const store = storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null);
+      if (!store || typeof store.getItem !== "function") return null;
+      try {
+        const raw = store.getItem(REBUILD_JOB_PREFIX + spaceId);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return null;
+        if (parsed.spaceId !== spaceId || typeof parsed.jobId !== "string" || !parsed.jobId.trim()) return null;
+        return parsed.jobId.trim();
+      } catch {
+        return null;
+      }
+    }
+
+    function rebuildWriteSavedJob(spaceId, jobId, storage) {
+      if (!spaceId) return;
+      const store = storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null);
+      if (!store) return;
+      try {
+        if (!jobId) {
+          if (typeof store.removeItem === "function") store.removeItem(REBUILD_JOB_PREFIX + spaceId);
+          return;
+        }
+        if (typeof store.setItem === "function") {
+          store.setItem(REBUILD_JOB_PREFIX + spaceId, JSON.stringify({
+            jobId: String(jobId),
+            spaceId: String(spaceId),
+            updatedAt: new Date().toISOString(),
+          }));
+        }
+      } catch { /* ignore storage quota/privacy errors */ }
+    }
+
+    function rebuildMainSessionId(ctx) {
+      try {
+        const sessions = ctx && typeof ctx.get === "function" ? ctx.get("sessions") : undefined;
+        const snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function"
+          ? sessions.list.getSnapshot()
+          : null;
+        const byId = snap && snap.byId && typeof snap.byId === "object" ? snap.byId : {};
+        const row = Object.values(byId).find((item) => Boolean(item) && ((item.retainedBy && item.retainedBy.mainView) || 0) > 0);
+        return row && typeof row.id === "string" ? row.id : "";
+      } catch {
+        return "";
+      }
+    }
+
+    /**
+     * Evaluate whether the current panel snapshot authorizes summary rebuild.
+     * Strictly fail-closed: only the current session's bound writable & ready space is allowed.
+     */
+    function evaluateRebuildEligibility(snapshot, store) {
+      const deny = (code, reason, spaceLabel) => ({
+        allowed: false,
+        code,
+        reason,
+        spaceId: snapshot && snapshot.space ? String(snapshot.space) : "",
+        boundSpaceId: "",
+        spaceLabel: spaceLabel || "",
+      });
+
+      if (!snapshot || typeof snapshot !== "object") return deny("NOT_READY", T_REBUILD.errSpaceNotReady);
+      if (!store || typeof store.rebuild !== "function") return deny("NO_API", T_REBUILD.errNoStoreApi);
+
+      const spacesState = snapshot.spaces || {};
+      const list = Array.isArray(spacesState.list) ? spacesState.list : [];
+      const currentSpaceId = typeof snapshot.space === "string" ? snapshot.space : "";
+      const spaceEntry = list.find((item) => item && item.id === currentSpaceId) || null;
+      const spaceLabel = (spaceEntry && (spaceEntry.label || spaceEntry.name)) || currentSpaceId;
+
+      if (spacesState.status === "loading") return deny("LOADING", T_REBUILD.errSpaceLoading, spaceLabel);
+      if (spacesState.status !== "ready") return deny("NOT_READY", T_REBUILD.errSpaceNotReady, spaceLabel);
+      if (spacesState.enabled === false) return deny("DISABLED", T_REBUILD.errSpaceDisabled, spaceLabel);
+      if (!currentSpaceId) return deny("NO_SPACE", T_REBUILD.errNoSpace, "");
+
+      const auth = snapshot.rebuildAuth && typeof snapshot.rebuildAuth === "object" ? snapshot.rebuildAuth : null;
+      const sessionScope = snapshot.sessionSpace && typeof snapshot.sessionSpace === "object" ? snapshot.sessionSpace : null;
+
+      let boundSpaceId = "";
+      let writable = null;
+      let ready = null;
+      let spaceStatus = "";
+      let llmConfigured = null;
+      let explicitReason = "";
+      let boundLabel = spaceLabel;
+
+      if (sessionScope) {
+        if (sessionScope.status === "loading" && (!sessionScope.space || !sessionScope.space.id)) return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        if ((sessionScope.status !== "ready" && sessionScope.status !== "loading") || !sessionScope.space || typeof sessionScope.space.id !== "string" || !sessionScope.space.id) {
+          return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+        }
+        if (sessionScope.space.id !== currentSpaceId) {
+          return {
+            allowed: false,
+            code: "CROSS_SPACE_DENIED",
+            reason: T_REBUILD.errCrossSpace,
+            spaceId: currentSpaceId,
+            boundSpaceId: sessionScope.space.id,
+            spaceLabel,
+          };
+        }
+      }
+      if (auth) {
+        if (sessionScope && sessionScope.sessionId && auth.sessionId && auth.sessionId !== sessionScope.sessionId) {
+          return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        }
+        if (sessionScope && sessionScope.space && auth.boundSpaceId && auth.boundSpaceId !== sessionScope.space.id) {
+          return deny("CROSS_SPACE_DENIED", T_REBUILD.errCrossSpace, spaceLabel);
+        }
+        boundSpaceId = typeof auth.boundSpaceId === "string" ? auth.boundSpaceId : "";
+        writable = auth.writable === true;
+        ready = auth.ready === true;
+        spaceStatus = typeof auth.spaceStatus === "string" ? auth.spaceStatus : "";
+        llmConfigured = auth.llmConfigured === undefined ? null : Boolean(auth.llmConfigured);
+        explicitReason = typeof auth.reason === "string" ? auth.reason : "";
+        if (typeof auth.spaceLabel === "string" && auth.spaceLabel.trim()) boundLabel = auth.spaceLabel.trim();
+      } else if (sessionScope) {
+        if (sessionScope.status === "loading") return deny("SESSION_LOADING", T_REBUILD.errSessionLoading, spaceLabel);
+        if (sessionScope.status !== "ready" || !sessionScope.space || typeof sessionScope.space.id !== "string" || !sessionScope.space.id) {
+          return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+        }
+        const bound = sessionScope.space;
+        boundSpaceId = bound.id;
+        if (typeof bound.name === "string" && bound.name.trim()) boundLabel = bound.name.trim();
+        spaceStatus = typeof bound.spaceStatus === "string" ? bound.spaceStatus : "";
+        const permissionOk = !bound.permission || bound.permission === "owner";
+        writable = permissionOk && bound.writable !== false && bound.canRebuild !== false;
+        ready = bound.ready !== undefined ? Boolean(bound.ready) : (spaceStatus ? spaceStatus === "ready" : true);
+        llmConfigured = bound.llmConfigured === undefined ? null : Boolean(bound.llmConfigured);
+      } else {
+        return deny("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, spaceLabel);
+      }
+
+      if (!boundSpaceId) return deny("SESSION_UNAVAILABLE", explicitReason || T_REBUILD.errNoSession, boundLabel);
+      if (currentSpaceId !== boundSpaceId) {
+        return {
+          allowed: false,
+          code: "CROSS_SPACE_DENIED",
+          reason: T_REBUILD.errCrossSpace,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (!writable || (spaceEntry && (spaceEntry.writable === false || spaceEntry.canRebuild === false))) {
+        return {
+          allowed: false,
+          code: "FORBIDDEN",
+          reason: explicitReason || T_REBUILD.errForbidden,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      const effectiveStatus = spaceStatus || (spaceEntry && spaceEntry.spaceStatus) || "";
+      if (effectiveStatus && effectiveStatus !== "ready") {
+        const statusReason = effectiveStatus === "starting" ? T_REBUILD.errStarting
+          : effectiveStatus === "paused" ? T_REBUILD.errPaused
+          : effectiveStatus === "invalid_config" ? T_REBUILD.errInvalidConfig
+          : T_REBUILD.errOffline;
+        return {
+          allowed: false,
+          code: "SPACE_NOT_READY",
+          reason: explicitReason || statusReason,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (!ready) {
+        return {
+          allowed: false,
+          code: "SPACE_NOT_READY",
+          reason: explicitReason || T_REBUILD.errOffline,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      if (llmConfigured === false || (spaceEntry && spaceEntry.llmConfigured === false)) {
+        return {
+          allowed: false,
+          code: "MODEL_UNCONFIGURED",
+          reason: explicitReason || T_REBUILD.errNoModel,
+          spaceId: currentSpaceId,
+          boundSpaceId,
+          spaceLabel: boundLabel,
+        };
+      }
+
+      const diag = snapshot.diag;
+      if (diag && diag.space === currentSpaceId && diag.status === "ready" && diag.data) {
+        const health = diag.data.health;
+        const healthMeta = health && health.metadata && health.metadata.health;
+        if ((health && health.ok === false) || (healthMeta && healthMeta.healthy === false)) {
+          return {
+            allowed: false,
+            code: "SPACE_NOT_READY",
+            reason: T_REBUILD.errUnhealthy,
+            spaceId: currentSpaceId,
+            boundSpaceId,
+            spaceLabel: boundLabel,
+          };
+        }
+      }
+
+      return {
+        allowed: true,
+        code: "OK",
+        reason: "",
+        spaceId: currentSpaceId,
+        boundSpaceId,
+        spaceLabel: boundLabel,
+      };
+    }
+
+    /**
+     * Build the store.rebuild({ action, previewId?, jobId? }) bridge for createStore().
+     * Returns already-unwrapped domain data and rejects on gateway/business error or space switch.
+     */
+    function createRebuildStoreAction(deps) {
+      const getState = deps.getState;
+      const callRpc = deps.rpcCall || rpcCall;
+      const getSessionId = deps.getSessionId || (() => {
+        const s = getState();
+        return (s.rebuildAuth && s.rebuildAuth.sessionId)
+          || (s.sessionSpace && s.sessionSpace.sessionId)
+          || rebuildMainSessionId(hostCtx);
+      });
+
+      return async function rebuild(params) {
+        const opts = params && typeof params === "object" ? params : {};
+        const action = opts.action;
+        if (REBUILD_ACTIONS.indexOf(action) === -1) {
+          throw rebuildMakeError("INVALID_REQUEST", "不支持的重整操作", 400);
+        }
+        const initial = getState();
+        const space = initial.space;
+        const selection = initial.selection;
+        if (!space) throw rebuildMakeError("NO_SPACE", T_REBUILD.errNoSpace, 400);
+
+        const sessionId = getSessionId();
+        if (!sessionId) throw rebuildMakeError("SESSION_UNAVAILABLE", T_REBUILD.errNoSession, 403);
+
+        const input = { sessionId, action, expectedSpaceId: space };
+        if (action === "start") {
+          if (typeof opts.previewId !== "string" || !opts.previewId.trim()) {
+            throw rebuildMakeError("INVALID_REQUEST", "缺少 previewId，请先预览。", 400);
+          }
+          if (opts.confirmRealModel !== true) {
+            throw rebuildMakeError("MODEL_CONFIRMATION_REQUIRED", "", 400);
+          }
+          input.previewId = opts.previewId.trim();
+          input.confirmRealModel = true;
+          if (typeof opts.idempotencyKey === "string" && opts.idempotencyKey.trim()) {
+            input.idempotencyKey = opts.idempotencyKey.trim();
+          }
+        }
+        if (action === "rollback") {
+          if (typeof opts.jobId !== "string" || !opts.jobId.trim()) {
+            throw rebuildMakeError("INVALID_REQUEST", "缺少 jobId，无法执行回滚。", 400);
+          }
+          input.jobId = opts.jobId.trim();
+        }
+        if (action === "status" && typeof opts.jobId === "string" && opts.jobId.trim()) {
+          input.jobId = opts.jobId.trim();
+        }
+
+        const response = await callRpc(REBUILD_GATEWAY + "rebuild", { input }, opts.signal);
+        const after = getState();
+        if (after.selection !== selection || after.space !== space) {
+          throw new DOMException("Space changed", "AbortError");
+        }
+        if (!response || response.ok !== true) {
+          throw rebuildMakeError("UNAVAILABLE", gatewayError(response), 503);
+        }
+        const envelope = response.value;
+        if (!envelope || typeof envelope !== "object") {
+          throw rebuildMakeError("UNAVAILABLE", T.badResponse, 502);
+        }
+        if (envelope.ok !== true) {
+          const errObj = envelope.error && typeof envelope.error === "object" ? envelope.error : {};
+          throw rebuildMakeError(
+            errObj.code || envelope.code || "REBUILD_FAILED",
+            errObj.message || envelope.error || T_REBUILD.errGeneric,
+            envelope.status || 0
+          );
+        }
+        const data = envelope.data && typeof envelope.data === "object" ? envelope.data : envelope;
+        if (data.spaceId && data.spaceId !== space) {
+          throw rebuildMakeError("CROSS_SPACE_DENIED", T_REBUILD.errCrossSpace, 403);
+        }
+        return data;
+      };
+    }
+
+    function normalizePreviewData(raw, fallbackSpaceId, fallbackLabel) {
+      const data = raw && typeof raw === "object" ? raw : {};
+      const summary = data.summary && typeof data.summary === "object" ? data.summary : data;
+      const estimate = data.estimate && typeof data.estimate === "object" ? data.estimate : data;
+      const sources = data.sources && typeof data.sources === "object" ? data.sources : {};
+      const protection = data.protection && typeof data.protection === "object" ? data.protection : {};
+      const impact = data.impact && typeof data.impact === "object" ? data.impact : {};
+      const protectedHandwritten = Number(summary.protectedHandwrittenCount ?? summary.handwrittenCount ?? protection.manualNotesCount ?? 0) || 0;
+      const protectedSourceless = Number(summary.protectedSourcelessCount ?? summary.sourcelessCount ?? protection.unsourcedNotesCount ?? 0) || 0;
+      const protectedCount = Number(summary.protectedCount ?? protection.protectedCount ?? (protectedHandwritten + protectedSourceless)) || 0;
+      const rebuildCount = Number(summary.rebuildCount ?? summary.toRebuild ?? sources.authorizedTurns ?? impact.existingManagedDirectCount ?? 0) || 0;
+      const unchangedCount = Number(summary.unchangedCount ?? protection.legacySessionSummariesPreserved ?? 0) || 0;
+      const totalNotes = Number(summary.totalNotes ?? (rebuildCount + protectedCount + unchangedCount)) || 0;
+      const willInvokeRealModel = data.willInvokeRealModel !== undefined
+        ? Boolean(data.willInvokeRealModel)
+        : (data.mode ? data.mode === "llm" : true);
+      const llmCalls = Number(estimate.llmCalls ?? estimate.estimatedLlmCalls ?? (willInvokeRealModel ? rebuildCount : 0)) || 0;
+      const estimatedTokens = Number(estimate.estimatedTokens ?? estimate.tokens ?? 0) || 0;
+      const estimatedDurationSec = Number(estimate.estimatedDurationSec ?? estimate.durationSec ?? 0) || 0;
+      const rawSamples = Array.isArray(data.protectedSamples)
+        ? data.protectedSamples
+        : (Array.isArray(protection.protectedPathsSample) ? protection.protectedPathsSample : []);
+      return {
+        previewId: typeof data.previewId === "string" ? data.previewId : "",
+        spaceId: typeof data.spaceId === "string" && data.spaceId ? data.spaceId : fallbackSpaceId,
+        spaceLabel: typeof data.spaceLabel === "string" && data.spaceLabel.trim() ? data.spaceLabel.trim() : fallbackLabel,
+        expiresAt: typeof data.expiresAt === "string" ? data.expiresAt : "",
+        mode: typeof data.mode === "string" ? data.mode : (willInvokeRealModel ? "llm" : "queue_only"),
+        willInvokeRealModel,
+        totalNotes,
+        rebuildCount,
+        protectedCount,
+        protectedHandwrittenCount: protectedHandwritten,
+        protectedSourcelessCount: protectedSourceless,
+        unchangedCount,
+        rawUntouched: summary.rawUntouched !== false && impact.willTouchProtectedFiles !== true,
+        llmCalls,
+        estimatedTokens,
+        estimatedDurationSec,
+        modelHint: typeof estimate.modelHint === "string" ? rebuildScrubText(estimate.modelHint) : "",
+        protectedSamples: rawSamples.filter((s) => typeof s === "string" && s.trim()).slice(0, 6),
+        warnings: Array.isArray(data.warnings)
+          ? data.warnings.map((w) => rebuildScrubText(w)).filter(Boolean).slice(0, 5)
+          : [],
+        executionMode: typeof (data.executionMode ?? data.mode) === "string" ? (data.executionMode ?? data.mode) : "",
+        queueOnly: Boolean(data.queueOnly || data.executionMode === "queue_only" || data.mode === "queue_only"),
+        realModelAllowed: data.realModelAllowed !== false,
+        requiresModelConfirmation: data.requiresModelConfirmation !== false,
+        blockingReasons: Array.isArray(data.blockingReasons)
+          ? data.blockingReasons.map((r) => rebuildScrubText(r)).filter(Boolean).slice(0, 6)
+          : [],
+        canStart: data.canStart !== false && !data.queueOnly && data.executionMode !== "queue_only" && data.mode !== "queue_only" && rebuildCount > 0 && Boolean(data.previewId),
+      };
+    }
+
+    function normalizeJobData(raw, fallbackSpaceId, fallbackLabel) {
+      const data = raw && typeof raw === "object" ? raw : {};
+      const queueOnly = Boolean(data.queueOnly || data.executionMode === "queue_only" || data.mode === "queue_only");
+      let status = typeof data.status === "string" && data.status ? data.status : "idle";
+      if (queueOnly && status === "completed") status = "queued_only";
+      const progress = data.progress && typeof data.progress === "object" ? data.progress : data;
+      const counts = data.counts && typeof data.counts === "object" ? data.counts : {};
+      const total = Math.max(0, Number(progress.total ?? progress.totalTurns ?? counts.authorizedTurns ?? 0) || 0);
+      const processed = Math.max(0, Number(progress.processed ?? progress.processedTurns ?? 0) || 0);
+      let percent = Number(progress.percent);
+      if (!Number.isFinite(percent)) {
+        percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (status === "completed" || status === "rolled_back" ? 100 : 0);
+      }
+      percent = Math.max(0, Math.min(100, Math.round(percent)));
+      const succeeded = Math.max(0, Number(progress.succeeded ?? counts.committedRecords ?? counts.queuedOrders ?? (status === "completed" ? processed : 0)) || 0);
+      const protectedSkipped = Math.max(0, Number(progress.protectedSkipped ?? counts.protectedFilesPreserved ?? data.protectedFilesVerified ?? 0) || 0);
+      const restoredCount = Math.max(0, Number(data.restoredCount ?? data.restoredFiles ?? 0) || 0);
+      return {
+        jobId: typeof data.jobId === "string" ? data.jobId : "",
+        spaceId: typeof data.spaceId === "string" && data.spaceId ? data.spaceId : fallbackSpaceId,
+        spaceLabel: typeof data.spaceLabel === "string" && data.spaceLabel.trim() ? data.spaceLabel.trim() : fallbackLabel,
+        status,
+        phase: typeof (data.phase ?? data.stage) === "string" ? (data.phase ?? data.stage) : status,
+        processed,
+        total,
+        percent,
+        succeeded,
+        failed: Math.max(0, Number(progress.failed ?? 0) || 0),
+        protectedSkipped,
+        queuedOrders: Math.max(0, Number(progress.queuedOrders ?? (data.counts && data.counts.queuedOrders) ?? 0) || 0),
+        queueOnly,
+        executionMode: typeof (data.executionMode ?? data.mode) === "string" ? (data.executionMode ?? data.mode) : "",
+        completedRebuild: status === "completed" && !queueOnly,
+        restoredCount,
+        stageLabel: typeof progress.stageLabel === "string" ? rebuildScrubText(progress.stageLabel) : "",
+        canRollback: Boolean(data.canRollback ?? data.rollbackAvailable),
+        error: typeof data.error === "string" ? rebuildScrubText(data.error) : "",
+        startedAt: typeof data.startedAt === "string" ? data.startedAt : "",
+        updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : "",
+        finishedAt: typeof (data.finishedAt ?? data.rolledBackAt) === "string" ? (data.finishedAt ?? data.rolledBackAt) : "",
+      };
+    }
+
+    function rebuildStatusMeta(status) {
+      if (status === "queued") return { label: T_REBUILD.statusQueued, tone: "muted" };
+      if (status === "running") return { label: T_REBUILD.statusRunning, tone: "accent" };
+      if (status === "rolling_back") return { label: T_REBUILD.statusRollingBack, tone: "violet" };
+      if (status === "queued_only") return { label: T_REBUILD.statusQueuedOnly, tone: "violet" };
+      if (status === "completed") return { label: T_REBUILD.statusCompleted, tone: "green" };
+      if (status === "failed") return { label: T_REBUILD.statusFailed, tone: "bad" };
+      if (status === "rolled_back") return { label: T_REBUILD.statusRolledBack, tone: "green" };
+      if (status === "cancelled") return { label: T_REBUILD.statusCancelled, tone: "muted" };
+      return { label: T_REBUILD.statusIdle, tone: "muted" };
+    }
+
+    /**
+     * RebuildControl({ snapshot, store })
+     *
+     * Optional test/host overrides accepted on props without breaking the contract:
+     *   - pollIntervalMs: number (default 2500)
+     *   - storage: localStorage-compatible object
+     */
+    function RebuildControl(props) {
+      const snapshot = props && props.snapshot ? props.snapshot : null;
+      const store = props && props.store ? props.store : null;
+      const pollIntervalMs = props && Number.isFinite(props.pollIntervalMs) && props.pollIntervalMs > 0
+        ? props.pollIntervalMs
+        : REBUILD_POLL_MS;
+      const storage = props && props.storage !== undefined ? props.storage : undefined;
+      const sessionRef = React.useRef(null);
+      sessionRef.current = props && props.session ? props.session : null;
+
+      const eligibility = React.useMemo(
+        () => evaluateRebuildEligibility(snapshot, store),
+        [snapshot, store]
+      );
+
+      const spaceId = snapshot && typeof snapshot.space === "string" ? snapshot.space : "";
+      const selection = snapshot && typeof snapshot.selection === "number" ? snapshot.selection : 0;
+      const scopeKey = String(selection) + "::" + spaceId;
+
+      const [view, setView] = React.useState(() => ({
+        scopeKey,
+        phase: "idle", // idle | previewing | preview | starting | job
+        preview: null,
+        job: null,
+        error: "",
+        errorCode: "",
+        rollbackConfirm: false,
+        rollingBack: false,
+        resumed: false,
+        checkingResume: false,
+        modelConfirmed: false,
+      }));
+
+      const scopeRef = React.useRef({ scopeKey, spaceId, selection });
+      scopeRef.current = { scopeKey, spaceId, selection };
+      const seqRef = React.useRef(0);
+      const pollTimerRef = React.useRef(null);
+      const prevStatusRef = React.useRef("");
+      const refreshedTerminalRef = React.useRef("");
+
+      const clearPoll = React.useCallback(() => {
+        if (pollTimerRef.current !== null) {
+          clearTimeout(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+      }, []);
+
+      const isCurrent = React.useCallback((capturedScopeKey, capturedSpaceId, seq) => {
+        if (seq !== undefined && seqRef.current !== seq) return false;
+        return scopeRef.current.scopeKey === capturedScopeKey && scopeRef.current.spaceId === capturedSpaceId;
+      }, []);
+
+      const refreshWorkspaceAfterTerminal = React.useCallback((job, capturedSpaceId, opts) => {
+        const nextStatus = job ? job.status : "";
+        const wasActive = REBUILD_ACTIVE_STATUSES.indexOf(prevStatusRef.current) !== -1;
+        prevStatusRef.current = nextStatus;
+        if (!job || job.queueOnly) return;
+        const isMutatingTerminal = (nextStatus === "completed" && job.completedRebuild !== false) || nextStatus === "rolled_back";
+        if (!isMutatingTerminal) return;
+        if (opts && opts.fromInitialResume && !wasActive) return;
+        const key = String(capturedSpaceId || "") + "::" + String(job.jobId || "") + "::" + nextStatus;
+        if (refreshedTerminalRef.current === key) return;
+        refreshedTerminalRef.current = key;
+        if (store && typeof store.invalidateSpaceCache === "function") store.invalidateSpaceCache(capturedSpaceId);
+        if (store && typeof store.loadList === "function") void store.loadList();
+        if (store && typeof store.loadHot === "function") void store.loadHot({ refresh: true });
+        if (store && typeof store.loadDiagnostics === "function") void store.loadDiagnostics();
+      }, [store]);
+
+      const applyJobResult = React.useCallback((raw, capturedScopeKey, capturedSpaceId, opts) => {
+        const options = opts || {};
+        if (raw && raw.spaceId && raw.spaceId !== capturedSpaceId) {
+          clearPoll();
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            error: T_REBUILD.crossSpaceWarning,
+            errorCode: "CROSS_SPACE_DENIED",
+            checkingResume: false,
+            rollingBack: false,
+          }));
+          return null;
+        }
+        const job = normalizeJobData(raw, capturedSpaceId, eligibility.spaceLabel);
+        if (job.status === "idle" || !job.jobId) {
+          clearPoll();
+          rebuildWriteSavedJob(capturedSpaceId, "", storage);
+          prevStatusRef.current = "idle";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: prev.preview ? "preview" : "idle",
+            job: null,
+            checkingResume: false,
+            rollingBack: false,
+            resumed: false,
+          }));
+          return job;
+        }
+        const active = REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1;
+        if (active || job.canRollback) {
+          rebuildWriteSavedJob(capturedSpaceId, job.jobId, storage);
+        } else {
+          rebuildWriteSavedJob(capturedSpaceId, "", storage);
+        }
+        refreshWorkspaceAfterTerminal(job, capturedSpaceId, options);
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "job",
+          preview: null,
+          job,
+          error: job.status === "failed" ? (job.error || T_REBUILD.errGeneric) : "",
+          errorCode: job.status === "failed" ? "JOB_FAILED" : "",
+          rollbackConfirm: false,
+          rollingBack: job.status === "rolling_back",
+          resumed: Boolean(options.resumed || prev.resumed),
+          checkingResume: false,
+        }));
+        return job;
+      }, [clearPoll, eligibility.spaceLabel, refreshWorkspaceAfterTerminal, storage]);
+
+      const pollStatus = React.useCallback((jobId, capturedScopeKey, capturedSpaceId, opts) => {
+        if (!store || typeof store.rebuild !== "function") return Promise.resolve(null);
+        clearPoll();
+        const seq = ++seqRef.current;
+        const payload = jobId ? { action: "status", jobId } : { action: "status" };
+        return Promise.resolve().then(() => store.rebuild(payload)).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return null;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, opts);
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: opts && opts.resumed });
+            }, pollIntervalMs);
+          }
+          return job;
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return null;
+          if (isAbort(cause)) return null;
+          const code = cause && cause.code ? String(cause.code) : "";
+          if (code === "JOB_NOT_FOUND") {
+            rebuildWriteSavedJob(capturedSpaceId, "", storage);
+            setView((prev) => ({
+              ...prev,
+              scopeKey: capturedScopeKey,
+              phase: "idle",
+              job: null,
+              error: "",
+              errorCode: "",
+              checkingResume: false,
+            }));
+            return null;
+          }
+          // On initial background resume check, stay calm unless it is a permission error.
+          if (opts && opts.silentOnIdleError && code !== "FORBIDDEN" && code !== "CROSS_SPACE_DENIED") {
+            setView((prev) => ({ ...prev, scopeKey: capturedScopeKey, checkingResume: false }));
+            return null;
+          }
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+            checkingResume: false,
+            rollingBack: false,
+          }));
+          return null;
+        });
+      }, [applyJobResult, clearPoll, isCurrent, pollIntervalMs, storage, store]);
+
+      // Reset synchronously on space/selection change and check resumable job when entering an eligible bound space.
+      React.useEffect(() => {
+        clearPoll();
+        seqRef.current += 1;
+        prevStatusRef.current = "";
+        setView({
+          scopeKey,
+          phase: "idle",
+          preview: null,
+          job: null,
+          error: "",
+          errorCode: "",
+          rollbackConfirm: false,
+          rollingBack: false,
+          resumed: false,
+          checkingResume: Boolean(eligibility.allowed),
+          modelConfirmed: false,
+        });
+        if (!eligibility.allowed || !spaceId) return () => { clearPoll(); seqRef.current += 1; };
+        const savedJobId = rebuildReadSavedJob(spaceId, storage);
+        void pollStatus(savedJobId || undefined, scopeKey, spaceId, {
+          resumed: Boolean(savedJobId),
+          silentOnIdleError: !savedJobId,
+          fromInitialResume: true,
+        });
+        return () => {
+          clearPoll();
+          seqRef.current += 1;
+        };
+      }, [scopeKey, spaceId, eligibility.allowed, clearPoll, pollStatus, storage]);
+
+      const handlePreview = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "previewing",
+          error: "",
+          errorCode: "",
+          rollbackConfirm: false,
+        }));
+        Promise.resolve().then(() => store.rebuild({ action: "preview" })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (data && data.spaceId && data.spaceId !== capturedSpaceId) {
+            setView((prev) => ({
+              ...prev,
+              scopeKey: capturedScopeKey,
+              phase: "idle",
+              preview: null,
+              error: T_REBUILD.crossSpaceWarning,
+              errorCode: "CROSS_SPACE_DENIED",
+            }));
+            return;
+          }
+          const preview = normalizePreviewData(data, capturedSpaceId, eligibility.spaceLabel);
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: "preview",
+            preview,
+            modelConfirmed: false,
+            error: "",
+            errorCode: "",
+          }));
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: prev.job ? "job" : "idle",
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [clearPoll, eligibility.allowed, eligibility.spaceLabel, isCurrent, store]);
+
+      const handleStart = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        const currentPreview = view.preview;
+        if (!currentPreview || !currentPreview.canStart || currentPreview.queueOnly || !currentPreview.previewId) return;
+        if (view.modelConfirmed !== true) {
+          setView((prev) => ({
+            ...prev,
+            error: rebuildErrorByCode("MODEL_CONFIRMATION_REQUIRED", ""),
+            errorCode: "MODEL_CONFIRMATION_REQUIRED",
+          }));
+          return;
+        }
+        if (currentPreview.spaceId && currentPreview.spaceId !== scopeRef.current.spaceId) {
+          setView((prev) => ({
+            ...prev,
+            phase: "idle",
+            preview: null,
+            error: T_REBUILD.crossSpaceWarning,
+            errorCode: "CROSS_SPACE_DENIED",
+          }));
+          return;
+        }
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          phase: "starting",
+          error: "",
+          errorCode: "",
+        }));
+        const idempotencyKey = "ui-" + String(currentPreview.previewId).replace(/[^A-Za-z0-9._:-]/g, "");
+        Promise.resolve().then(() => store.rebuild({ action: "start", previewId: currentPreview.previewId, confirmRealModel: true, idempotencyKey })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, { resumed: false });
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: false });
+            }, pollIntervalMs);
+          }
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          if (code === "CONFLICT") {
+            void pollStatus(undefined, capturedScopeKey, capturedSpaceId, { resumed: true });
+            return;
+          }
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            phase: code === "PREVIEW_EXPIRED" ? "idle" : "preview",
+            preview: code === "PREVIEW_EXPIRED" ? null : prev.preview,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [applyJobResult, clearPoll, eligibility.allowed, isCurrent, pollIntervalMs, pollStatus, store, view.preview, view.modelConfirmed]);
+
+      const handleRollback = React.useCallback(() => {
+        if (!eligibility.allowed || !store || typeof store.rebuild !== "function") return;
+        const currentJob = view.job;
+        if (!currentJob || !currentJob.jobId || !currentJob.canRollback) return;
+        if (currentJob.spaceId && currentJob.spaceId !== scopeRef.current.spaceId) {
+          setView((prev) => ({ ...prev, error: T_REBUILD.crossSpaceWarning, errorCode: "CROSS_SPACE_DENIED" }));
+          return;
+        }
+        clearPoll();
+        const capturedScopeKey = scopeRef.current.scopeKey;
+        const capturedSpaceId = scopeRef.current.spaceId;
+        const seq = ++seqRef.current;
+        prevStatusRef.current = "rolling_back";
+        setView((prev) => ({
+          ...prev,
+          scopeKey: capturedScopeKey,
+          rollingBack: true,
+          rollbackConfirm: false,
+          error: "",
+          errorCode: "",
+        }));
+        Promise.resolve().then(() => store.rebuild({ action: "rollback", jobId: currentJob.jobId })).then((data) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          const job = applyJobResult(data, capturedScopeKey, capturedSpaceId, { resumed: false });
+          if (job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1) {
+            pollTimerRef.current = setTimeout(() => {
+              if (!isCurrent(capturedScopeKey, capturedSpaceId)) return;
+              void pollStatus(job.jobId, capturedScopeKey, capturedSpaceId, { resumed: false });
+            }, pollIntervalMs);
+          }
+        }).catch((cause) => {
+          if (!isCurrent(capturedScopeKey, capturedSpaceId, seq)) return;
+          if (isAbort(cause)) return;
+          const code = cause && cause.code ? String(cause.code) : "";
+          setView((prev) => ({
+            ...prev,
+            scopeKey: capturedScopeKey,
+            rollingBack: false,
+            error: rebuildErrorByCode(code, messageOf(cause)),
+            errorCode: code,
+          }));
+        });
+      }, [applyJobResult, clearPoll, eligibility.allowed, isCurrent, pollIntervalMs, pollStatus, store, view.job]);
+
+      const handleCancelPreview = React.useCallback(() => {
+        setView((prev) => ({
+          ...prev,
+          phase: prev.job ? "job" : "idle",
+          preview: null,
+          error: "",
+          errorCode: "",
+        }));
+      }, []);
+
+      const handleRefreshStatus = React.useCallback(() => {
+        if (!eligibility.allowed) return;
+        const currentJobId = view.job && view.job.jobId ? view.job.jobId : rebuildReadSavedJob(spaceId, storage);
+        void pollStatus(currentJobId || undefined, scopeRef.current.scopeKey, scopeRef.current.spaceId, { resumed: view.resumed });
+      }, [eligibility.allowed, pollStatus, spaceId, storage, view.job, view.resumed]);
+
+      // Guard synchronous render across space switch (before effect commits): never paint old space's preview/job.
+      const effectiveView = view.scopeKey === scopeKey ? view : {
+        scopeKey,
+        phase: "idle",
+        preview: null,
+        job: null,
+        error: "",
+        errorCode: "",
+        rollbackConfirm: false,
+        rollingBack: false,
+        resumed: false,
+        checkingResume: false,
+        modelConfirmed: false,
+      };
+
+      const job = effectiveView.job;
+      const jobActive = Boolean(job && REBUILD_ACTIVE_STATUSES.indexOf(job.status) !== -1);
+      const busy = effectiveView.phase === "previewing" || effectiveView.phase === "starting" || effectiveView.rollingBack || jobActive;
+      const primaryDisabled = !eligibility.allowed || busy;
+      const primaryLabel = effectiveView.phase === "previewing" ? T_REBUILD.actionPreviewing : T_REBUILD.actionPrimary;
+
+      const statusBadge = job
+        ? rebuildStatusMeta(job.status)
+        : (eligibility.allowed ? { label: T_REBUILD.scopeBadge, tone: "green" } : { label: "不可操作", tone: "muted" });
+
+      const previewBlock = effectiveView.phase === "preview" || effectiveView.phase === "starting"
+        ? (() => {
+            const p = effectiveView.preview;
+            if (!p) return null;
+            return h("div", { className: "dmp-rebuild-box", "data-testid": "rebuild-preview" },
+              h("div", { className: "dmp-card-title" },
+                T_REBUILD.previewTitle,
+                h(Chip, { tone: "accent" }, T_REBUILD.previewSpace + "：" + p.spaceLabel)),
+              h("div", { className: "dmp-rebuild-guarantees" },
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "green" }, T_REBUILD.rawUntouchedTitle),
+                  h("span", null, T_REBUILD.rawUntouchedDesc)),
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "green" }, T_REBUILD.protectedTitle + "（" + rebuildFormatCount(p.protectedCount) + " 条）"),
+                  h("span", null, T_REBUILD.protectedDesc + "（手写 " + rebuildFormatCount(p.protectedHandwrittenCount) + " · 无源 " + rebuildFormatCount(p.protectedSourcelessCount) + "）")),
+                h("div", { className: "dmp-rebuild-guarantee" },
+                  h(Chip, { tone: "violet" }, T_REBUILD.modelNoticeTitle),
+                  h("span", null, (p.willInvokeRealModel ? T_REBUILD.modelNoticeDesc : T_REBUILD.modelNoticeQueueDesc) + (p.modelHint ? " [" + p.modelHint + "]" : "")))),
+              h("div", { className: "dmp-rebuild-metrics" },
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.rebuildCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewRebuild)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.protectedCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewProtected)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.unchangedCount)),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewUnchanged)),
+                h("div", { className: "dmp-rebuild-metric" },
+                  h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatCount(p.llmCalls) + " 次"),
+                  h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewLlmCalls)),
+                p.estimatedTokens > 0
+                  ? h("div", { className: "dmp-rebuild-metric" },
+                      h("span", { className: "dmp-rebuild-metric-val" }, "~" + rebuildFormatCount(p.estimatedTokens)),
+                      h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewTokens))
+                  : null,
+                p.estimatedDurationSec > 0
+                  ? h("div", { className: "dmp-rebuild-metric" },
+                      h("span", { className: "dmp-rebuild-metric-val" }, rebuildFormatDuration(p.estimatedDurationSec)),
+                      h("span", { className: "dmp-rebuild-metric-lbl" }, T_REBUILD.previewDuration))
+                  : null),
+              p.protectedSamples.length > 0
+                ? h("div", { className: "dmp-rebuild-samples" },
+                    h("span", { className: "dmp-hint-inline" }, T_REBUILD.previewSamples + "："),
+                    p.protectedSamples.map((sample) => h(Chip, { key: sample, tone: "muted" }, sample)))
+                : null,
+              p.warnings.length > 0
+                ? p.warnings.map((warn, idx) => h(Notice, { key: "w" + String(idx), text: warn }))
+                : null,
+              p.queueOnly || (p.blockingReasons && p.blockingReasons.length > 0)
+                ? h("div", { className: "dmp-rebuild-box dmp-rebuild-box-warn", "data-testid": "rebuild-model-blocked" },
+                    h("span", null, p.blockingReasons && p.blockingReasons.length > 0 ? p.blockingReasons.join("；") : T_REBUILD.queueOnlyBlockedHint))
+                : null,
+              p.canStart && !p.queueOnly
+                ? h("label", { className: "dmp-rebuild-check", "data-testid": "rebuild-confirm-model-label" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: Boolean(effectiveView.modelConfirmed),
+                      disabled: effectiveView.phase === "starting",
+                      onChange: (event) => setView((prev) => ({ ...prev, modelConfirmed: Boolean(event && event.target ? event.target.checked : !prev.modelConfirmed), error: "", errorCode: "" })),
+                      "data-testid": "rebuild-confirm-model-checkbox",
+                    }),
+                    h("span", null, T_REBUILD.confirmModelCheckbox))
+                : null,
+              p.rebuildCount === 0
+                ? h("div", { className: "dmp-hint-inline" }, T_REBUILD.previewNothing)
+                : null,
+              h("div", { className: "dmp-rebuild-foot" },
+                h("span", { className: "dmp-hint-inline" },
+                  T_REBUILD.previewTotal + " " + rebuildFormatCount(p.totalNotes) + " 条"
+                  + (p.expiresAt ? " · 预览有效期至 " + formatClock(p.expiresAt) : "")),
+                h("div", { className: "dmp-rebuild-actions" },
+                  h("button", {
+                    type: "button",
+                    className: "dmp-btn dmp-btn-small",
+                    disabled: effectiveView.phase === "starting",
+                    onClick: handleCancelPreview,
+                    "data-testid": "rebuild-cancel-preview",
+                  }, T_REBUILD.actionCancel),
+                  h("button", {
+                    type: "button",
+                    className: "dmp-btn dmp-btn-small dmp-btn-primary",
+                    disabled: !p.canStart || p.queueOnly || !effectiveView.modelConfirmed || effectiveView.phase === "starting",
+                    onClick: handleStart,
+                    "data-testid": "rebuild-confirm-start",
+                  }, effectiveView.phase === "starting" ? T_REBUILD.actionStarting : T_REBUILD.actionConfirm))));
+          })()
+        : null;
+
+      const jobBlock = job
+        ? (() => {
+            const toneClass = job.status === "failed" ? " dmp-rebuild-box-bad"
+              : job.status === "queued_only" ? " dmp-rebuild-box-warn"
+              : (job.status === "completed" || job.status === "rolled_back") ? " dmp-rebuild-box-ok"
+              : "";
+            const barClass = job.status === "failed" ? " bad"
+              : (job.status === "completed" || job.status === "rolled_back") ? " ok"
+              : "";
+            return h("div", { className: "dmp-rebuild-box" + toneClass, "data-testid": "rebuild-job", "data-job-status": job.status },
+              h("div", { className: "dmp-card-title" },
+                h("span", null,
+                  jobActive ? h(Spinner, null) : null,
+                  (jobActive ? " " : "") + (job.stageLabel || rebuildStatusMeta(job.status).label)),
+                h("span", { className: "dmp-card-title-hint" },
+                  job.spaceLabel + (effectiveView.resumed ? " · " + T_REBUILD.resumedHint : ""))),
+              job.total > 0 || jobActive
+                ? h("div", {
+                    className: "dmp-rebuild-bar",
+                    role: "progressbar",
+                    "aria-valuemin": 0,
+                    "aria-valuemax": 100,
+                    "aria-valuenow": job.percent,
+                  }, h("div", { className: "dmp-rebuild-bar-fill" + barClass, style: { width: String(job.percent) + "%" } }))
+                : null,
+              h("div", { className: "dmp-rebuild-foot" },
+                h("span", { className: "dmp-hint-inline", "data-testid": "rebuild-progress-text" },
+                  job.status === "queued_only"
+                    ? T_REBUILD.queueOnlyJobNotice + "（已入队 " + rebuildFormatCount(job.queuedOrders || job.processed) + " 笔订单 · 受保护跳过 " + rebuildFormatCount(job.protectedSkipped) + "）"
+                    : job.status === "rolled_back"
+                    ? T_REBUILD.rollbackDonePrefix + (job.restoredCount > 0 ? "（恢复 " + rebuildFormatCount(job.restoredCount) + " 条摘要）" : "") + "，原文与受保护笔记未改动。"
+                    : ("进度 " + rebuildFormatCount(job.processed) + " / " + rebuildFormatCount(job.total) + "（" + String(job.percent) + "%）"
+                      + " · 成功 " + rebuildFormatCount(job.succeeded)
+                      + (job.failed > 0 ? " · 失败 " + rebuildFormatCount(job.failed) : "")
+                      + " · 受保护跳过 " + rebuildFormatCount(job.protectedSkipped)
+                      + (job.updatedAt ? " · 更新于 " + formatClock(job.updatedAt) : ""))),
+                h("div", { className: "dmp-rebuild-actions" },
+                  jobActive
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        onClick: handleRefreshStatus,
+                        "data-testid": "rebuild-refresh-status",
+                      }, T_REBUILD.actionRefreshStatus)
+                    : null,
+                  !jobActive && job.canRollback && !effectiveView.rollbackConfirm
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small dmp-btn-danger",
+                        disabled: !eligibility.allowed || effectiveView.rollingBack,
+                        onClick: () => setView((prev) => ({ ...prev, rollbackConfirm: true })),
+                        "data-testid": "rebuild-rollback-btn",
+                      }, effectiveView.rollingBack ? T_REBUILD.actionRollingBack : T_REBUILD.actionRollback)
+                    : null,
+                  !jobActive && job.status === "failed"
+                    ? h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        disabled: !eligibility.allowed,
+                        onClick: handlePreview,
+                        "data-testid": "rebuild-retry-preview",
+                      }, T_REBUILD.actionRetryPreview)
+                    : null)),
+              effectiveView.rollbackConfirm
+                ? h("div", { className: "dmp-rebuild-confirm", "data-testid": "rebuild-rollback-confirm-box" },
+                    h("span", null, T_REBUILD.rollbackConfirmText),
+                    h("div", { className: "dmp-rebuild-actions" },
+                      h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small",
+                        onClick: () => setView((prev) => ({ ...prev, rollbackConfirm: false })),
+                        "data-testid": "rebuild-rollback-cancel",
+                      }, T_REBUILD.actionCancel),
+                      h("button", {
+                        type: "button",
+                        className: "dmp-btn dmp-btn-small dmp-btn-danger",
+                        disabled: effectiveView.rollingBack,
+                        onClick: handleRollback,
+                        "data-testid": "rebuild-rollback-confirm",
+                      }, T_REBUILD.actionRollbackConfirm)))
+                : null);
+          })()
+        : null;
+
+      return h("div", {
+        className: "dmp-rebuild",
+        "data-testid": "rebuild-control",
+        "data-space-id": spaceId,
+        "data-eligible": eligibility.allowed ? "true" : "false",
+      },
+        h("div", { className: "dmp-rebuild-head" },
+          h("div", { className: "dmp-rebuild-titlewrap" },
+            h("span", { className: "dmp-rebuild-title" }, T_REBUILD.title),
+            h(Chip, { tone: statusBadge.tone }, statusBadge.label),
+            eligibility.spaceLabel ? h(Chip, { tone: "muted" }, eligibility.spaceLabel) : null),
+          h("div", { className: "dmp-rebuild-actions" },
+            h("button", {
+              type: "button",
+              className: "dmp-btn dmp-btn-small" + (eligibility.allowed && !busy ? " dmp-btn-primary" : ""),
+              disabled: primaryDisabled,
+              title: eligibility.allowed ? T_REBUILD.actionPrimary : eligibility.reason,
+              onClick: handlePreview,
+              "data-testid": "rebuild-primary-btn",
+            }, primaryLabel))),
+        !eligibility.allowed
+          ? h("div", { className: "dmp-rebuild-reason", "data-testid": "rebuild-disabled-reason" }, eligibility.reason)
+          : null,
+        effectiveView.error
+          ? h(Notice, {
+              tone: "error",
+              text: effectiveView.error,
+              onRetry: eligibility.allowed && !jobActive ? handlePreview : undefined,
+            })
+          : null,
+        previewBlock,
+        jobBlock);
+    }
+    /* [steno-direct-connector-client:end] */
+
     /* ------------------------------------------------------------- panel */
 
     function MemoryPanel(props) {
       const options = props || {};
       const storeRef = React.useRef(null);
-      if (storeRef.current === null) storeRef.current = options.store || createStore();
+      if (storeRef.current === null) storeRef.current = options.store || createStore({ spaceCache: defaultSpaceCache });
       const store = storeRef.current;
       const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
       const [tab, setTab] = React.useState(options.initialTab || "overview");
+      React.useEffect(() => {
+        if (store.getSnapshot().spaces.status === "idle") void store.loadSpaces();
+        const onFocus = () => void store.loadSpaces(true);
+        if (typeof window !== "undefined") window.addEventListener?.("focus", onFocus);
+        return () => { if (typeof window !== "undefined") window.removeEventListener?.("focus", onFocus); };
+      }, [store]);
+
+      // Reset view-local state (including a previously opened note and search
+      // text) synchronously with the selected space, not one paint later.
+      return h(SpacePanel, { key: snapshot.selection, options, store, snapshot, tab, setTab });
+    }
+
+    function VirtualNoteList(props) {
+      const items = props.items || [];
+      const listRef = React.useRef(null);
+      const [scrollTop, setScrollTop] = React.useState(props.initialScrollTop || 0);
+      const measured = useSize(listRef, 300, props.viewportHeight || DEFAULT_VIEWPORT_HEIGHT);
+      const viewportHeight = props.viewportHeight || (measured.height > 0 ? measured.height : DEFAULT_VIEWPORT_HEIGHT);
+
+      const offsets = React.useMemo(() => buildVirtualOffsets(items, estimateNoteHeight, 4), [items]);
+      const win = React.useMemo(
+        () => computeVirtualWindow(items, offsets, scrollTop, viewportHeight, props.overscan),
+        [items, offsets, scrollTop, viewportHeight, props.overscan]
+      );
+      const slice = React.useMemo(() => items.slice(win.start, win.end), [items, win.start, win.end]);
+
+      React.useEffect(() => {
+        if (typeof props.onScrollTopSync === "function") props.onScrollTopSync(scrollTop);
+      }, [scrollTop, props.onScrollTopSync]);
+
+      // Reset scroll when filter/sort shrinks total height below current scrollTop.
+      React.useEffect(() => {
+        if (scrollTop > win.totalHeight) {
+          setScrollTop(0);
+          if (listRef.current) listRef.current.scrollTop = 0;
+        }
+      }, [win.totalHeight, scrollTop]);
+
+      // Bring externally selected note (e.g. from search/hub/wikilink) into view.
+      React.useEffect(() => {
+        const selectedPath = props.selected;
+        const node = listRef.current;
+        if (!selectedPath || !node) return;
+        const idx = items.findIndex((item) => item.path === selectedPath);
+        if (idx === -1) return;
+        const itemTop = offsets[idx];
+        const itemBottom = offsets[idx + 1];
+        if (itemTop < node.scrollTop || itemBottom > node.scrollTop + viewportHeight) {
+          const nextTop = Math.max(0, itemTop - Math.floor(viewportHeight / 3));
+          node.scrollTop = nextTop;
+          setScrollTop(nextTop);
+        }
+      }, [props.selected, items, offsets, viewportHeight]);
+
+      // Old-host fallback: progressively hydrate ONLY visible viewport items.
+      React.useEffect(() => {
+        if (props.metaComplete || !slice.length || typeof props.onVisiblePaths !== "function") return;
+        const pending = [];
+        for (const item of slice) if (item.partial) pending.push(item.path);
+        if (pending.length) props.onVisiblePaths(pending);
+      }, [props.metaComplete, slice, props.onVisiblePaths]);
+
+      const onScroll = React.useCallback((event) => {
+        const nextTop = event && event.currentTarget ? event.currentTarget.scrollTop : 0;
+        setScrollTop(nextTop);
+      }, []);
+
+      return h("div", {
+        className: "dmp-list",
+        ref: listRef,
+        onScroll,
+        "data-virtual-start": String(win.start),
+        "data-virtual-end": String(win.end),
+        "data-virtual-rendered": String(slice.length),
+        "data-virtual-total": String(items.length),
+      },
+        props.prefix || null,
+        win.topHeight > 0 ? h("div", { className: "dmp-vspacer", style: { height: String(win.topHeight) + "px" }, "aria-hidden": "true" }) : null,
+        slice.map((note) => h("div", {
+          key: note.path,
+          role: "button",
+          tabIndex: 0,
+          className: "dmp-note" + (props.selected === note.path ? " active" : ""),
+          onClick: () => props.onOpen(note.path),
+          onKeyDown: (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); props.onOpen(note.path); } },
+          title: note.path,
+        },
+          h("span", { className: "dmp-note-title" }, note.title),
+          note.summary ? h("span", { className: "dmp-note-summary" }, note.summary) : null,
+          h("span", { className: "dmp-note-meta" },
+            h("span", { className: "dmp-note-path" }, note.bucket),
+            note.kind ? h("span", { className: "dmp-note-kind" }, note.kind) : null,
+            props.graph.degree(note.path) ? h("span", { className: "dmp-note-links", title: T.linksOut + " + " + T.linksBack }, "↔ " + String(props.graph.degree(note.path))) : null,
+            props.hotRefs.has(note.path) ? h("span", { className: "dmp-note-kind", title: T.hotRefs }, T.hotTitle + " " + props.hotRefs.get(note.path).join("/")) : null,
+            h("span", null, formatRelative(note.mtimeMs))),
+          note.tags.length
+            ? h("span", { className: "dmp-note-tags" }, note.tags.slice(0, 4).map((name) => h(Chip, { key: name, onClick: (event) => { if (event) event.stopPropagation(); props.onTag(name); } }, name)))
+            : null)),
+        win.bottomHeight > 0 ? h("div", { className: "dmp-vspacer", style: { height: String(win.bottomHeight) + "px" }, "aria-hidden": "true" }) : null);
+    }
+
+    function SpacePanel({ options, store, snapshot, tab, setTab }) {
       const [filterText, setFilterText] = React.useState("");
       const [bucket, setBucket] = React.useState("");
       const [tag, setTag] = React.useState("");
@@ -1270,11 +3423,6 @@ window.__ModuleLoader__.load({
       const seqRef = React.useRef(0);
       const sourceRef = React.useRef(null);
 
-      React.useEffect(() => {
-        if (snapshot.spaces.status === "idle") void store.loadSpaces();
-        if (snapshot.hot.status === "idle") void store.loadHot();
-      }, []);
-
       const notes = React.useMemo(() => {
         const list = [];
         for (const path of snapshot.paths) {
@@ -1282,7 +3430,7 @@ window.__ModuleLoader__.load({
           if (note) list.push(note);
         }
         return list;
-      }, [snapshot.paths, snapshot.revision]);
+      }, [snapshot.paths, snapshot.notes]);
 
       const buckets = React.useMemo(() => {
         const map = new Map();
@@ -1299,12 +3447,6 @@ window.__ModuleLoader__.load({
         const map = new Map();
         for (const note of notes) for (const name of note.tags) map.set(name, (map.get(name) || 0) + 1);
         return Array.from(map.entries()).map((pair) => ({ name: pair[0], count: pair[1] })).sort((left, right) => right.count - left.count || (left.name < right.name ? -1 : 1));
-      }, [notes]);
-
-      const kinds = React.useMemo(() => {
-        const map = new Map();
-        for (const note of notes) if (note.kind) map.set(note.kind, (map.get(note.kind) || 0) + 1);
-        return Array.from(map.entries()).map((pair) => ({ name: pair[0], count: pair[1] })).sort((left, right) => right.count - left.count);
       }, [notes]);
 
       const graph = React.useMemo(() => buildLinkGraph(snapshot.paths, notes), [snapshot.paths, notes]);
@@ -1345,14 +3487,25 @@ window.__ModuleLoader__.load({
         const sorted = list.slice();
         if (sort === "title") sorted.sort((left, right) => (left.title < right.title ? -1 : left.title > right.title ? 1 : 0));
         else if (sort === "path") sorted.sort((left, right) => (left.path < right.path ? -1 : 1));
-        else sorted.sort((left, right) => right.mtimeMs - left.mtimeMs);
+        else if (snapshot.metaComplete) sorted.sort((left, right) => right.mtimeMs - left.mtimeMs);
+        // When !snapshot.metaComplete (old host fallback), `snapshot.paths` is already
+        // ordered by `sort_by: "mtime"` from backend `list`; preserve that stable order
+        // so hydrating a scrolled item does not teleport it and trigger cascade loads.
         return sorted;
-      }, [notes, filterText, bucket, tag, sort]);
+      }, [notes, filterText, bucket, tag, sort, snapshot.metaComplete]);
+
+      const selectedMeta = selected ? snapshot.notes.get(selected) : null;
+      const selectedMetaKey = selectedMeta
+        ? String(selectedMeta.mtimeMs || 0) + ":" + String(selectedMeta.size || 0) + ":" + (selectedMeta.partial ? "p" : "f")
+        : (snapshot.listStatus === "ready" ? "missing" : "pending");
 
       React.useEffect(() => {
         const path = selected;
         if (!path) { setDetailState({ status: "idle", path: "", error: "", note: null }); return; }
-        if (detailState.status === "ready" && detailState.path === path && detailState.note) return;
+        if (snapshot.listStatus === "ready" && !snapshot.notes.has(path)) {
+          setDetailState({ status: "error", path, error: T.notFound, note: null });
+          return;
+        }
         const seq = seqRef.current + 1;
         seqRef.current = seq;
         const cached = store.peek(path);
@@ -1366,9 +3519,10 @@ window.__ModuleLoader__.load({
           setDetailState({ status: "ready", path, error: "", note });
         }).catch((cause) => {
           if (seqRef.current !== seq) return;
+          if (isAbort(cause)) return;
           setDetailState({ status: "error", path, error: messageOf(cause), note: null });
         });
-      }, [selected, snapshot.revision]);
+      }, [selected, selectedMetaKey, snapshot.listStatus, store]);
 
       React.useEffect(() => {
         if (!focus) return;
@@ -1410,7 +3564,7 @@ window.__ModuleLoader__.load({
         setTab("search");
         void store.runSearch(cleaned);
         setSavedQuery(cleaned);
-      }, [snapshot.notes, snapshot.paths, openNote]);
+      }, [snapshot.notes, snapshot.paths, openNote, setTab, store]);
 
       const submitSearch = React.useCallback((value) => {
         const text = String(value == null ? query : value).trim();
@@ -1419,45 +3573,25 @@ window.__ModuleLoader__.load({
         setSavedQuery(text);
         setTab("search");
         void store.runSearch(text);
-      }, [query]);
+      }, [query, setTab, store]);
 
       const refreshAll = React.useCallback(() => {
-        void store.loadList();
-        void store.loadHot();
-        if (tab === "status") void store.loadDiagnostics();
-      }, [tab]);
+        void store.loadSpaces(false, { refresh: true });
+      }, [store]);
 
       React.useEffect(() => {
         if (tab === "status" && snapshot.space && (snapshot.diag.status === "idle" || snapshot.diag.space !== snapshot.space)) void store.loadDiagnostics();
-        if (tab === "hot" && snapshot.hot.status === "idle") void store.loadHot();
-      }, [tab, snapshot.space]);
+      }, [tab, snapshot.space, snapshot.diag.space, snapshot.diag.status, store]);
 
       const pickSpace = React.useCallback((id) => {
-        setSelected("");
-        setFocus(null);
-        setBucket("");
-        setTag("");
-        setFilterText("");
-        setExpanded({});
-        setGraphCenter("");
-        setGraphHistory([]);
         void store.setSpace(id);
-      }, []);
+      }, [store]);
 
       const centerOn = React.useCallback((path) => {
         if (!path) return;
         openNote(path, { mode: "links" });
         setTab("notes");
-      }, [openNote]);
-
-      const unusedCenterOn = React.useCallback((path) => {
-        if (!path) return;
-        setGraphCenter((current) => {
-          if (current && current !== path) setGraphHistory((list) => list.concat([current]).slice(-30));
-          return path;
-        });
-        setTab("graph");
-      }, []);
+      }, [openNote, setTab]);
 
       const graphBack = React.useCallback(() => {
         setGraphHistory((list) => {
@@ -1470,7 +3604,7 @@ window.__ModuleLoader__.load({
       const openHot = React.useCallback((id) => {
         setHotFocus(id);
         setTab("hot");
-      }, []);
+      }, [setTab]);
 
       const copyPath = React.useCallback((path) => {
         const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
@@ -1483,10 +3617,12 @@ window.__ModuleLoader__.load({
 
       /* --------------------------------------------------------- header */
 
-      const indexReady = snapshot.indexStatus === "ready";
+      const indexReady = snapshot.indexStatus === "ready" && snapshot.metaComplete;
       const progressText = snapshot.indexStatus === "loading"
         ? T.loadingIndex + " " + String(snapshot.indexLoaded) + "/" + String(snapshot.indexTotal)
-        : null;
+        : snapshot.indexStatus === "viewport"
+          ? T.loadingIndex + " " + String(snapshot.indexLoaded) + "/" + String(snapshot.indexTotal)
+          : null;
 
       const header = h("header", { className: "dmp-head" },
         h("div", { className: "dmp-head-main" },
@@ -1500,14 +3636,15 @@ window.__ModuleLoader__.load({
               h("select", {
                 className: "dmp-select dmp-space-select",
                 value: snapshot.space,
-                disabled: snapshot.spaces.status !== "ready" || snapshot.spaces.list.length === 0,
+                disabled: snapshot.spaces.status !== "ready" || !snapshot.spaces.enabled || snapshot.spaces.list.length === 0,
                 onChange: (event) => pickSpace(event.target.value),
                 "aria-label": T.spaceLabel,
               },
-                snapshot.spaces.list.length === 0 ? h("option", { value: "" }, snapshot.spaces.status === "loading" ? T.spaceLoading : "—") : null,
+                !snapshot.space ? h("option", { value: "" }, snapshot.spaces.status === "loading" ? T.spaceLoading : T.spacePick) : null,
                 snapshot.spaces.list.map((item) => h("option", { key: item.id, value: item.id, title: item.root + " · " + item.endpoint }, item.label)))),
             h("button", { type: "button", className: "dmp-btn", onClick: refreshAll }, T.refreshAll))),
         snapshot.spaces.status === "ready" && !snapshot.spaces.enabled ? h(Notice, { tone: "error", text: T.spaceDisabled }) : null,
+        snapshot.spaces.error ? h(Notice, { tone: "error", text: snapshot.spaces.error, onRetry: refreshAll }) : null,
         h(Tabs, {
           active: tab,
           onChange: (next) => setTab(next),
@@ -1532,7 +3669,7 @@ window.__ModuleLoader__.load({
           ? h("div", { className: "dmp-loading" }, h(Spinner, null), T.loadingFiles)
           : null,
         snapshot.listStatus === "ready" && snapshot.paths.length === 0
-          ? h(EmptyState, { title: T.noFiles, hint: "ReMe 工作区目录下没有 md / markdown / txt / yaml 文件。" })
+          ? h(EmptyState, { title: T.noFiles, hint: "Steno 工作区目录下没有 md / markdown / txt / yaml 文件。" })
           : null,
         snapshot.paths.length
           ? h("div", { className: "dmp-statrow" },
@@ -1577,42 +3714,36 @@ window.__ModuleLoader__.load({
         h("div", { className: "dmp-list-meta" },
           h("span", null, String(visible.length) + " / " + String(notes.length) + " " + T.count),
           snapshot.indexStatus === "loading" ? h("span", { className: "dmp-hint-inline" }, T.notesLoading) : null,
+          snapshot.indexStatus === "viewport" ? h("span", { className: "dmp-hint-inline" }, T.legacyViewportHint) : null,
           bucket || tag || filterText.trim()
             ? h("button", { type: "button", className: "dmp-link-btn", onClick: () => { setFilterText(""); setBucket(""); setTag(""); } }, "清除筛选")
             : null),
-        h("div", { className: "dmp-list" },
-          snapshot.listStatus === "error"
-            ? h(Notice, { tone: "error", text: T.errorPrefix + snapshot.listError, onRetry: () => void store.loadList() })
-            : null,
-          snapshot.listStatus === "loading" && notes.length === 0
-            ? h("div", { className: "dmp-loading" }, h(Spinner, null), T.loadingFiles)
-            : null,
-          snapshot.listStatus === "ready" && notes.length === 0
-            ? h(EmptyState, { title: T.noFiles, hint: "ReMe 工作区目录下没有可显示的笔记。" })
-            : null,
-          notes.length > 0 && visible.length === 0
-            ? h(EmptyState, { title: "没有匹配的笔记", hint: "当前筛选条件下 0 条，清除筛选可看到全部 " + String(notes.length) + " 条。" })
-            : null,
-          visible.map((note) => h("div", {
-            key: note.path,
-            role: "button",
-            tabIndex: 0,
-            className: "dmp-note" + (selected === note.path ? " active" : ""),
-            onClick: () => openNote(note.path),
-            onKeyDown: (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openNote(note.path); } },
-            title: note.path,
-          },
-            h("span", { className: "dmp-note-title" }, note.title),
-            note.summary ? h("span", { className: "dmp-note-summary" }, note.summary) : null,
-            h("span", { className: "dmp-note-meta" },
-              h("span", { className: "dmp-note-path" }, note.bucket),
-              note.kind ? h("span", { className: "dmp-note-kind" }, note.kind) : null,
-              graph.degree(note.path) ? h("span", { className: "dmp-note-links", title: T.linksOut + " + " + T.linksBack }, "↔ " + String(graph.degree(note.path))) : null,
-              hotRefs.has(note.path) ? h("span", { className: "dmp-note-kind", title: T.hotRefs }, T.hotTitle + " " + hotRefs.get(note.path).join("/")) : null,
-              h("span", null, formatRelative(note.mtimeMs))),
-            note.tags.length
-              ? h("span", { className: "dmp-note-tags" }, note.tags.slice(0, 4).map((name) => h(Chip, { key: name, onClick: (event) => { if (event) event.stopPropagation(); setTag(name); } }, name)))
-              : null))));
+        h(VirtualNoteList, {
+          items: visible,
+          selected,
+          graph,
+          hotRefs,
+          metaComplete: snapshot.metaComplete,
+          viewportHeight: options.viewportHeight,
+          initialScrollTop: options.initialScrollTop,
+          onOpen: openNote,
+          onTag: setTag,
+          onVisiblePaths: store.hydrateViewport,
+          prefix: [
+            snapshot.listStatus === "error"
+              ? h(Notice, { key: "err", tone: "error", text: T.errorPrefix + snapshot.listError, onRetry: () => void store.loadList() })
+              : null,
+            snapshot.listStatus === "loading" && notes.length === 0
+              ? h("div", { key: "load", className: "dmp-loading" }, h(Spinner, null), T.loadingFiles)
+              : null,
+            snapshot.listStatus === "ready" && notes.length === 0
+              ? h(EmptyState, { key: "empty", title: T.noFiles, hint: "Steno 工作区目录下没有可显示的笔记。" })
+              : null,
+            notes.length > 0 && visible.length === 0
+              ? h(EmptyState, { key: "nomatch", title: "没有匹配的笔记", hint: "当前筛选条件下 0 条，清除筛选可看到全部 " + String(notes.length) + " 条。" })
+              : null,
+          ],
+        }));
 
       const detail = detailState.status === "ready" && detailState.note
         ? (() => {
@@ -1721,7 +3852,7 @@ window.__ModuleLoader__.load({
                     title: T.noMatch,
                     hint: searchState.empty && searchState.empty.message
                       ? String(searchState.empty.message)
-                      : "ReMe 没有返回任何片段；换一个关键词，或到「笔记」里按标签浏览。",
+                      : "Steno 没有返回任何片段；换一个关键词，或到「笔记」里按标签浏览。",
                   })
                 : searchState.results.map((item, index) => {
                     const parts = scoreParts(item.scores);
@@ -1819,6 +3950,7 @@ window.__ModuleLoader__.load({
 
       const statusView = h("div", { className: "dmp-scroll dmp-statusview" },
         h("div", { className: "dmp-hint-inline" }, T.diagHint),
+        h(RebuildControl, { snapshot, store }),
         diag.status === "error" ? h(Notice, { tone: "error", text: T.errorPrefix + diag.error, onRetry: () => void store.loadDiagnostics() }) : null,
         diag.status === "loading" && !diagData ? h("div", { className: "dmp-loading" }, h(Spinner, null), T.diagTitle) : null,
         diagData
@@ -1863,7 +3995,8 @@ window.__ModuleLoader__.load({
         onHot: openHot,
       });
 
-      const body = tab === "overview" ? overviewView
+      const body = !snapshot.space ? h("div", { className: "dmp-empty-hint" }, snapshot.spaces.status === "loading" ? T.spaceLoading : T.spacePick)
+        : tab === "overview" ? overviewView
         : tab === "hot" ? hotView
           : tab === "graph" ? graphView
           : tab === "notes" ? notesView
@@ -1891,7 +4024,7 @@ window.__ModuleLoader__.load({
         const observer = new ResizeObserver(update);
         observer.observe(node);
         return () => observer.disconnect();
-      }, []);
+      }, [ref]);
       return size;
     }
 
@@ -1916,11 +4049,12 @@ window.__ModuleLoader__.load({
     }
 
     function GraphOverlay(props) {
+      const { onClose } = props;
       React.useEffect(() => {
-        const onKey = (event) => { if (event.key === "Escape") props.onClose(); };
+        const onKey = (event) => { if (event.key === "Escape") onClose(); };
         if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("keydown", onKey);
         return () => { if (typeof window !== "undefined" && window.removeEventListener) window.removeEventListener("keydown", onKey); };
-      }, []);
+      }, [onClose]);
       return h("div", { className: "dmp-overlay", role: "dialog", "aria-label": props.title },
         h("div", { className: "dmp-overlay-head" },
           h("b", null, props.title),
@@ -2313,11 +4447,28 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------- hot views */
 
+    // Older published pools duplicate public facts in rules.json. A new
+    // per-space public.json can hold those facts without that duplication.
+    function publicFacts(data) {
+      const facts = new Map();
+      for (const item of data.public || []) {
+        facts.set(item.id, {
+          id: item.id,
+          scene: item.title || item.scene || item.id,
+          constraint: item.text || item.constraint || item.content || "",
+          related: item.related || [].concat(item.people || [], item.rules || []),
+        });
+      }
+      for (const rule of data.rules || []) if (rule.related) facts.set(rule.id, rule);
+      return Array.from(facts.values());
+    }
+
     function hotIndex(data) {
       const map = new Map();
       if (!data) return map;
       for (const item of data.persona || []) map.set(item.id, { kind: "persona", item });
-      for (const item of data.rules || []) map.set(item.id, { kind: item.related ? "public" : "rule", item });
+      for (const item of data.rules || []) if (!item.related) map.set(item.id, { kind: "rule", item });
+      for (const item of publicFacts(data)) map.set(item.id, { kind: "public", item });
       return map;
     }
 
@@ -2348,7 +4499,7 @@ window.__ModuleLoader__.load({
       const big = Boolean(props.big);
       const data = props.data;
       const persona = data.persona || [];
-      const facts = (data.rules || []).filter((r) => r.related);
+      const facts = publicFacts(data);
       const rules = (data.rules || []).filter((r) => !r.related);
       const width = Math.max(520, size.width);
       const rows = Math.max(persona.length, facts.length, rules.length, 1);
@@ -2431,7 +4582,7 @@ window.__ModuleLoader__.load({
         return h("div", { className: "dmp-scroll" },
           hot.status === "error" ? h(Notice, { tone: "error", text: T.errorPrefix + hot.error, onRetry: props.onRetry }) : h("div", { className: "dmp-loading" }, h(Spinner, null), T.hotLoading));
       }
-      const facts = data.rules.filter((r) => r.related);
+      const facts = publicFacts(data);
       const rules = data.rules.filter((r) => !r.related);
       const catalog = new Map((data.public || []).map((p) => [p.id, p]));
       const relatedOf = (id) => {
@@ -2536,13 +4687,27 @@ window.__ModuleLoader__.load({
       const notes = props.notes || [];
       const buckets = props.buckets || [];
       const tagCounts = props.tagCounts || [];
+      const wrapRef = React.useRef(null);
+      const [scrollTop, setScrollTop] = React.useState(0);
+      const measured = useSize(wrapRef, 600, 440);
+      const viewportHeight = measured.height > 0 ? measured.height : 440;
+      const offsets = React.useMemo(() => buildVirtualOffsets(notes, () => INDEX_ROW_HEIGHT, 0), [notes]);
+      const win = React.useMemo(
+        () => computeVirtualWindow(notes, offsets, scrollTop, viewportHeight, VIRTUAL_OVERSCAN),
+        [notes, offsets, scrollTop, viewportHeight]
+      );
+      const slice = React.useMemo(() => notes.slice(win.start, win.end), [notes, win.start, win.end]);
+      const onScroll = React.useCallback((event) => {
+        setScrollTop(event && event.currentTarget ? event.currentTarget.scrollTop : 0);
+      }, []);
+
       const head = h("tr", null,
         h("th", null, T.columnPath),
         h("th", null, T.columnBucket),
         h("th", null, T.columnTags),
         h("th", { className: "num" }, T.columnLines),
         h("th", null, T.columnMtime));
-      const rows = notes.map((note) => h("tr", {
+      const rows = slice.map((note) => h("tr", {
         key: note.path,
         className: props.selected === note.path ? "active" : "",
         onClick: () => props.onOpen(note.path),
@@ -2583,10 +4748,19 @@ window.__ModuleLoader__.load({
             tagCounts.map((entry) => h("option", { key: entry.name, value: entry.name }, entry.name)))),
         notes.length === 0
           ? h(EmptyState, { title: "没有匹配的索引条目", hint: "清除筛选条件后重试。" })
-          : h("div", { className: "dmp-tablewrap" },
+          : h("div", {
+              className: "dmp-tablewrap",
+              ref: wrapRef,
+              onScroll,
+              "data-virtual-rendered": String(slice.length),
+              "data-virtual-total": String(notes.length),
+            },
               h("table", { className: "dmp-table dmp-indextable" },
                 h("thead", null, head),
-                h("tbody", null, rows))));
+                h("tbody", null,
+                  win.topHeight > 0 ? h("tr", { className: "dmp-vspacer-row", "aria-hidden": "true" }, h("td", { colSpan: 5, style: { height: String(win.topHeight) + "px", padding: 0, border: 0 } })) : null,
+                  rows,
+                  win.bottomHeight > 0 ? h("tr", { className: "dmp-vspacer-row", "aria-hidden": "true" }, h("td", { colSpan: 5, style: { height: String(win.bottomHeight) + "px", padding: 0, border: 0 } })) : null))));
     }
 
     function BucketCard(props) {
@@ -2982,7 +5156,8 @@ window.__ModuleLoader__.load({
         ".dmp-comp-name{font-family:var(--dsh-font-family-code-default,ui-monospace,Menlo,monospace);white-space:nowrap}",
         ".dmp-comp-facts{opacity:.66;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
         ".dmp-note-links{opacity:.8}",
-      ].join(NL);
+        ".dmp-vspacer{flex:0 0 auto;pointer-events:none}",
+      ].concat(REBUILD_STYLES).join(NL);
       document.head.appendChild(style);
     }
 
@@ -3031,7 +5206,30 @@ window.__ModuleLoader__.load({
       );
     }
 
-    module.exports = { inject: ["slots", "connection"], apply, NS, __test: { createStore, buildLinkGraph, wikiTargetsOf, MemoryPanel, HotGraph, GraphOverlay, setHost: (ctx) => { hostCtx = ctx; } } };
+    module.exports = {
+      inject: ["slots", "connection"],
+      apply,
+      NS,
+      __test: {
+        createStore,
+        createSpaceCache,
+        clearDefaultCache,
+        buildLinkGraph,
+        wikiTargetsOf,
+        buildCatalogNote,
+        buildNote,
+        computeVirtualWindow,
+        buildVirtualOffsets,
+        estimateNoteHeight,
+        VirtualNoteList,
+        MemoryPanel,
+        HotGraph,
+        GraphOverlay,
+        LinkGraph,
+        TimelineCard,
+        RebuildControl, evaluateRebuildEligibility, createRebuildStoreAction, setHost: (ctx) => { hostCtx = ctx; },
+      },
+    };
     return module.exports;
   },
 });

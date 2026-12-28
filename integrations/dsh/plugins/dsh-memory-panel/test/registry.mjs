@@ -83,7 +83,7 @@ export async function verifyRegistryPanel({ tmpDir, clientCode, pass }) {
       READ_JOBS.delete('auto_memory')
     }
     assert.equal(requests.length, 0)
-    pass('Cordis + Typert registration', '6 named RPCs, explicit selection, immutable read gate, no credentials')
+    pass('Cordis + Typert registration', '8 named read-only RPCs, explicit selection, immutable read gate, no credentials')
 
     let loaded
     new Function('window', clientCode)({ __ModuleLoader__: { load(entry) { loaded = entry } } })
@@ -120,6 +120,7 @@ export async function verifyRegistryPanel({ tmpDir, clientCode, pass }) {
     assert.doesNotMatch(drawn(), /初始名称/)
     assert.match(drawn(), /主空间/)
     assert.match(drawn(), /项目空间 B/)
+    await store.ensureNote(path)
     assert.match(store.peek(path).text, /private-project-primary/)
     assert.equal((await rpc.diagnostics({ space: other })).ok, true)
     pass('React dynamic selection', 'fresh single space, rename and addition without gateway restart')
@@ -145,8 +146,9 @@ export async function verifyRegistryPanel({ tmpDir, clientCode, pass }) {
     assert.match(drawn(), /fact-another/)
     assert.doesNotMatch(drawn(), /fact-project-primary/)
     assert.equal(store.getSnapshot().search.answer, 'result-another:same')
+    await store.ensureNote(path)
     assert.match(store.peek(path).text, /private-another/)
-    assert.equal(store.peek('digest/new.md'), undefined)
+    assert.equal(store.peek('digest/new.md'), null)
     assert.equal(store.getSnapshot().diag.space, other)
     const parallel = ui.createStore()
     await parallel.loadSpaces()
@@ -164,8 +166,19 @@ export async function verifyRegistryPanel({ tmpDir, clientCode, pass }) {
     }
     await act(async () => { await store.loadSpaces() })
     assert.equal(store.getSnapshot().hot.data, null)
-    assert.equal(store.peek(path), undefined)
+    assert.equal(store.peek(path), null)
+    // Revalidation has settled; no pending request can resolve an idle hot view.
+    assert.equal(store.getSnapshot().hot.status, 'error')
+    assert.doesNotMatch(drawn(), /fact-project-primary|fact-another|正在读取热层/)
+    // Catalog revalidation reported HTTP 401. Retrying hot must surface its own
+    // offline preflight error, without restoring any data or selecting space A.
+    assert.match(drawn(), /another：unauthorized/)
+    await act(async () => { await store.loadHot() })
     assert.match(drawn(), /unavailable/)
+    assert.equal(store.getSnapshot().space, other)
+    assert.equal(store.getSnapshot().hot.data, null)
+    assert.equal(store.peek(path), null)
+    assert.doesNotMatch(drawn(), /fact-project-primary|fact-another/)
     assert.ok(requests.slice(prior).every(({ id }) => id === other))
     second.offline = false
     second.checkHot = () => { throw new Error('Invalid directory') }

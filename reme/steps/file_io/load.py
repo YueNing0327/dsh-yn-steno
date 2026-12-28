@@ -4,7 +4,7 @@ from datetime import datetime
 
 from ._base import _FileIOStep
 from ._file_io import read_file_safe
-from ._path import check_path_permission, resolve_path
+from ._path import check_path_permission, is_private_workspace_path, resolve_path
 from ...core.registry import R
 from ...utils.files.file_version import check_file_version
 
@@ -25,6 +25,14 @@ class LoadStep(_FileIOStep):
             return self.context.response
         if not check_path_permission(self.workspace_path, target, self.context.get("_allowed_paths")):
             self._fail("no permission to read this file", path=raw_path)
+            return self.context.response
+        if not self.kwargs.get("allow_private", False) and is_private_workspace_path(
+            self.workspace_path,
+            target,
+            metadata_dir=str(self.config_value("metadata_dir")),
+            mem_session_dir=str(self.config_value("mem_session_dir")),
+        ):
+            self._fail("no permission to read private internal file", path=raw_path)
             return self.context.response
         if not target.is_file():
             self._fail("file does not exist", path=raw_path)

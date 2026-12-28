@@ -2,6 +2,8 @@
 
 [中文说明](./README_ZH.md)
 
+> **3.5 write-side development branch**, not a published release. Package metadata remains at 3.4.1. See the [direct-write contract](../../reme/direct/README.md). Browsing does not rebind sessions. The Status tab previews rebuilds before confirmation. Only the owner can explicitly target other managed spaces. Batch rebuilds and snapshot restores run per space, not as one transaction.
+
 **Steno** (`@yuening0327/dsh-steno-plugin` v3.4.1) is an independent, local-first long-term memory suite for **DeepSeek Harness (DSH)**, developed in [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno) on top of [AgentScope ReMe](https://github.com/agentscope-ai/ReMe).
 
 A single installation from `integrations/dsh` (source checkout or prebuilt `.tgz` release tarball) delivers:

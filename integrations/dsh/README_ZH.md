@@ -2,6 +2,8 @@
 
 [English Guide](./README.md)
 
+> **3.5 写入开发分支**（未发布，包版本沿用 3.4.1）。[五字段写入契约](../../reme/direct/README.md)与新版状态、笔记页使用真实插件接口。切换浏览空间不会改变会话归属。需要重整时，在「状态」选择当前空间或全部空间，先预览再确认；全部空间按库执行，跳过原因逐库显示。仅所有者可显式选择其他受管库，回滚按可恢复快照逐库执行，不是跨库原子操作。
+
 **Steno**（`@yuening0327/dsh-steno-plugin`，v3.4.1）是面向 **DeepSeek Harness（DSH）** 的独立、本地优先长期记忆套件，托管于 [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno)，基于上游 [AgentScope ReMe](https://github.com/agentscope-ai/ReMe) 深度扩展。
 
 从 `integrations/dsh`（源码目录或预构建 `.tgz` 发布包）一次安装，即可获得完整的 Steno v3 套件：

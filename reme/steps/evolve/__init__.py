@@ -17,6 +17,13 @@ from .proactive import (
     ProactiveStep,
     ProactiveTopicsStep,
 )
+from ...direct.steps import (
+    DirectAutoMemoryStep,
+    DirectDailyReindexStep,
+    DirectDreamStep,
+    DirectQueueStep,
+    DirectReextractStep,
+)
 
 __all__ = [
     "now",
@@ -28,6 +35,11 @@ __all__ = [
     "AutoResourceStep",
     "AutoTextResourceStep",
     "CompressorStep",
+    "DirectAutoMemoryStep",
+    "DirectDailyReindexStep",
+    "DirectDreamStep",
+    "DirectQueueStep",
+    "DirectReextractStep",
     "DreamExtractStep",
     "DreamFinishStep",
     "DreamIntegrateStep",

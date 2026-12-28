@@ -417,4 +417,9 @@ def resolve_app_config(
     if _sections is None or "components" in _sections:
         _apply_local_hf_embedding_fallback(merged, environment=_environment, logger=logger)
 
+    if _sections is None or "jobs" in _sections:
+        from ..direct.config import apply_steno_direct_config
+
+        apply_steno_direct_config(merged, environment=_environment)
+
     return merged

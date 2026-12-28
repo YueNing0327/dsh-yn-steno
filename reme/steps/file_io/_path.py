@@ -34,6 +34,85 @@ IMAGE_SUFFIXES = frozenset(IMAGE_MIME_BY_EXT)
 
 _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+_PRIVATE_TEMP_SUFFIXES = (".tmp", ".bakblob", ".lock")
+_PRIVATE_TEMP_DIR_PREFIXES = (".stage-",)
+_DIRECT_MEMORY_INTERNAL_SUBDIRS = frozenset(
+    {
+        "backups",
+        "shadow",
+        "jobs",
+        "previews",
+        "queue",
+        "locks",
+        "vector_backups",
+        "vector_migrations",
+    },
+)
+
+
+def is_temp_artifact_name(name: str) -> bool:
+    """Return True when a filename or directory segment is an internal temp/lock/blob artifact."""
+    lower = name.lower()
+    return lower.endswith(_PRIVATE_TEMP_SUFFIXES) or name.startswith(_PRIVATE_TEMP_DIR_PREFIXES)
+
+
+def resolve_private_workspace_dirs(
+    workspace_path: Path,
+    *,
+    metadata_dir: str = "metadata",
+    mem_session_dir: str = "mem_session",
+) -> tuple[Path, ...]:
+    """Resolve workspace-internal private directories that must not be exposed as user notes."""
+    workspace = workspace_path.resolve()
+    resolved_dirs: list[Path] = []
+    for raw_dir in (metadata_dir, mem_session_dir):
+        cleaned = str(raw_dir or "").strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned)
+        if p.is_absolute():
+            candidate = p.resolve()
+        else:
+            candidate = (workspace / p).resolve()
+        if candidate != workspace and candidate.is_relative_to(workspace) and candidate not in resolved_dirs:
+            resolved_dirs.append(candidate)
+    return tuple(resolved_dirs)
+
+
+def is_private_workspace_path(
+    workspace_path: Path,
+    target: Path,
+    *,
+    private_dirs: tuple[Path, ...] | None = None,
+    metadata_dir: str = "metadata",
+    mem_session_dir: str = "mem_session",
+    exclude_temp: bool = True,
+) -> bool:
+    """Return True when ``target`` falls inside internal metadata, private session, or temp state."""
+    workspace = workspace_path.resolve()
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(workspace):
+        return True
+    dirs = (
+        private_dirs
+        if private_dirs is not None
+        else resolve_private_workspace_dirs(
+            workspace,
+            metadata_dir=metadata_dir,
+            mem_session_dir=mem_session_dir,
+        )
+    )
+    if any(resolved_target.is_relative_to(priv_dir) for priv_dir in dirs):
+        return True
+    rel_parts = resolved_target.relative_to(workspace).parts
+    if exclude_temp and any(is_temp_artifact_name(part) for part in rel_parts):
+        return True
+    lower_parts = tuple(part.lower() for part in rel_parts)
+    for idx in range(len(lower_parts) - 1):
+        if lower_parts[idx] == "direct_memory" and lower_parts[idx + 1] in _DIRECT_MEMORY_INTERNAL_SUBDIRS:
+            return True
+    return False
+
 
 # pylint: disable=too-many-return-statements
 def validate_filename_component(name: str, *, kind: str = "filename") -> str | None:
