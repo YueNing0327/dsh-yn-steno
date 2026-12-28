@@ -879,7 +879,7 @@ class RemeDirectMemoryStore(_VendorDirectMemoryStore):
         effective, _ = _unwrap_message_envelope(msg)
         if str(effective.get("role") or "").strip().lower() != "user":
             return False
-        if _is_laundered_source(msg) or _has_denial_flag(msg):
+        if _is_laundered_source(msg) or _has_denial_flag(msg) or _has_revocation_flag(msg):
             return False
         msg_id = _extract_message_id(msg, session_id=pointer.session_id, line_no=pointer.line)
         if msg_id != pointer.msg_id:
@@ -1183,17 +1183,27 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
         # 1. Persist original conversation faithfully under workspace mutation lock.
         saved = self.store.save_verbatim_messages(sid, normalized_messages)
 
-        # 2. Apply request-scoped revocations (never mutating transcript).
-        if revoked_ids:
+        # 2. Apply request-scoped and inline-message revocations (never mutating transcript).
+        effective_revoked: list[str] = [str(rid) for rid in (revoked_ids or ()) if str(rid).strip()]
+        for idx, msg in enumerate(normalized_messages, start=1):
+            if _has_revocation_flag(msg):
+                inline_mid = _extract_message_id(msg, session_id=sid, line_no=idx)
+                effective_revoked.append(f"{sid}:{inline_mid}")
+        revoked_records: list[str] = []
+        revocation_daily_updates: list[dict[str, Any]] = []
+        if effective_revoked:
             with self.store.mutation_lock():
                 pol = self.store.load_policy()
-                for rid in revoked_ids:
-                    if ":" in str(rid):
-                        pol["revoked_turn_keys"].append(str(rid))
+                for rid in effective_revoked:
+                    if ":" in rid:
+                        pol["revoked_turn_keys"].append(rid)
                     else:
-                        pol["revoked_msg_ids"].append(str(rid))
+                        pol["revoked_msg_ids"].append(rid)
                 self.store.save_policy(pol)
-                self.store.propagate_revocations(update_daily_index=update_daily_index)
+                prop = self.store.propagate_revocations(update_daily_index=update_daily_index)
+                revoked_records = list(prop.get("revoked_records") or [])
+                revocation_daily_updates = list(prop.get("daily_updates") or [])
+                self.queue.mark_revoked_orders()
 
         # 3. Scan authorized user turns chronologically.
         turns, scan_stats = self.store.scan_authorized_turns(
@@ -1356,6 +1366,8 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
             "skipped_already_accepted": skipped_existing,
             "committed_records": committed_records,
             "created_paths": created_paths,
+            "revoked_records": revoked_records,
+            "revocation_daily_updates": revocation_daily_updates,
             "queue_stats": self.queue.stats(),
         }
 

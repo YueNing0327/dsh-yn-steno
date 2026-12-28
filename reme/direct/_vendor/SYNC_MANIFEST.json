@@ -1,10 +1,10 @@
 {
   "files": {
     "steno_direct/ingest.py": {
-      "bytes": 46116,
+      "bytes": 46185,
       "file": "ingest.py",
       "package": "steno_direct",
-      "sha256": "530c164fe2ead46281709f92e19b4946af93d4eb6da2804d36b42e1d439949ac"
+      "sha256": "f1b0c2c5a659950899d660594ea462b03ebfb76e92188a4f2cc95522aa2efed1"
     },
     "steno_direct/models.py": {
       "bytes": 16692,

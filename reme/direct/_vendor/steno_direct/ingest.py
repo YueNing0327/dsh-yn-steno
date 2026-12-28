@@ -203,7 +203,8 @@ class CandidateBank:
             if old.revoked or old.status == "revoked":
                 return False
             closure = self.closed.get(old.record_id)
-            return (closure is None or closure > clock) and known <= clock and old.publish_seq < turn.turn_seq
+            seq_ok = (old.session_id != turn.session_id) or (old.publish_seq < turn.turn_seq)
+            return (closure is None or closure > clock) and known <= clock and seq_ok
 
         relevance: Counter[int] = Counter()
         for token in set(extract_terms(turn.user)):

@@ -384,8 +384,11 @@ class DirectAutoMemoryStep(BaseStep):
             return _fail_step_response(self, "INVALID_REQUEST", f"Error: {exc}")
 
         created_paths = list(result.get("created_paths") or [])
-        if created_paths:
-            self.context["changes"] = [{"change": "added", "path": p} for p in created_paths]
+        revoked_records = list(result.get("revoked_records") or [])
+        revocation_daily_updates = list(result.get("revocation_daily_updates") or [])
+        if created_paths or revoked_records or revocation_daily_updates:
+            if created_paths:
+                self.context["changes"] = [{"change": "added", "path": p} for p in created_paths]
             await _refresh_reme_index(self)
 
         ok = bool(result.get("ok"))
