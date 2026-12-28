@@ -23,7 +23,7 @@ from .contracts import (
     SpanRef,
 )
 from .l0_auth import parse_iso_timestamp
-from .l1_channels import bilingual_tokens
+from .l1_channels import _FIVE4_SUPERS_OPS, bilingual_tokens
 
 # ---------------------------------------------------------------------------
 # 1. Bilingual Temporal & Multi-Event Ordering Intent Detection
@@ -819,6 +819,7 @@ def build_bilingual_event_channel(
     # Preserve exact original MemAnchor candidate scoring (0.65*vec + 0.35*bm25) so we NEVER
     # lose any non-P1 recall that original MemAnchor already achieved, while adding bilingual
     # deterministic (+Nd / ~Nw ; Xd before query) span anchors and calendar window notes.
+    has_spoken = any(bool(r.user_text) for r in records)
     scored: list[tuple[float, int, str]] = []
     for idx, rec in enumerate(records):
         if not rec.timestamp:
@@ -830,12 +831,32 @@ def build_bilingual_event_channel(
         n_vc = (vec_scores[idx] / max_vc) if has_vec else 0.0
         rel = (0.65 * n_vc + 0.35 * n_bm) if has_vec else n_bm
 
+        is_unsigned_note = bool(rec.extra.get("_note_body") and not rec.user_text)
+        five4_op_norm = str(rec.extra.get("five4_op") or "").strip().lower()
         st = status_map.get(rec.record_id)
-        explicit_event = bool(rec.extra.get("event_type") or rec.supersedes_ids or rec.extra.get("five4_op") or st)
+        raw_declared = str(rec.extra.get("status") or "").strip() if is_unsigned_note else ""
+        declared = raw_declared if (raw_declared and raw_declared.lower() != "active") else None
+        if is_unsigned_note:
+            explicit_event = bool(rec.extra.get("event_type") or declared)
+            # In mixed spoken+note corpora, unsigned notes never flood the temporal timeline
+            # unless explicitly tagged with event_type or a non-active declared status.
+            if has_spoken and not explicit_event:
+                continue
+        else:
+            explicit_event = bool(
+                rec.extra.get("event_type")
+                or rec.supersedes_ids
+                or five4_op_norm in _FIVE4_SUPERS_OPS
+                or st
+            )
         if rel < 0.35 and not explicit_event:
             continue
 
-        ev_label = st or str(rec.extra.get("event_type") or ("时间节点" if zh else "Event"))
+        ev_label = (
+            str(rec.extra.get("event_type") or declared or ("时间节点" if zh else "Event"))
+            if is_unsigned_note
+            else (st or str(rec.extra.get("event_type") or ("时间节点" if zh else "Event")))
+        )
         scored.append((rel + (0.15 if explicit_event else 0.0), idx, ev_label))
 
     scored.sort(key=lambda x: (-x[0], x[1]))

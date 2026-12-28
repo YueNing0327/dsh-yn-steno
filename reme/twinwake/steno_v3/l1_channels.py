@@ -44,6 +44,9 @@ _EVENT_UPDATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit state-changing Five4 operations (excludes routine capture ops: new / add / confirm).
+_FIVE4_SUPERS_OPS = frozenset({"edit", "replace", "cancel", "retract", "drop", "update"})
+
 
 def bilingual_tokens(text: str) -> list[str]:
     """Fast bilingual tokenizer (EN words + CJK unigrams/bigrams + dates)."""
@@ -526,9 +529,15 @@ def build_verbatim_channel(
         note_text = rec.raw_text if rec.extra.get("_note_body") else ""
         if not (rec.user_text or rec.assistant_text or note_text):
             continue
+        is_unsigned_note = bool(note_text and not rec.user_text)
         st = (status_map or {}).get(rec.record_id)
         linked = supersedes_map.get(rec.record_id, ()) if supersedes_map else ()
-        has_five4 = bool(rec.extra.get("five4_op") or rec.extra.get("five4_item") or rec.extra.get("five4_target"))
+        five4_op_norm = str(rec.extra.get("five4_op") or "").strip().lower()
+        has_five4 = bool(
+            five4_op_norm in _FIVE4_SUPERS_OPS
+            or rec.extra.get("five4_target")
+            or (not five4_op_norm and rec.extra.get("five4_item"))
+        )
         date_clue = ""
         if rec.record_id not in invalidated_due_ids and (rec.timestamp or rec.extra.get("date_clue_text")):
             date_clue = evaluate_clockwork_clue(
@@ -538,6 +547,15 @@ def build_verbatim_channel(
                 query_target_dates=query_target_dates,
                 suppress_due_for_empathy=suppress_due,
             )
+            # Suppress unsolicited Clockwork "(明日事项)" on zero-overlap chitchat queries;
+            # explicit A1 date_clue_text and query-relevant records still pass through.
+            if (
+                date_clue
+                and not rec.extra.get("date_clue_text")
+                and "(明日事项)" in date_clue
+                and sc <= 0.0
+            ):
+                date_clue = ""
         rule_hit = "我说" in (rec.user_text or note_text) and match_user_interaction_rule(rec, view.query or "")
         date_hit = bool(q_dates) and any(
             d in (rec.user_text or note_text) or d in (rec.timestamp or "") for d in q_dates
@@ -549,11 +567,18 @@ def build_verbatim_channel(
         if not (is_update or date_clue or rule_hit or date_hit):
             continue
 
-        # An inferred date may annotate a primary hit, not independently retrieve an
-        # unrelated note. A1 due hits and explicit metadata remain independent signals.
+        # Unsigned notes (_note_body without user_text) may only enter P2 independently via
+        # explicit A1 due clues, matched interaction rules, explicit query date hits, or
+        # query-targeted conflict clues; update/supersedes/inferred-date notes are strictly
+        # primary-anchored (never reserve p2_floor=600 on their own).
         primary_only = bool(
-            note_text and date_clue and not rec.extra.get("date_clue_text")
-            and not (is_update or rule_hit or date_hit or query_target_dates or sc > 0.0)
+            is_unsigned_note
+            and not (
+                rec.extra.get("date_clue_text")
+                or rule_hit
+                or date_hit
+                or (date_clue and query_target_dates)
+            )
         )
         boost = 0.0
         if is_update:
@@ -641,7 +666,12 @@ def build_verbatim_channel(
                 is_daily_index=it.is_daily_index,
                 metadata=it.metadata,
             )
-    return items[:28]
+    if len(items) > 28:
+        kept_clues = [it for it in items if it.date_clue_text]
+        kept_independent = [it for it in items if not it.date_clue_text and not it.metadata.get("primary_only")]
+        kept_primary_only = [it for it in items if not it.date_clue_text and it.metadata.get("primary_only")]
+        return (kept_clues + kept_independent + kept_primary_only)[:28]
+    return items
 
 
 def build_event_channel(view: AuthorizedView) -> list[EvidenceItem]:
@@ -661,8 +691,20 @@ def build_event_channel(view: AuthorizedView) -> list[EvidenceItem]:
     items: list[EvidenceItem] = []
     for rec, sc in zip(records, bm25):
         text_body = rec.user_text or rec.raw_text
-        explicit_event = bool(rec.extra.get("event_type") or rec.supersedes_ids or rec.extra.get("five4_op"))
-        lexical_event = bool(_EVENT_UPDATE_RE.search(text_body))
+        is_unsigned_note = bool(rec.extra.get("_note_body") and not rec.user_text)
+        five4_op_norm = str(rec.extra.get("five4_op") or "").strip().lower()
+        raw_declared = str(rec.extra.get("status") or "").strip() if is_unsigned_note else ""
+        declared = raw_declared if (raw_declared and raw_declared.lower() != "active") else None
+        if is_unsigned_note:
+            explicit_event = bool(rec.extra.get("event_type") or declared)
+            lexical_event = False
+        else:
+            explicit_event = bool(
+                rec.extra.get("event_type")
+                or rec.supersedes_ids
+                or five4_op_norm in _FIVE4_SUPERS_OPS
+            )
+            lexical_event = bool(_EVENT_UPDATE_RE.search(text_body))
         if not (explicit_event or lexical_event):
             continue
         if sc <= 0.0 and not explicit_event:

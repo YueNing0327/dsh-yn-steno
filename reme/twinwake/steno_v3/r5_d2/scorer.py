@@ -1,0 +1,419 @@
+"""Self-contained CPU/GPU inference scorer for Steno 3.5.0 R5 D2_H2 (205-d).
+
+Guarantees:
+- Strict lazy PyTorch import (importing this module never fails in no-torch environments).
+- Verifies exact SHA-256 of ALL 4 bundled `.pt` weight files (`prior.pt`, `delta.pt`,
+  `full.pt`, `d2_h2.pt`) on load; fails closed on any corruption or mismatch.
+- Zero hardcoded external paths; 100% self-contained inside `reme.twinwake.steno_v3.r5_d2`.
+- Bit-exact numerical parity with the sealed `pilot_d2/d2_scorer.py` reference.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+import threading
+from time import perf_counter
+from typing import Any
+
+import numpy as np
+
+from ...nextgen_v12 import _reranker_features as rf
+from ...nextgen_v12 import v12_bridge
+from ...nextgen_v12._p0b1_tracks import (
+    ENV_FIX4_LEX_GRAPH,
+    ENV_FRONTIER_ENABLED,
+    ENV_FRONTIER_RECENCY_K,
+    ENV_GA_ENABLED,
+    ENV_MV_SEG_BOOST,
+    ENV_MV_SIDECAR_PATH,
+    ENV_P0B1_ENABLED,
+    ENV_RC2_ENABLED,
+    adaptive_pool_size,
+    steno_35_mode_override,
+)
+from ...nextgen_v12.multipath_recall import MultiPathConfig
+from .features import (
+    CLIENT_K,
+    D2_WIDTH,
+    DELTA_SCHEMA,
+    MV13,
+    PAIR_VERSION,
+    PRIOR_SCHEMA,
+    RC1_EXTRA,
+    RC1_SCHEMA,
+    REAL_DIM,
+    REAL_TAG,
+    REGULAR,
+    ROUTE_NAMES,
+    Pool,
+    QueryFeatureCache,
+    bind_rc1,
+    hash_items,
+    project_rc2_result,
+    protect_latest_authorized_in_handoff,
+    require,
+    routes_matrix,
+    split_rc1_result,
+    strip_new,
+    verify_pool_pair,
+)
+from .models import (
+    _import_torch,
+    align_prior_to_r5,
+    assemble,
+    background_scores,
+    build_delta_head,
+    build_group_head,
+    build_positive_head,
+    build_rank_net,
+    build_residual_head,
+    capture,
+    pool_zscore,
+    projected_rc1,
+    sides,
+    top_cut,
+)
+from .weights import (
+    DELTA_SHA256,
+    FULL_SHA256,
+    PRIOR_SHA256,
+    resolve_weights_dir,
+    verify_weights_dir,
+)
+
+_BASELINE_341_OVERRIDE: dict[str, str] = {
+    ENV_GA_ENABLED: "0",
+    ENV_RC2_ENABLED: "0",
+    ENV_FRONTIER_ENABLED: "0",
+    ENV_P0B1_ENABLED: "0",
+    ENV_FIX4_LEX_GRAPH: "0",
+    ENV_MV_SEG_BOOST: "0",
+    ENV_MV_SIDECAR_PATH: "",
+}
+
+_RC2_CLEAN_OVERRIDE: dict[str, str] = {
+    ENV_RC2_ENABLED: "1",
+    ENV_FIX4_LEX_GRAPH: "",
+    ENV_FRONTIER_RECENCY_K: "2",
+    ENV_MV_SEG_BOOST: "0",
+    ENV_MV_SIDECAR_PATH: "",
+}
+
+_D2_CACHE_LOCK = threading.Lock()
+_D2_SCORER_CACHE: dict[Path, "D2H2Scorer"] = {}
+
+
+def _all_finite(module) -> bool:
+    torch, _nn = _import_torch()
+    return all(bool(torch.isfinite(t).all()) for t in module.state_dict().values())
+
+
+class D2H2Scorer:
+    """Pure-PyTorch 205-d R5 D2_H2 reranker with fail-closed SHA-256 weight verification."""
+
+    def __init__(self, weights_dir: str | Path | None = None) -> None:
+        torch, _nn = _import_torch()
+        self.weights_dir = resolve_weights_dir(weights_dir).resolve()
+        # Fail-closed SHA-256 verification of ALL 4 bundled .pt weights on load
+        self.weight_digests = verify_weights_dir(self.weights_dir)
+
+        # 1. Load prior.pt (RankNet + GroupHead + PositiveHead)
+        prior_rec = torch.load(self.weights_dir / "prior.pt", map_location="cpu", weights_only=True)
+        require(
+            prior_rec.get("schema") == PRIOR_SCHEMA
+            and tuple(prior_rec["features"]) == REGULAR
+            and prior_rec["edges"] == PAIR_VERSION
+            and prior_rec["real_tag"] == REAL_TAG,
+            "unsupported prior.pt checkpoint",
+        )
+        self.net = build_rank_net().eval()
+        self.group_head = build_group_head().eval()
+        self.relevance = build_positive_head().eval()
+        for mod, key in ((self.net, "backbone"), (self.group_head, "head"), (self.relevance, "positive")):
+            mod.load_state_dict(prior_rec[key], strict=True)
+            require(_all_finite(mod), f"nonfinite prior.pt parameters in {key}")
+        self.kind = str(prior_rec["kind"])
+        self.strength = float(prior_rec["strength"])
+        require(self.kind in ("positive", "protected", "sparse") and 0.0 < self.strength <= 3.0, "invalid calibration")
+
+        # 2. Load delta.pt (341-b1-delta-v1 DeltaHead)
+        delta_rec = torch.load(self.weights_dir / "delta.pt", map_location="cpu", weights_only=True)
+        require(
+            delta_rec["schema"] == DELTA_SCHEMA
+            and delta_rec["parent"] == PRIOR_SHA256
+            and tuple(delta_rec["routes"]) == ROUTE_NAMES
+            and bool(delta_rec["use_new_routes"]),
+            "wrong delta.pt contract",
+        )
+        self.delta_head = build_delta_head().eval()
+        self.delta_head.load_state_dict(delta_rec["state"], strict=True)
+        require(_all_finite(self.delta_head), "nonfinite delta.pt parameters")
+
+        # 3. Validate full.pt (RC1 full parent checkpoint integrity)
+        full_rec = torch.load(self.weights_dir / "full.pt", map_location="cpu", weights_only=True)
+        require(
+            full_rec["schema"] == RC1_SCHEMA
+            and full_rec["mode"] == "full"
+            and full_rec["parent"] == DELTA_SHA256
+            and tuple(full_rec["names"]) == RC1_EXTRA,
+            "wrong full.pt contract",
+        )
+        require(
+            all(bool(torch.isfinite(t).all()) for t in full_rec["state"].values()),
+            "nonfinite full.pt parameters",
+        )
+
+        # 4. Load d2_h2.pt (205-d residual head)
+        d2_rec = torch.load(self.weights_dir / "d2_h2.pt", map_location="cpu", weights_only=True)
+        self.variant = str(d2_rec["variant"])
+        self.amp = float(d2_rec["amp"])
+        self.prior_alpha = float(d2_rec.get("prior_alpha", 0.0))
+        self.width = int(d2_rec["width"])
+        require(
+            self.variant == "D2_H2"
+            and self.width == D2_WIDTH
+            and d2_rec.get("parent") == FULL_SHA256,
+            "wrong d2_h2.pt contract",
+        )
+        self.head = build_residual_head(self.width).eval()
+        self.head.load_state_dict(d2_rec["state"], strict=True)
+        require(_all_finite(self.head), "nonfinite d2_h2.pt parameters")
+
+        self.weight = self.weight_digests["d2_h2.pt"]
+        self.model_version = f"rc2-{self.variant}-{self.weight[:12]}"
+
+    def _extract_pool(
+        self,
+        pair: tuple[Any, Any],
+        evidence_map: Mapping[str, Any],
+        query: str,
+        q_vec: Any,
+        now: datetime,
+        wide: bool,
+        *,
+        cache: QueryFeatureCache | None = None,
+    ) -> tuple[Pool | None, np.ndarray | None, np.ndarray, np.ndarray]:
+        snapshot, result = pair
+        legacy = strip_new(result) if wide else result
+        rows = rf.build_reranker_candidates(legacy, None, legacy.elig_global_indices)
+        keys = [snapshot.tid_to_cid[int(c["tid"])] for c in rows]
+        require(
+            len(set(keys)) == len(keys) == len(result.candidates) <= 240 and all(k in evidence_map for k in keys),
+            "wrong pool",
+        )
+        if not keys:
+            return (
+                None,
+                np.empty((0, REAL_DIM), np.float32),
+                np.empty(0, np.float32),
+                np.empty((0, len(ROUTE_NAMES)), np.float32),
+            )
+        joint, _ = rf.extract_joint_pool_features(
+            query,
+            rows,
+            legacy.visible_idfs,
+            len(legacy.elig_global_indices),
+            feature_names=rf.FEATURE_NAMES_V3_FULL,
+        )
+        vecs = np.asarray(snapshot.mp_index.turn_vecs) if snapshot.has_dense_vecs else None
+        pool = Pool(rows, keys, vecs, joint)
+        prior, features = capture(self.net, self.group_head, pool, evidence_map, query, q_vec, now, cache=cache)
+        return (
+            pool,
+            None if features is None else features[0].numpy(),
+            prior[0].numpy(),
+            routes_matrix(result, rows, wide),
+        )
+
+    @staticmethod
+    def _build_dual_pools(
+        evidence_map: Mapping[str, Any],
+        query: str,
+        q_vec: Any,
+        now: datetime,
+    ) -> tuple[tuple[Any, Any], tuple[Any, Any]]:
+        """Thread-safely construct `(old_pool_341, new_pool_rc2)` using ContextVar mode overrides."""
+        with steno_35_mode_override(_BASELINE_341_OVERRIDE):
+            snap_old, eff_q_old, now_str_old, _ = v12_bridge._get_or_build_v12_snapshot(
+                evidence_map, now=now, q_vec=q_vec
+            )
+            mp_old = snap_old.mp_index.retrieve(
+                query, eff_q_old, now_str_old, cfg=MultiPathConfig.for_pool(120)
+            )
+        with steno_35_mode_override(_RC2_CLEAN_OVERRIDE):
+            snap_new, eff_q_new, now_str_new, _ = v12_bridge._get_or_build_v12_snapshot(
+                evidence_map, now=now, q_vec=q_vec
+            )
+            cap = adaptive_pool_size(len(evidence_map))
+            mp_new = snap_new.mp_index.retrieve(
+                query,
+                eff_q_new,
+                now_str_new,
+                cfg=MultiPathConfig.for_pool(cap),
+                intent_hints=(),
+                mv_seg_boost=False,
+            )
+        return (snap_old, mp_old), (snap_new, mp_new)
+
+    def score_evidence_map(
+        self,
+        *,
+        evidence_map: Mapping[str, Any],
+        query: str,
+        q_vec: Any,
+        now: datetime | None = None,
+        old_pool: tuple[Any, Any] | None = None,
+        new_pool: tuple[Any, Any] | None = None,
+        sidecar: Any = None,
+        top_k: int = CLIENT_K,
+        correction_protect: bool = True,
+        trace: dict[str, Any] | None = None,
+        preserve_last_id: str | None = None,
+    ) -> dict[str, float]:
+        torch, _nn = _import_torch()
+        with torch.inference_mode():
+            t0 = perf_counter()
+            require(correction_protect and 0 < top_k <= 120, "invalid correction")
+            require(sidecar is None, "no sidecar")
+            if not evidence_map or not isinstance(query, str) or not query.strip():
+                return {}
+            eff_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+            if old_pool is None or new_pool is None:
+                auto_old, auto_new = self._build_dual_pools(evidence_map, query, q_vec, eff_now)
+                if old_pool is None:
+                    old_pool = auto_old
+                if new_pool is None:
+                    new_pool = auto_new
+
+            snapshot, mp = new_pool
+            legacy, session = project_rc2_result(mp)
+            signature = verify_pool_pair(old_pool, new_pool, eff_now, evidence_map, q_vec, legacy)
+            extra_pool, extra = split_rc1_result(legacy)
+            rc_sig = bind_rc1(snapshot, legacy, extra)
+            if not mp.candidates:
+                if trace is not None:
+                    trace.update(
+                        pool_ids=[],
+                        raw=[],
+                        dense=True,
+                        emitted_count=0,
+                        mode=self.variant,
+                        arm=self.variant,
+                        model=self.model_version,
+                        rank_sha=signature,
+                        pool_sha=signature,
+                        sidecar_sha=rc_sig,
+                        mv_present=0,
+                        sidecar=False,
+                        inference_ms=(perf_counter() - t0) * 1e3,
+                    )
+                return {}
+
+            mv = np.zeros((len(session), len(MV13)), np.float32)
+            shared_cache = QueryFeatureCache(query)
+
+            def encode(pair: tuple[Any, Any], wide: bool):
+                pool, x, b, r = self._extract_pool(
+                    pair, evidence_map, query, q_vec, eff_now, wide, cache=shared_cache
+                )
+                require(pool is not None and x is not None, "no dense path")
+                f, p, side = [torch.from_numpy(v)[None] for v in (x, b, r)]
+                return pool, (f, background_scores(self.relevance, self.strength, self.kind, f, p), side)
+
+            current, rows = encode((snapshot, extra_pool), True)
+            original, values = encode(old_pool, False)
+            require(
+                current.ids == [snapshot.tid_to_cid[int(c.turn_id)] for c in mp.candidates],
+                "changed sequence",
+            )
+            old_map = {key: i for i, key in enumerate(original.ids)}
+            matching = torch.tensor([[old_map.get(k, -1) for k in current.ids]], dtype=torch.long)
+
+            seed_131, anchor = assemble(self.relevance, rows, values, matching)
+            reference = anchor + self.delta_head(seed_131)
+            extra_t = torch.from_numpy(extra)[None]
+            rc1_side = projected_rc1(extra_t, "full")
+            base_177 = torch.cat((seed_131, rc1_side), -1)
+
+            sess_t = torch.from_numpy(session)[None]
+            mv_t = torch.from_numpy(mv)[None]
+            valid = reference > -100.0
+            side12 = sides(sess_t, mv_t, valid, False)
+
+            # Build exact 16-d D2 query-relative provenance & prior alignment features
+            num12 = extra_t[..., :12].clone()
+            num12[..., 0] = -torch.log1p(num12[..., 0].clamp_min(0.0))
+            num12[..., 1] = -torch.log1p(num12[..., 1].clamp_min(0.0))
+            z14 = pool_zscore(torch.cat((num12, sess_t[..., :2]), dim=-1), valid)
+
+            x_raw = rows[0]  # (1, N, 78)
+            prior_aligned = align_prior_to_r5(x_raw[..., -6], reference, valid)
+            r5_minus_prior = ((reference - prior_aligned) * valid.float()).clamp(-4.0, 4.0).unsqueeze(-1)
+            old_member = (matching >= 0).float()
+            ortho_z = z14[..., [3, 6, 7, 8, 11, 13]].clamp_min(0.0).mean(dim=-1, keepdim=True)
+            novel_x_rc2 = (((old_member < 0.5).float() * valid.float()).unsqueeze(-1) * ortho_z).clamp(0.0, 4.0)
+
+            feats_205 = torch.cat((base_177, side12, z14, r5_minus_prior, novel_x_rc2), dim=-1)
+            if self.prior_alpha > 0.0:
+                base_anchor = torch.where(
+                    old_member > 0.5,
+                    (1.0 - self.prior_alpha) * reference + self.prior_alpha * prior_aligned,
+                    reference,
+                )
+            else:
+                base_anchor = reference
+
+            raw_t = base_anchor + self.amp * self.head(feats_205).squeeze(-1).tanh() * valid
+            raw = raw_t[0].numpy().astype(np.float64)
+            require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid score")
+            scores = top_cut(current, raw, top_k)
+            require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), 120), "scope")
+
+            if preserve_last_id is not None:
+                scores = protect_latest_authorized_in_handoff(
+                    scores,
+                    pool_ids=current.ids,
+                    raw_scores=raw,
+                    authorized_last_id=preserve_last_id,
+                    head_k=top_k,
+                )
+
+            if trace is not None:
+                trace.update(
+                    model=self.model_version,
+                    weight_sha=self.weight,
+                    mode=self.variant,
+                    arm=self.variant,
+                    pool_ids=list(current.ids),
+                    raw=raw.tolist(),
+                    dense=True,
+                    emitted_count=len(scores),
+                    ref_raw=reference[0].numpy().tolist(),
+                    sidecar=False,
+                    sidecar_sha=rc_sig,
+                    pool_sha=signature,
+                    rank_sha=hash_items((signature, raw.tolist())),
+                    mv_sha=None,
+                    mv_present=0,
+                    mv_finite=[0] * 5,
+                    inference_ms=(perf_counter() - t0) * 1000.0,
+                )
+            return scores
+
+
+def get_default_d2_h2_scorer(weights_dir: str | Path | None = None) -> D2H2Scorer:
+    """Return a process-wide cached `D2H2Scorer` for the bundled `r5_d2` weights."""
+    resolved = resolve_weights_dir(weights_dir).resolve()
+    with _D2_CACHE_LOCK:
+        scorer = _D2_SCORER_CACHE.get(resolved)
+        if scorer is None:
+            scorer = D2H2Scorer(resolved)
+            _D2_SCORER_CACHE[resolved] = scorer
+        return scorer
+
+
+def reset_d2_h2_scorer_cache() -> None:
+    """Clear the cached `D2H2Scorer` instances (useful for tests)."""
+    with _D2_CACHE_LOCK:
+        _D2_SCORER_CACHE.clear()

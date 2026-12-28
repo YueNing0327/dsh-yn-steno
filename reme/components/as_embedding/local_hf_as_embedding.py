@@ -9,6 +9,7 @@ L2-normalized, exact exam query instruction prefix).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import threading
@@ -16,6 +17,61 @@ from typing import Any
 
 from .base_as_embedding import BaseAsEmbedding
 from ...core.registry import R
+
+ENV_EMBED_CPU_BF16 = "STENO_EMBED_CPU_BF16"
+_TRUTHY = frozenset({"1", "true", "on", "yes"})
+
+
+def _is_cpu_bf16_supported(torch_mod: Any) -> bool:
+    """Detect native CPU bfloat16 acceleration cleanly with safe fallback to False."""
+    if not hasattr(torch_mod, "bfloat16"):
+        return False
+    try:
+        ops_mkldnn = getattr(getattr(torch_mod, "ops", None), "mkldnn", None)
+        fn = getattr(ops_mkldnn, "_is_mkldnn_bf16_supported", None)
+        if callable(fn):
+            return bool(fn())
+    except Exception:
+        pass
+    try:
+        cpu_backend = getattr(getattr(torch_mod, "backends", None), "cpu", None)
+        get_cap = getattr(cpu_backend, "get_cpu_capability", None)
+        if callable(get_cap):
+            cap = str(get_cap() or "").upper()
+            if any(tag in cap for tag in ("BF16", "AMX", "AVX512", "SVE", "NEON")):
+                return True
+            return False
+    except Exception:
+        pass
+    try:
+        t = torch_mod.zeros((2, 2), dtype=torch_mod.bfloat16)
+        _ = t @ t
+        return True
+    except Exception:
+        return False
+
+
+def _select_inference_dtype(
+    torch_mod: Any,
+    device: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Any:
+    """Select inference dtype: CUDA bf16 if supported, or CPU bf16 when STENO_EMBED_CPU_BF16=1 and supported."""
+    dev = str(device or "cpu").strip().lower()
+    if dev.startswith("cuda"):
+        try:
+            if bool(torch_mod.cuda.is_bf16_supported()):
+                return torch_mod.bfloat16
+        except Exception:
+            pass
+        return torch_mod.float32
+    if dev.startswith("cpu"):
+        src = os.environ if env is None else env
+        raw = str(src.get(ENV_EMBED_CPU_BF16, "1")).strip().lower()
+        if raw in _TRUTHY and _is_cpu_bf16_supported(torch_mod):
+            return torch_mod.bfloat16
+    return torch_mod.float32
 
 _DEFAULT_LOCAL_MODEL = "YueNing0327/steno-qwen3-embedding-0.6b-v2-mrl"
 _DEFAULT_LOCAL_SUBDIR = "steno-qwen3-embedding-0.6b-v2-mrl"
@@ -190,7 +246,7 @@ class LocalHFAsEmbedding(BaseAsEmbedding):
             local_only = bool(self.kwargs.get("local_files_only", False))
             model_id, cache_dir = self._resolve_model_source(local_only=local_only)
             device = str(self.kwargs.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
-            dtype = torch.bfloat16 if (device.startswith("cuda") and torch.cuda.is_bf16_supported()) else torch.float32
+            dtype = _select_inference_dtype(torch, device)
 
             tokenizer = AutoTokenizer.from_pretrained(
                 model_id,

@@ -73,11 +73,18 @@ class FieldedBM25FClean:
         len_a = [0.0] * self.n_docs
         df_counter: Counter[str] = Counter()
 
+        from ._p0b1_tracks import is_fix4_lex_graph_enabled
+
+        use_dual_asst = is_fix4_lex_graph_enabled()
         for idx, t in enumerate(turns):
             user = _safe_str(t.get("user"))
             u_toks = tokenize_lexical(user)
             h_toks = _extract_head_tokens(t)
-            assistant = _safe_str(t.get("assistant"))[:asst_char_cap]
+            a_raw = _safe_str(t.get("assistant"))
+            if use_dual_asst and len(a_raw) > asst_char_cap + 100:
+                assistant = a_raw[:asst_char_cap] + "\n" + a_raw[-600:]
+            else:
+                assistant = a_raw[:asst_char_cap]
             a_toks = tokenize_lexical(assistant)
             flat_fields.append((user, assistant))
 
@@ -264,17 +271,28 @@ class EntityPassageGraph2HopClean:
         turn_sessions: Sequence[str],
         turn_vecs: Any = None,
         *,
-        max_df_ratio: float = 0.08,
+        max_df_ratio: float | None = None,
         max_df_abs: int = 55,
-        degree_gamma: float = 0.7,
+        degree_gamma: float | None = None,
         passage_norm_beta: float = 0.5,
     ) -> None:
         self.n_docs = len(turns)
         self.turn_sessions = list(turn_sessions)
-        self.degree_gamma = float(degree_gamma)
+
+        from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_p0b1_enabled
+
+        fix4_on = is_fix4_lex_graph_enabled()
+        eff_ratio = (0.25 if fix4_on else 0.08) if max_df_ratio is None else float(max_df_ratio)
+        eff_gamma = (0.85 if fix4_on else 0.7) if degree_gamma is None else float(degree_gamma)
+        self.degree_gamma = eff_gamma
         self.passage_norm_beta = float(passage_norm_beta)
 
-        max_df = min(max_df_abs, max(4, int(max_df_ratio * self.n_docs)))
+        if fix4_on and self.n_docs >= 200:
+            raw_max_df = max(max_df_abs, int(eff_ratio * self.n_docs))
+            max_df = min(250, raw_max_df) if is_p0b1_enabled() else raw_max_df
+        else:
+            max_df = min(max_df_abs, max(4, int(eff_ratio * self.n_docs)))
+        self.max_df = max_df
         raw_e2p: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
         for idx, t in enumerate(turns):
@@ -1071,8 +1089,12 @@ class SessionBroadTrackClean:
         max_candidates: int = 16,
         entropy_threshold: float = 0.88,
         exclude_indices: set[int] | None = None,
+        top1_share_threshold: float | None = None,
+        min_sessions_for_share: int = 6,
     ) -> tuple[list[int], dict[int, float], bool, float, set[int]]:
         """Retrieve session-broad summary candidates and independent session hit set."""
+        self._last_top1_share = 0.0
+        self._last_crowded_monopoly = False
         if self.n_sessions == 0 or not elig_indices:
             return [], {}, False, 0.0, set()
 
@@ -1141,14 +1163,29 @@ class SessionBroadTrackClean:
             ent = -sum((c / tot) * math.log(c / tot) for c in cnts.values() if c > 0)
             max_ent = math.log(min(len(top30), len(active_sess_ids)))
             norm_entropy = ent / max_ent if max_ent > 1e-9 else 0.0
+            top1_share = max(cnts.values()) / tot
         else:
             norm_entropy = 0.0
+            top1_share = 1.0 if top30 else 0.0
 
         has_broad_cue = has_broad_summary_cue(q_str)
         if _has_explicit_negated_cue(q_str, BROAD_SUMMARY_RE):
+            self._last_top1_share = 0.0
+            self._last_crowded_monopoly = False
             return [], sess_score_by_turn, False, norm_entropy, set()
 
-        triggered = has_broad_cue or (norm_entropy >= entropy_threshold)
+        from ._p0b1_tracks import is_p0b1_enabled
+
+        eff_top1_th = (
+            (0.50 if is_p0b1_enabled() else 1.01)
+            if top1_share_threshold is None
+            else float(top1_share_threshold)
+        )
+        crowded_monopoly = (len(active_sess_ids) >= min_sessions_for_share) and (top1_share > eff_top1_th)
+        self._last_top1_share = top1_share
+        self._last_crowded_monopoly = crowded_monopoly
+
+        triggered = has_broad_cue or (norm_entropy >= entropy_threshold) or crowded_monopoly
         if not triggered:
             return [], sess_score_by_turn, False, norm_entropy, set()
 

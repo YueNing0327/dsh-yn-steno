@@ -9,6 +9,7 @@ Clean separation of concerns:
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,8 +24,26 @@ from reme.twinwake.nextgen_v12.joint_reranker import (
     build_reranker_candidates,
     extract_joint_pool_features,
 )
+from reme.twinwake.nextgen_v12._p0b1_tracks import (
+    ENV_DOWNSTREAM_V2,
+    ENV_GA_ENABLED,
+    ENV_R5_D2_ENABLED,
+    adaptive_pool_size,
+    is_downstream_v2_enabled,
+    is_ga_enabled,
+    is_p0b1_enabled,
+    is_r5_d2_enabled,
+)
 from reme.twinwake.nextgen_v12.multipath_recall import MultiPathConfig, MultiPathRecallIndex
 from reme.twinwake.nextgen_v12 import v12_bridge
+from .r5_d2.features import (
+    EMBED_DIM as R5_D2_EMBED_DIM,
+    latest_authorized_evidence_id,
+    protect_latest_authorized_in_handoff,
+)
+from .r5_d2.weights import is_r5_d2_available
+
+_LOG = logging.getLogger(__name__)
 
 _WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DEFAULT_R4_PROD_PATH = _WEIGHTS_DIR / "reranker_tree_v12_r4_strict_negmono_prod.json"
@@ -54,6 +73,35 @@ def get_default_r4_scorer(model_path: str | Path | None = None) -> "DebiasedV12S
             scorer = DebiasedV12Scorer(resolved)
             _SCORER_CACHE[resolved] = scorer
         return scorer
+
+
+def get_default_d2_h2_scorer(weights_dir: str | Path | None = None):
+    """Return a process-wide cached pure-PyTorch `D2H2Scorer` (lazy torch import)."""
+    from .r5_d2.scorer import get_default_d2_h2_scorer as _get_d2
+
+    return _get_d2(weights_dir)
+
+
+def _can_use_r5_d2(evidence_map: Mapping[str, Any], q_vec: Any) -> bool:
+    """Return True iff torch+weights are available and query/evidence carry valid 1024-d dense vectors."""
+    if not is_r5_d2_available() or q_vec is None:
+        return False
+    try:
+        arr = np.asarray(q_vec, dtype=np.float64)
+        if arr.ndim != 1 or arr.shape[0] != R5_D2_EMBED_DIM or not bool(np.all(np.isfinite(arr))):
+            return False
+    except Exception:
+        return False
+    for ev in evidence_map.values():
+        emb = getattr(getattr(ev, "chunk", None), "embedding", None)
+        if emb is None:
+            return False
+        try:
+            if len(emb) != R5_D2_EMBED_DIM:
+                return False
+        except TypeError:
+            return False
+    return True
 
 
 @dataclass
@@ -145,9 +193,15 @@ class DebiasedV12Scorer:
             turns = None
             turn_vecs = None
 
-        cfg_120 = MultiPathConfig.for_pool(120)
+        n_vis = (
+            idx_obj.count_eligible(now_str)
+            if hasattr(idx_obj, "count_eligible")
+            else len(getattr(idx_obj, "_raw_turns", ()))
+        )
+        pool_sz = adaptive_pool_size(n_vis) if is_p0b1_enabled() else 120
+        cfg_eff = MultiPathConfig.for_pool(pool_sz)
         q_list = np.asarray(q_vec, dtype=np.float64).tolist() if q_vec is not None else None
-        mp_res = idx_obj.retrieve(query, q_list, now_str, cfg=cfg_120)
+        mp_res = idx_obj.retrieve(query, q_list, now_str, cfg=cfg_eff)
         cands = build_reranker_candidates(mp_res, turns, mp_res.elig_global_indices)
         if not cands:
             return {}
@@ -168,17 +222,29 @@ class DebiasedV12Scorer:
             correction_protect=correction_protect,
         )
 
-        # Encode exact rank order cleanly so L2 preserves top-K order deterministically without double-dedup distortion
+        # Encode exact rank order cleanly so L2 preserves top-K order deterministically without double-dedup distortion.
+        # Cap emitted tail to top-120 R4 candidates so adaptive @180/@240 pool widening never dilutes balanced_refill r4_ids.
         out: dict[str, float] = {}
         top_set: set[int] = set()
         for rank, tid in enumerate(deduped_tids):
             tid_i = int(tid)
             top_set.add(tid_i)
             out[f"{id_prefix}{tid_i}"] = 100.0 - rank * 0.1
-        for i, c in enumerate(cands):
-            tid_i = int(c["tid"])
-            if tid_i not in top_set:
-                out[f"{id_prefix}{tid_i}"] = float(raw_scores[i])
+        tail_limit = max(0, 120 - len(top_set))
+        if len(cands) <= 120:
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    out[f"{id_prefix}{tid_i}"] = float(raw_scores[i])
+        elif tail_limit > 0:
+            tail_pairs = [
+                (float(raw_scores[i]), int(c["tid"]))
+                for i, c in enumerate(cands)
+                if int(c["tid"]) not in top_set
+            ]
+            tail_pairs.sort(key=lambda kv: (-kv[0], kv[1]))
+            for sc_v, tid_i in tail_pairs[:tail_limit]:
+                out[f"{id_prefix}{tid_i}"] = sc_v
         return out
 
     def score_evidence_map(
@@ -190,23 +256,78 @@ class DebiasedV12Scorer:
         now: datetime | None = None,
         top_k: int = 12,
         correction_protect: bool = True,
+        use_r5_d2: bool | None = None,
+        cutoff_turn: int | None = None,
+        allowed_paths: Sequence[str] | None = None,
+        revoked_ids: Sequence[str] | set[str] | None = None,
+        live_auth_checker: Any = None,
     ) -> dict[str, float]:
-        """Score a ReMe visible `Evidence` mapping directly, returning `{chunk_id: r4_score}`.
+        """Score a ReMe visible `Evidence` mapping directly, returning `{chunk_id: score}`.
 
-        Reuses `v12_bridge._get_or_build_v12_snapshot` for strict UTC anchoring of undated `.md`
-        notes, safe dense-vector alignment (falling back cleanly to lexical/graph/temporal when
-        embeddings are absent), and process-wide snapshot LRU caching.
+        When L0 restrictions (`revoked_ids`, `live_auth_checker`, `allowed_paths`, `cutoff_turn`)
+        are supplied, filters `evidence_map` strictly via L0 BEFORE adaptive pool sizing or scoring.
+        When `STENO_35_R5_D2_ENABLED=1` or `STENO_35_GA_ENABLED=1` (or `use_r5_d2=True`),
+        dispatches to the bundled pure-PyTorch `D2_H2` (205-d) reranker when PyTorch and
+        1024-d dense embeddings are available, gracefully falling back to R4 GBDT otherwise.
         """
         if not evidence_map or not isinstance(query, str) or not query.strip():
             return {}
         eff_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        eff_evidence_map = evidence_map
+        if (
+            cutoff_turn is not None
+            or allowed_paths is not None
+            or revoked_ids
+            or live_auth_checker is not None
+        ):
+            from .reme_adapter import filter_authorized_evidence_map
+
+            eff_evidence_map = filter_authorized_evidence_map(
+                evidence_map,
+                query=query,
+                now=eff_now,
+                cutoff_turn=cutoff_turn,
+                allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids,
+                live_auth_checker=live_auth_checker,
+            )
+            if not eff_evidence_map:
+                return {}
+
+        want_d2 = is_r5_d2_enabled() if use_r5_d2 is None else bool(use_r5_d2)
+        if want_d2 and _can_use_r5_d2(eff_evidence_map, q_vec):
+            try:
+                d2_scorer = get_default_d2_h2_scorer()
+                last_id = (
+                    latest_authorized_evidence_id(eff_evidence_map)
+                    if is_downstream_v2_enabled()
+                    else None
+                )
+                return d2_scorer.score_evidence_map(
+                    evidence_map=eff_evidence_map,
+                    query=query,
+                    q_vec=q_vec,
+                    now=eff_now,
+                    top_k=top_k,
+                    correction_protect=correction_protect,
+                    preserve_last_id=last_id,
+                )
+            except Exception as exc:
+                _LOG.warning("R5 D2_H2 scoring unavailable (%s); falling back to R4 GBDT.", exc)
+
         snapshot, eff_q_vec, now_str, _cache_hit = v12_bridge._get_or_build_v12_snapshot(
-            evidence_map,
+            eff_evidence_map,
             now=eff_now,
             q_vec=q_vec,
         )
-        cfg_120 = MultiPathConfig.for_pool(120)
-        mp_res = snapshot.mp_index.retrieve(query, eff_q_vec, now_str, cfg=cfg_120)
+        n_vis = (
+            snapshot.mp_index.count_eligible(now_str)
+            if hasattr(snapshot.mp_index, "count_eligible")
+            else len(eff_evidence_map)
+        )
+        pool_sz = adaptive_pool_size(n_vis) if is_p0b1_enabled() else 120
+        cfg_eff = MultiPathConfig.for_pool(pool_sz)
+        mp_res = snapshot.mp_index.retrieve(query, eff_q_vec, now_str, cfg=cfg_eff)
         cands = build_reranker_candidates(mp_res, None, mp_res.elig_global_indices)
         if not cands:
             return {}
@@ -236,10 +357,23 @@ class DebiasedV12Scorer:
             if cid is not None:
                 top_set.add(tid_i)
                 out[cid] = 100.0 - rank * 0.1
-        for i, c in enumerate(cands):
-            tid_i = int(c["tid"])
-            if tid_i not in top_set:
-                cid = snapshot.tid_to_cid.get(tid_i)
-                if cid is not None:
-                    out[cid] = float(raw_scores[i])
+        tail_limit = max(0, 120 - len(top_set))
+        if len(cands) <= 120:
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    cid = snapshot.tid_to_cid.get(tid_i)
+                    if cid is not None:
+                        out[cid] = float(raw_scores[i])
+        elif tail_limit > 0:
+            tail_pairs = []
+            for i, c in enumerate(cands):
+                tid_i = int(c["tid"])
+                if tid_i not in top_set:
+                    cid = snapshot.tid_to_cid.get(tid_i)
+                    if cid is not None:
+                        tail_pairs.append((float(raw_scores[i]), tid_i, cid))
+            tail_pairs.sort(key=lambda kv: (-kv[0], kv[1]))
+            for sc_v, _tid_i, cid in tail_pairs[:tail_limit]:
+                out[cid] = sc_v
         return out

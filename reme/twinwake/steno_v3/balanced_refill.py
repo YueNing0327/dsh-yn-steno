@@ -13,10 +13,12 @@ from math import isfinite
 import os
 from typing import Literal, Mapping
 
+from ..nextgen_v12._p0b1_tracks import is_downstream_v2_enabled
 from ..rb_v10_distill_bala.bala_packer import render_kept_spans, verify_substring_fidelity
 from . import l1_channels, l3_arbiter, l4_renderer
 from .contracts import (
     TOTAL_BUDGET,
+    AdjudicationPlan,
     AuthorizedRecord,
     AuthorizedView,
     ChannelKind,
@@ -281,6 +283,7 @@ class _Transaction:
         selected = {key: proposal.kept_indices for key, proposal in observations.items()}
         count = 0
         ckpt_16: RenderReceipt | None = None
+        ckpt_16_selected: dict[str, tuple[int, ...]] | None = None
         for _, rank, index in offers:
             if not self.room:
                 break
@@ -302,15 +305,21 @@ class _Transaction:
             count += 1
             if count == _PARTIAL_MAX:
                 ckpt_16 = result
+                ckpt_16_selected = dict(selected)
         if (
             _p2_monotone_enabled()
             and ckpt_16 is not None
+            and ckpt_16_selected is not None
             and _PARTIAL_MAX < count < len(offers)
             and target_s3_count(count, len(offers)) == _PARTIAL_MAX
         ):
             self.current = ckpt_16
+            selected = ckpt_16_selected
             count = _PARTIAL_MAX
         self.sentence_tokens = self.current.final_tokens - self.compacted_tokens
+        self._restored_selected: dict[str, set[int]] = {
+            k: set(v) for k, v in selected.items()
+        }
         return count
 
     def append(self, offers: list[_Dialogue], pairs: list[tuple[EvidenceItem, EvidenceItem]]) -> int:
@@ -350,7 +359,128 @@ class _Transaction:
             raise ValueError("Live commit drift")
         return checked
 
-    def settle(self, restored: int, offered: int, added: int) -> RenderReceipt:
+    def restore_residual_density(
+        self,
+        offers: list[tuple[float, int, int]],
+        observations: Mapping[str, CompressionObservation],
+    ) -> int:
+        """Strictly monotonic post-S2 residual sentence restoration (3.5.0 downstream_v2).
+
+        Runs AFTER `append()` so dialogue refill is never starved, removes the `offers > 512`
+        cliff, and reinvests remaining `compact()` + slack room in rank-weighted density order
+        using 2 speculative batch commits followed by up to 4 fine-grained single-sentence fills.
+        """
+        if not offers or self.room < 4:
+            return 0
+        selected: dict[str, set[int]] = {}
+        prev_selected = getattr(self, "_restored_selected", None)
+        for item in self.current.plan.p1_primary:
+            prop = observations.get(item.item_id)
+            if prop is not None and item.item_id in self.current.plan.text_overrides:
+                if prev_selected and item.item_id in prev_selected:
+                    selected[item.item_id] = set(prev_selected[item.item_id])
+                else:
+                    selected[item.item_id] = set(prop.kept_indices)
+        if not selected:
+            return 0
+
+        ranked_offers: list[tuple[tuple[float, int, int], int, int, int]] = []
+        for neg_sc, rank, idx in offers:
+            item = self.current.plan.p1_primary[rank]
+            key = item.item_id
+            if key not in selected or idx in selected[key]:
+                continue
+            prop = observations[key]
+            sc = max(0.05, -neg_sc)
+            st_tok = max(1, count_tokens(prop.spans[idx].text))
+            density = (sc + 0.25 / (1.0 + rank / 4.0)) / (max(4, st_tok) ** 0.65)
+            ranked_offers.append(((-density, rank, idx), rank, idx, st_tok))
+        ranked_offers.sort(key=lambda x: x[0])
+
+        pre_tok = self.current.final_tokens
+        restored = 0
+        picked_set: set[tuple[int, int]] = set()
+
+        # Up to 2 speculative batch commits (minimizes L4 render trials while filling >95% of slack)
+        for safety_margin in (6, 2):
+            if self.room < 6:
+                break
+            est_room = self.room
+            batch_picks: dict[str, list[int]] = {}
+            batch_pairs: list[tuple[int, int]] = []
+            used_est = 0
+            for _prio, rank, idx, st_tok in ranked_offers:
+                if (rank, idx) in picked_set:
+                    continue
+                if st_tok + 1 <= est_room - used_est - safety_margin:
+                    key = self.current.plan.p1_primary[rank].item_id
+                    batch_picks.setdefault(key, []).append(idx)
+                    batch_pairs.append((rank, idx))
+                    used_est += st_tok
+                    if est_room - used_est < 6:
+                        break
+            if not batch_picks:
+                continue
+            plan = self.current.plan
+            overrides = plan.text_overrides
+            updated: dict[str, str] | DisplayOverrides = dict(overrides)
+            repl_map: dict[str, str] = {}
+            for item in plan.p1_primary:
+                k = item.item_id
+                if k in batch_picks:
+                    new_idx = tuple(sorted(selected[k] | set(batch_picks[k])))
+                    updated[k] = _fold(item, observations[k], new_idx)
+                    repl_map[k] = _format_item_block(item, updated)
+            if isinstance(overrides, DisplayOverrides):
+                updated = DisplayOverrides(updated, overrides.compact_ids, overrides.ts_overrides)
+            result = self.trial(replace(plan, text_overrides=updated))
+            if (
+                result is not None
+                and result.text.count("【作答契约】") == 1
+                and only_replacements(self.current, result, repl_map)
+            ):
+                self.current = result
+                for k, idxs in batch_picks.items():
+                    selected[k].update(idxs)
+                    restored += len(idxs)
+                picked_set.update(batch_pairs)
+            else:
+                break
+
+        # Fine-grained top-up (bounded to at most 4 consecutive misses for low latency)
+        consecutive_skip = 0
+        for _prio, rank, idx, st_tok in ranked_offers:
+            if self.room < 4 or consecutive_skip >= 4:
+                break
+            if (rank, idx) in picked_set or st_tok > self.room + 6:
+                continue
+            plan = self.current.plan
+            item = plan.p1_primary[rank]
+            key = item.item_id
+            new_idx = tuple(sorted(selected[key] | {idx}))
+            overrides = plan.text_overrides
+            updated = {**overrides, key: _fold(item, observations[key], new_idx)}
+            if isinstance(overrides, DisplayOverrides):
+                updated = DisplayOverrides(updated, overrides.compact_ids, overrides.ts_overrides)
+            result = self.trial(replace(plan, text_overrides=updated))
+            if (
+                result is None
+                or result.text.count("【作答契约】") != 1
+                or not only_replacements(self.current, result, {key: _format_item_block(item, updated)})
+            ):
+                consecutive_skip += 1
+                continue
+            self.current = result
+            selected[key].add(idx)
+            picked_set.add((rank, idx))
+            restored += 1
+            consecutive_skip = 0
+
+        self.sentence_tokens += self.current.final_tokens - pre_tok
+        self._restored_selected = selected
+        return restored
+
+    def settle(self, restored: int, offered: int, added: int, *, bypass_s3_cliff: bool = False) -> RenderReceipt:
         # The gate evaluates the finished transaction. Rollback is a fresh
         # authorization of the base, never a second draw on compact_room.
         if not restored and not added:
@@ -358,7 +488,7 @@ class _Transaction:
         result = self.recheck(self.current)
         if not result.commit_ok or result.commit_reject_reason:
             return result
-        if not approve_sentences(restored, offered):
+        if not bypass_s3_cliff and not approve_sentences(restored, offered):
             return self.recheck(self.base)
 
         # Charge original room first. A shorter run of ellipses can refund
@@ -418,6 +548,13 @@ def refill(
             sentences or any(not packed.blocked(offer.item, base.plan) for offer in dialogues)
         ):
             transaction.compact(old)
+        if is_downstream_v2_enabled() and len(sentences) > _PARTIAL_DENOM * _PARTIAL_MAX:
+            # Cliff regime (offers > 512): native `restore` would be rolled back to 0 by
+            # `approve_sentences`. Preserve S2 dialogue refill first, then monotonically
+            # reinvest residual slack in rank-weighted sentence density order.
+            added = transaction.append(dialogues, pairs)
+            restored = transaction.restore_residual_density(sentences, observations)
+            return transaction.settle(restored, len(sentences), added, bypass_s3_cliff=True)
         restored = transaction.restore(sentences, observations)
         added = transaction.append(dialogues, pairs)
         return transaction.settle(restored, len(sentences), added)
@@ -430,3 +567,95 @@ def refill(
             return root not in roots and checker is not None and checker(root, path, version)
 
         return _render(replace(view, live_auth_checker=allowed), base, base.plan)
+
+
+def _drop_from_overrides(overrides: Mapping[str, str], victim_id: str) -> Mapping[str, str]:
+    new_dict = {k: v for k, v in overrides.items() if k != victim_id}
+    if isinstance(overrides, DisplayOverrides):
+        new_compact = overrides.compact_ids - {victim_id}
+        new_ts = {k: v for k, v in overrides.ts_overrides.items() if k != victim_id}
+        return DisplayOverrides(new_dict, new_compact, new_ts)
+    return new_dict
+
+
+def apply_s1_v2_post_refill(
+    view: AuthorizedView,
+    rec: RenderReceipt,
+    adj: AdjudicationPlan,
+) -> RenderReceipt:
+    """S1_v2 fail-safe post-balanced_refill floor for the latest L0-authorized turn (`last-1`).
+
+    Runs strictly AFTER `balanced_refill.refill` (so `balanced_refill`'s frontier `cutoff`
+    is never perturbed by `last-1`) and BEFORE `rc1_postpack.apply_rc1_postpack`.
+    Never evicts Top-`max_primary` (dedup18) or multi-query `_mq_head_tier` items; fails closed.
+    """
+    if not rec.commit_ok or rec.commit_reject_reason or not rec.text:
+        return rec
+    last_item = adj.ranking_notes.get("_s1_v2_last_item") if isinstance(adj.ranking_notes, Mapping) else None
+    if last_item is None or len(adj.primary_items) <= view.profile.max_primary:
+        return rec
+
+    plan = rec.plan
+    all_packed = (
+        *plan.p1_primary,
+        *plan.p1_anchored,
+        *plan.p2_verbatim,
+        *plan.p2_events,
+        *plan.p2_broad,
+        *plan.p3_neighbors,
+        *plan.p3_recent,
+    )
+    if any(it.span.root_id == last_item.span.root_id for it in all_packed):
+        return rec
+
+    budget = int(view.profile.total_budget)
+
+    def _try_commit(
+        cand_p1: tuple[EvidenceItem, ...],
+        cand_ovr: Mapping[str, str],
+        cand_drop: dict[str, str],
+    ) -> RenderReceipt | None:
+        draft = replace(plan, p1_primary=cand_p1, text_overrides=cand_ovr, dropped_reasons=cand_drop)
+        out = l4_renderer.commit_and_render(
+            view,
+            draft,
+            l1_counts=rec.trace.l1_channel_counts,
+            l2_primary_ids=rec.trace.l2_primary_ids,
+            l2_dropped=rec.trace.l2_dropped,
+            elapsed_ms=rec.trace.elapsed_ms,
+        )
+        contract_ok = (not view.profile.include_contract) or (out.text.count("【作答契约】") == 1)
+        if out.commit_ok and not out.commit_reject_reason and out.final_tokens <= budget and contract_ok:
+            return out
+        return None
+
+    cand_p1 = list(plan.p1_primary)
+    cand_ovr: Mapping[str, str] = plan.text_overrides
+    cand_drop = dict(plan.dropped_reasons)
+    cand_drop.pop(last_item.item_id, None)
+
+    # Attempt 0: append into spare post-refill slack (0 evictions)
+    out0 = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+    if out0 is not None:
+        return out0
+
+    # Attempt 1..3: swap lowest-rank UNPROTECTED tail items (strictly index >= max_primary & not _mq_head_tier)
+    min_protected = int(view.profile.max_primary)
+    evicted = 0
+    while evicted < 3 and len(cand_p1) > min_protected:
+        victim_idx = None
+        for idx in range(len(cand_p1) - 1, min_protected - 1, -1):
+            if not cand_p1[idx].metadata.get("_mq_head_tier"):
+                victim_idx = idx
+                break
+        if victim_idx is None:
+            break
+        victim = cand_p1.pop(victim_idx)
+        cand_ovr = _drop_from_overrides(cand_ovr, victim.item_id)
+        cand_drop[victim.item_id] = "s1_recency_floor_evicted"
+        evicted += 1
+        out_k = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+        if out_k is not None:
+            return out_k
+
+    return rec

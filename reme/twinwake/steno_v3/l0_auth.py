@@ -9,11 +9,16 @@ Enforces:
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import blake2b
+import json
+import os
+from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Iterable, Sequence
 from uuid import uuid4
+
+import yaml
 
 try:
     import numpy as _np  # type: ignore
@@ -73,6 +78,8 @@ def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if isinstance(value, (int, float)):
         # Epoch ms or seconds
         try:
@@ -141,7 +148,14 @@ def build_authorized_view(
 
     for idx, rec in enumerate(raw_records):
         rid = _clean_nonempty_str(rec.get("id") or rec.get("record_id") or rec.get("source_id")) or f"rec_{idx}"
-        if rid in revoked_set or rec.get("revoked") is True or rec.get("_REVOKED") is True:
+        rec_extra = rec.get("extra") if isinstance(rec.get("extra"), Mapping) else {}
+        status_val = _clean_nonempty_str(rec.get("status") or rec_extra.get("status"))
+        if (
+            rid in revoked_set
+            or rec.get("revoked") is True
+            or rec.get("_REVOKED") is True
+            or (status_val is not None and status_val.lower() == "revoked")
+        ):
             rejected[rid] = "revoked"
             continue
         if rec.get("secret") is True or rec.get("_SECRET") is True:
@@ -291,3 +305,272 @@ def verify_commit_authorization(
         if not ok:
             failed.append(item.item_id)
     return (len(failed) == 0), tuple(failed)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight direct_memory/policy.json & Markdown frontmatter gate (F3 / F4)
+# ---------------------------------------------------------------------------
+
+class DirectPolicySnapshot:
+    """Immutable snapshot of workspace metadata/direct_memory/policy.json."""
+
+    __slots__ = (
+        "revoked_sessions",
+        "revoked_msg_ids",
+        "revoked_turn_keys",
+        "revoked_record_ids",
+    )
+
+    def __init__(
+        self,
+        *,
+        revoked_sessions: Iterable[str] = (),
+        revoked_msg_ids: Iterable[str] = (),
+        revoked_turn_keys: Iterable[str] = (),
+        revoked_record_ids: Iterable[str] = (),
+    ) -> None:
+        self.revoked_sessions = frozenset(str(x).strip() for x in revoked_sessions if str(x).strip())
+        self.revoked_msg_ids = frozenset(str(x).strip() for x in revoked_msg_ids if str(x).strip())
+        self.revoked_turn_keys = frozenset(str(x).strip() for x in revoked_turn_keys if str(x).strip())
+        self.revoked_record_ids = frozenset(str(x).strip() for x in revoked_record_ids if str(x).strip())
+
+    def is_empty(self) -> bool:
+        return not (
+            self.revoked_sessions
+            or self.revoked_msg_ids
+            or self.revoked_turn_keys
+            or self.revoked_record_ids
+        )
+
+    def revoked_id_tokens(self) -> frozenset[str]:
+        return self.revoked_record_ids | self.revoked_turn_keys
+
+    def matches_metadata(self, meta: Mapping[str, Any] | None) -> bool:
+        if not isinstance(meta, Mapping) or self.is_empty():
+            return False
+        rid = _clean_nonempty_str(meta.get("record_id"))
+        if rid and rid in self.revoked_record_ids:
+            return True
+        sid = _clean_nonempty_str(meta.get("session_id") or meta.get("session"))
+        if sid and sid in self.revoked_sessions:
+            return True
+        src = meta.get("src")
+        if isinstance(src, (list, tuple)):
+            for item in src:
+                if not isinstance(item, Mapping):
+                    continue
+                p_sid = _clean_nonempty_str(item.get("session_id"))
+                p_mid = _clean_nonempty_str(item.get("msg_id"))
+                if p_sid and p_sid in self.revoked_sessions:
+                    return True
+                if p_mid and p_mid in self.revoked_msg_ids:
+                    return True
+                if p_sid and p_mid and f"{p_sid}:{p_mid}" in self.revoked_turn_keys:
+                    return True
+        return False
+
+
+_DIRECT_POLICY_CACHE: dict[str, tuple[int, int, DirectPolicySnapshot | None]] = {}
+_FRONTMATTER_CACHE: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+_FRONTMATTER_CACHE_LIMIT = 4096
+_FRONTMATTER_HEAD_BYTES = 16384
+
+
+def load_direct_policy(
+    workspace_dir: str | Path | None,
+    *,
+    metadata_dir: str = "metadata",
+) -> DirectPolicySnapshot | None:
+    """Load workspace direct_memory/policy.json with mtime+size caching.
+
+    Returns None with minimal overhead (single stat) when policy.json does not exist
+    or contains no revocations.
+    """
+    if not workspace_dir:
+        return None
+    policy_path = Path(workspace_dir) / metadata_dir / "direct_memory" / "policy.json"
+    key = str(policy_path)
+    try:
+        st = os.stat(policy_path)
+    except OSError:
+        _DIRECT_POLICY_CACHE.pop(key, None)
+        return None
+    cached = _DIRECT_POLICY_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        raw = json.loads(policy_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, Mapping):
+        snap = None
+    else:
+        snap = DirectPolicySnapshot(
+            revoked_sessions=raw.get("revoked_sessions") or () if isinstance(raw.get("revoked_sessions"), list) else (),
+            revoked_msg_ids=raw.get("revoked_msg_ids") or () if isinstance(raw.get("revoked_msg_ids"), list) else (),
+            revoked_turn_keys=raw.get("revoked_turn_keys") or () if isinstance(raw.get("revoked_turn_keys"), list) else (),
+            revoked_record_ids=raw.get("revoked_record_ids") or () if isinstance(raw.get("revoked_record_ids"), list) else (),
+        )
+        if snap.is_empty():
+            snap = None
+    _DIRECT_POLICY_CACHE[key] = (st.st_mtime_ns, st.st_size, snap)
+    return snap
+
+
+def extract_markdown_frontmatter_fast(content: str) -> dict[str, Any] | None:
+    """Extract YAML frontmatter dict from Markdown text without full-body parsing."""
+    if not content:
+        return None
+    if content.startswith("\ufeff"):
+        content = content[1:]
+    if content.startswith("---\n"):
+        start = 4
+    elif content.startswith("---\r\n"):
+        start = 5
+    else:
+        return None
+    end_idx = -1
+    pos = start
+    length = len(content)
+    while pos < length:
+        nl = content.find("\n", pos)
+        line = content[pos:] if nl == -1 else content[pos:nl]
+        if line.rstrip("\r") in ("---", "..."):
+            end_idx = pos
+            break
+        if nl == -1:
+            break
+        pos = nl + 1
+    if end_idx == -1:
+        return None
+    block = content[start:end_idx]
+    if not block.strip():
+        return None
+    try:
+        parsed = yaml.safe_load(block)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_markdown_frontmatter_cached(abs_path: Path) -> dict[str, Any] | None:
+    key = str(abs_path)
+    try:
+        st = os.stat(abs_path)
+    except OSError:
+        _FRONTMATTER_CACHE.pop(key, None)
+        return None
+    cached = _FRONTMATTER_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        with abs_path.open("rb") as fh:
+            head = fh.read(_FRONTMATTER_HEAD_BYTES)
+        meta = extract_markdown_frontmatter_fast(head.decode("utf-8", errors="replace"))
+    except OSError:
+        return None
+    if len(_FRONTMATTER_CACHE) >= _FRONTMATTER_CACHE_LIMIT:
+        _FRONTMATTER_CACHE.clear()
+    _FRONTMATTER_CACHE[key] = (st.st_mtime_ns, st.st_size, meta)
+    return meta
+
+
+def _parse_gate_time(value: Any, *, now_local_tz) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=now_local_tz)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=now_local_tz)
+    return parse_iso_timestamp(value, strict=True)
+
+
+def check_markdown_memory_gate(
+    content: str,
+    *,
+    now: datetime | None = None,
+    policy: DirectPolicySnapshot | None = None,
+) -> tuple[bool, str | None]:
+    """Return (allowed, rejection_code) for agent-facing reads of a Markdown memory file."""
+    meta = extract_markdown_frontmatter_fast(content)
+    if not meta:
+        return True, None
+    status_val = _clean_nonempty_str(meta.get("status"))
+    if (
+        meta.get("revoked") is True
+        or meta.get("_REVOKED") is True
+        or (status_val is not None and status_val.lower() == "revoked")
+    ):
+        return False, "memory_revoked"
+    if meta.get("secret") is True or meta.get("_SECRET") is True:
+        return False, "memory_restricted"
+    if policy is not None and policy.matches_metadata(meta):
+        return False, "memory_revoked"
+
+    now_dt = now if now is not None else datetime.now(tz=timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    local_tz = now_dt.astimezone().tzinfo or timezone.utc
+    for field in ("timestamp", "time", "spoken_at", "known_at"):
+        raw = meta.get(field)
+        if raw is None:
+            continue
+        dt = _parse_gate_time(raw, now_local_tz=local_tz)
+        if dt is not None and dt > now_dt:
+            return False, "future_memory"
+    return True, None
+
+
+def build_direct_policy_live_checker(
+    workspace_dir: str | Path | None,
+    *,
+    metadata_dir: str = "metadata",
+) -> tuple[frozenset[str], LiveAuthChecker | None]:
+    """Build an optional live_auth_checker backed by workspace direct_memory/policy.json.
+
+    Returns (frozenset(), None) when no active policy exists (zero overhead).
+    """
+    policy = load_direct_policy(workspace_dir, metadata_dir=metadata_dir)
+    if policy is None:
+        return frozenset(), None
+    ws_root = Path(workspace_dir).resolve()  # type: ignore[arg-type]
+    revoked_tokens = policy.revoked_id_tokens()
+
+    def _checker(root_id: str, path: str, _source_version: str) -> bool:
+        rid = str(root_id or "").strip()
+        if rid and rid in revoked_tokens:
+            return False
+        norm = normalize_path(path)
+        if not norm:
+            return True
+        low = norm.lower()
+        if low.endswith(".jsonl") and "/dialog/" in low:
+            stem = Path(norm).stem
+            if stem in policy.revoked_sessions:
+                return False
+            return True
+        if not (low.endswith(".md") or low.endswith(".markdown")):
+            return True
+        candidate = Path(norm)
+        target = candidate if candidate.is_absolute() else (ws_root / candidate)
+        try:
+            resolved = target.resolve()
+            if not resolved.is_relative_to(ws_root):
+                return True
+        except OSError:
+            return True
+        meta = _read_markdown_frontmatter_cached(resolved)
+        if not meta:
+            return True
+        status_val = _clean_nonempty_str(meta.get("status"))
+        if (
+            meta.get("revoked") is True
+            or meta.get("_REVOKED") is True
+            or (status_val is not None and status_val.lower() == "revoked")
+        ):
+            return False
+        if policy.matches_metadata(meta):
+            return False
+        return True
+
+    return revoked_tokens, _checker

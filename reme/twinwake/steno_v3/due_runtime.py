@@ -44,7 +44,12 @@ def _local_stamp(timestamp: str | None, path: str, zone: tzinfo | None, daily_di
     return datetime.combine(day, time.min, tzinfo=zone) if day else None
 
 
-def _row(rec: AuthorizedRecord, now: datetime, daily_dir: str):
+def _row(
+    rec: AuthorizedRecord,
+    now: datetime,
+    daily_dir: str,
+    parent_turns: frozenset[tuple[str, int]] | set[tuple[str, int]] = frozenset(),
+):
     if rec.is_daily_index or rec.extra.get("_uncertain_timestamp"):
         return None
     timestamp = None if rec.extra.get("_path_date") else rec.timestamp
@@ -57,10 +62,24 @@ def _row(rec: AuthorizedRecord, now: datetime, daily_dir: str):
     stamp = _local_stamp(timestamp, rec.path, now.tzinfo, daily_dir)
     if stamp is None or stamp > now or stamp.year in (1, 9999):
         return None
+    raw_sturn = rec.extra.get("source_turn")
+    source_turn = int(raw_sturn) if isinstance(raw_sturn, int) and not isinstance(raw_sturn, bool) else None
+    invalidation_only = bool(
+        parent_turns
+        and rec.extra.get("_note_body")
+        and not rec.user_text
+        and source_turn is not None
+        and (rec.session_id or "", source_turn) in parent_turns
+    )
     return dict(
         id=rec.record_id,
+        path=rec.path,
+        session_id=rec.session_id,
         timestamp=stamp.isoformat(),
-        turn=rec.turn or rec.start_line,
+        turn=rec.turn,
+        start_line=rec.start_line,
+        source_turn=source_turn,
+        invalidation_only=invalidation_only,
         date_only=not timestamp,
         user=rec.user_text,
         assistant=rec.assistant_text,
@@ -127,8 +146,10 @@ class DueSnapshotCache:
                     r.timestamp,
                     r.known_at,
                     r.path,
+                    r.session_id,
                     r.turn,
                     r.start_line,
+                    r.extra.get("source_turn"),
                     r.extra.get("_uncertain_timestamp"),
                     r.extra.get("_path_date"),
                     r.extra.get("_note_body"),
@@ -141,7 +162,16 @@ class DueSnapshotCache:
         )
         with self._lock:
             if self._key != key:
-                rows = [row for rec in view.records if (row := _row(rec, now, daily_dir)) is not None]
+                parent_turns = {
+                    (rec.session_id or "", rec.turn)
+                    for rec in view.records
+                    if rec.user_text and not rec.extra.get("_note_body") and rec.turn is not None
+                }
+                rows = [
+                    row
+                    for rec in view.records
+                    if (row := _row(rec, now, daily_dir, parent_turns)) is not None
+                ]
                 index = DueTimeIndex()
                 index.ingest_records(rows, parser=self._parser)
                 self._index = index
@@ -167,14 +197,8 @@ class DueRequest:
         index = self.cache.get(view, self.now, self.daily_dir)
         # Clockwork must respect the same snapshot even if no positive due hits remain.
         self.invalidated_ids = index.invalidated_ids
-        ranked, clues = apply_due_time_boost(index, query, self.now, scores or {})
-        for rid in list(clues):
-            if statuses.get(rid) in ("cancelled", "superseded"):
-                del clues[rid]
-                if scores and rid in scores:
-                    ranked[rid] = scores[rid]
-                else:
-                    ranked.pop(rid, None)
+        excluded = frozenset(rid for rid, st in (statuses or {}).items() if st in ("cancelled", "superseded"))
+        ranked, clues = apply_due_time_boost(index, query, self.now, scores or {}, exclude_ids=excluded)
         if not clues:
             return view, scores
         self.hits = set(clues)

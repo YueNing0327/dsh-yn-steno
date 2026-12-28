@@ -247,6 +247,16 @@ _RESCHEDULE_CUE_RE = re.compile(
     r"\breschedul(?:ed|e)\b|\bmoved\s+to\b|\bpostponed\s+to\b|\bpushed\s+back\s+to\b|\bchanged\s+to\b)",
     re.I,
 )
+_EXPLICIT_REMIND_RE = re.compile(
+    r"(?:提醒我|记得提醒|别忘了|别忘|提醒一下|帮我记|闹钟|倒计时|定时|"
+    r"\bremind(?:\s+me)?\b|\bdon't\s+forget\b)",
+    re.I,
+)
+_EXPLICIT_RESCHED_TIME_RE = re.compile(
+    r"(?:改期|改到|推迟到|延后到|提前到|挪到|"
+    r"\breschedul(?:ed|e)\b|\bmoved\s+to\b|\bpostponed\s+to\b|\bpushed\s+back\s+to\b)",
+    re.I,
+)
 _STRICT_SCHED_RE = re.compile(
     r"(?:提醒我|记得提醒|别忘了|预约|约了|约好|定在|定于|安排在|改期|改到|推迟到|延后到|提前到|"
     r"截止|到期|期限|最后一天|截稿|交稿|交付|提交|汇报|验收|答辩|评审|上线|发布|签约|开标|"
@@ -690,6 +700,9 @@ class DueEntry:
     due_iso: str
     topic_tokens: tuple[str, ...] = ()
     confidence: float = 0.8
+    source_turn: int | None = None
+    turn: int | None = None
+    session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -698,6 +711,11 @@ class _Invalidation:
     epoch: float
     tokens: frozenset[str]
     dates: frozenset[str]
+    allow_implicit: bool = True
+
+
+def _norm_path_key(raw: str) -> str:
+    return raw.strip().replace("\\", "/").lstrip("./")
 
 
 @dataclass(frozen=True)
@@ -749,18 +767,27 @@ class DueRowParser:
         if rec_dt is None or not 1 < rec_dt.year < 9998:
             return None, None
         date_only = date_only or (isinstance(raw_time, str) and len(raw_time.strip()) == 10)
-        is_cancel = op in ("cancel", "delete", "retract", "done", "complete") or bool(
-            _CANCEL_CUE_RE.search(primary_txt)
-        )
-        is_resched = op in ("reschedule", "update", "replace") or bool(_RESCHEDULE_CUE_RE.search(primary_txt))
+        op_cancel = op in ("cancel", "delete", "retract", "done", "complete")
+        op_resched = op in ("reschedule", "update", "replace")
+        sents_inv = [s.strip() for s in _SENT_SPLIT_RE.split(primary_txt) if s.strip()]
+        cue_sents = [s for s in sents_inv if _CANCEL_CUE_RE.search(s) or _RESCHEDULE_CUE_RE.search(s)]
+        text_cancel = any(_CANCEL_CUE_RE.search(s) for s in cue_sents)
+        text_resched = any(_RESCHEDULE_CUE_RE.search(s) for s in cue_sents)
+        is_cancel = op_cancel or text_cancel
+        is_resched = op_resched or text_resched
         change = None
         if is_cancel or is_resched or has_targets:
-            # Full-text dates only affect invalidation. Commitment dates are sentence-local.
+            # Explicit target edits without cancel/reschedule cues only invalidate their explicit
+            # target (never implicit bag-of-words). Text-triggered invalidations scope tokens/dates
+            # to the cue sentence(s) so long multi-sentence turns do not kill unrelated reminders.
+            allow_implicit = bool(is_cancel or is_resched)
+            inv_txt = primary_txt if (op_cancel or op_resched) else (" ".join(cue_sents) if cue_sents else "")
             change = _Invalidation(
                 "cancelled" if is_cancel else "superseded",
                 rec_dt.timestamp(),
-                frozenset(_extract_content_tokens(primary_txt)),
-                frozenset(d.isoformat() for d in _resolve_dates_extended(primary_txt, rec_dt)),
+                frozenset(_extract_content_tokens(inv_txt)) if allow_implicit else frozenset(),
+                frozenset(d.isoformat() for d in _resolve_dates_extended(inv_txt, rec_dt)) if allow_implicit else frozenset(),
+                allow_implicit=allow_implicit,
             )
             if is_cancel and not is_resched:
                 return change, None
@@ -824,10 +851,19 @@ class DueRowParser:
                             break
 
                 # 2. Try date-level commitment (up to 400 days ahead)
+                # Assistant utterances must not produce low-confidence (0.68 / 0.75) day reminders.
+                if role == "assistant" and not (has_strict and has_spec_date):
+                    continue
                 if _TENTATIVE_HEDGE_RE.search(s) and not strict_cue:
                     continue
-                # Casual "明天/周末" without a specific date requires a strict scheduling cue.
-                if not has_strict and (not has_spec_date or not _PROSPECTIVE_COMMITMENT_RE.search(s)):
+                explicit_remind = bool(_EXPLICIT_REMIND_RE.search(s))
+                explicit_resched_time = bool(_EXPLICIT_RESCHED_TIME_RE.search(s))
+                if not has_spec_date:
+                    # Casual "明天/周X/周末" without a specific calendar date requires a strict cue
+                    # AND an explicit reminder verb, time-reschedule, or standalone day-only note.
+                    if not has_strict or not (explicit_remind or explicit_resched_time or op_resched or date_only):
+                        continue
+                elif not has_strict and not _PROSPECTIVE_COMMITMENT_RE.search(s):
                     continue
                 cand_dates = _resolve_dates_extended(s, rec_dt)
                 if cand_dates:
@@ -878,9 +914,12 @@ class DueTimeIndex:
         self._day_rids: list[str] = []
         self._invalidated_ids: frozenset[str] = frozenset()
         self._sorted_dirty: bool = False
-        # Inverted map: topic_token / due_date_iso -> set[record_id] for topic-based invalidation
+        # Inverted map: topic_token / due_date_iso / normalized path / parent turn / alias -> set[record_id]
         self._topic_to_rids: dict[str, set[str]] = defaultdict(set)
         self._date_to_rids: dict[str, set[str]] = defaultdict(set)
+        self._path_to_rids: dict[str, set[str]] = defaultdict(set)
+        self._turn_to_rids: dict[tuple[str, int], set[str]] = defaultdict(set)
+        self._alias_to_rids: dict[str, set[str]] = defaultdict(set)
 
     def _rebuild_sorted_arrays(self) -> None:
         min_pairs: list[tuple[float, str]] = []
@@ -914,18 +953,38 @@ class DueTimeIndex:
         self,
         change: _Invalidation,
         explicit_targets: Sequence[str],
+        *,
+        cur_rid: str = "",
     ) -> int:
         """Synchronously invalidate prior active DueEntry items superseded/cancelled by a new record."""
         max_prev_ver = 0
-        # 1. Explicit supersedes_ids / five4_target
+        # 1. Explicit supersedes_ids / five4_target (match record_id, alias, and normalized path)
         for tgt in explicit_targets:
-            e = self._entries_by_rid.get(tgt)
-            if e is not None and e.status == "active":
-                e.status = change.status
-                max_prev_ver = max(max_prev_ver, e.version)
-                self._sorted_dirty = True
+            matched_rids: list[str] = []
+            tgt_s = str(tgt)
+            if tgt_s in self._entries_by_rid:
+                matched_rids.append(tgt_s)
+            if tgt_s in self._alias_to_rids:
+                for rid in self._alias_to_rids[tgt_s]:
+                    if rid not in matched_rids:
+                        matched_rids.append(rid)
+            norm_tgt = _norm_path_key(tgt_s)
+            if norm_tgt and norm_tgt in self._path_to_rids:
+                for rid in self._path_to_rids[norm_tgt]:
+                    if rid not in matched_rids:
+                        matched_rids.append(rid)
+            for rid in matched_rids:
+                if rid == cur_rid:
+                    continue
+                e = self._entries_by_rid.get(rid)
+                if e is not None and e.status == "active":
+                    e.status = change.status
+                    max_prev_ver = max(max_prev_ver, e.version)
+                    self._sorted_dirty = True
 
-        # 2. Implicit topic/date match via inverted lookup
+        # 2. Implicit topic/date match via inverted lookup (only for cancel/reschedule cues)
+        if not change.allow_implicit:
+            return max_prev_ver
         toks = change.tokens
         cand_rids: set[str] = set()
         for t in toks:
@@ -934,6 +993,8 @@ class DueTimeIndex:
             cand_rids.update(self._date_to_rids.get(d, ()))
 
         for rid in cand_rids:
+            if rid == cur_rid:
+                continue
             e = self._entries_by_rid.get(rid)
             if e is None or e.status != "active":
                 continue
@@ -954,15 +1015,50 @@ class DueTimeIndex:
         if not rid or rec.get("revoked") or rec.get("_REVOKED") or rec.get("authorized") is False:
             return None
         change, candidate, targets = (parser or DueRowParser()).prepare(rec)
-        prev_ver = self._invalidate_matching(change, targets) if change is not None else 0
+
+        raw_sturn = rec.get("source_turn")
+        source_turn = int(raw_sturn) if isinstance(raw_sturn, int) and not isinstance(raw_sturn, bool) else None
+        raw_turn = rec.get("turn")
+        turn_int = int(raw_turn) if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) else None
+        sess_raw = rec.get("session_id") or rec.get("session")
+        session_id = str(sess_raw).strip() if isinstance(sess_raw, str) and sess_raw.strip() else None
+        norm_p = _norm_path_key(str(rec.get("path") or ""))
+
+        if rec.get("invalidation_only"):
+            # Derived note whose parent dialogue turn is already in this authorized view:
+            # only propagate genuine cancellations (never let non-cancelling edit/add notes
+            # supersede the parent turn's active DueEntry without a replacement).
+            if change is not None and change.status == "cancelled":
+                self._invalidate_matching(change, targets, cur_rid=rid)
+            if source_turn is not None:
+                parent_rids = self._turn_to_rids.get((session_id or "", source_turn))
+                if parent_rids:
+                    self._alias_to_rids[rid].update(parent_rids)
+                    if norm_p:
+                        self._path_to_rids[norm_p].update(parent_rids)
+            return None
+
+        prev_ver = self._invalidate_matching(change, targets, cur_rid=rid) if change is not None else 0
 
         if candidate is None:
             return None
-        entry = DueEntry(**vars(candidate), record_id=rid, version=prev_ver + 1, status="active")
+        entry = DueEntry(
+            **vars(candidate),
+            record_id=rid,
+            version=prev_ver + 1,
+            status="active",
+            source_turn=source_turn,
+            turn=turn_int,
+            session_id=session_id,
+        )
         self._entries_by_rid[rid] = entry
         for t in entry.topic_tokens:
             self._topic_to_rids[t].add(rid)
         self._date_to_rids[entry.due_date_iso].add(rid)
+        if norm_p:
+            self._path_to_rids[norm_p].add(rid)
+        if source_turn is None and turn_int is not None:
+            self._turn_to_rids[(session_id or "", turn_int)].add(rid)
         self._sorted_dirty = True
         return entry
 
@@ -970,7 +1066,11 @@ class DueTimeIndex:
         """Ingest one already-authorized prefix, in chronological order."""
         ordered = sorted(
             records,
-            key=lambda r: (str(r.get("timestamp") or r.get("time") or ""), int(r.get("turn") or r.get("tid") or 0)),
+            key=lambda r: (
+                str(r.get("timestamp") or r.get("time") or ""),
+                int(r.get("turn") or r.get("tid") or r.get("start_line") or 0),
+                1 if r.get("invalidation_only") else 0,
+            ),
         )
         parser = parser or DueRowParser()
         for rec in ordered:
@@ -986,6 +1086,7 @@ class DueTimeIndex:
         intraday_future_min: int = 30,
         top_k: int = 3,
         revoked_ids: set[str] | frozenset[str] = frozenset(),
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
         include_conflict_dates: bool = True,
     ) -> list[tuple[DueEntry, str]]:
         """O(log N) range query returning at most Top-3 active due entries + formatted clue string."""
@@ -996,6 +1097,7 @@ class DueTimeIndex:
         suppress_due = bool(_EMOTIONAL_DISTRESS_RE.search(query_text or ""))
         hits: list[tuple[float, DueEntry, str]] = []
         seen_rids: set[str] = set()
+        blocked_ids = revoked_ids | exclude_ids if exclude_ids else revoked_ids
 
         # 1. O(log N) Intraday minute-level range query: [now - 15m, now + 30m]
         if self._min_ts and not suppress_due:
@@ -1005,7 +1107,7 @@ class DueTimeIndex:
             i_hi = bisect_right(self._min_ts, hi_ep)
             for idx in range(i_lo, i_hi):
                 rid = self._min_rids[idx]
-                if rid in revoked_ids or rid in seen_rids:
+                if rid in blocked_ids or rid in seen_rids:
                     continue
                 e = self._entries_by_rid[rid]
                 if e.status != "active" or e.rec_ts_epoch > now_epoch:
@@ -1027,7 +1129,7 @@ class DueTimeIndex:
             i_hi = bisect_right(self._day_ts, today_end)
             for idx in range(i_lo, i_hi):
                 rid = self._day_rids[idx]
-                if rid in revoked_ids or rid in seen_rids:
+                if rid in blocked_ids or rid in seen_rids:
                     continue
                 e = self._entries_by_rid[rid]
                 if e.status != "active" or e.rec_ts_epoch > now_epoch:
@@ -1048,7 +1150,7 @@ class DueTimeIndex:
                 i_hi = bisect_right(self._day_ts, q_hi)
                 for idx in range(i_lo, i_hi):
                     rid = self._day_rids[idx]
-                    if rid in revoked_ids or rid in seen_rids:
+                    if rid in blocked_ids or rid in seen_rids:
                         continue
                     e = self._entries_by_rid[rid]
                     if e.status != "active" or e.rec_ts_epoch > now_epoch:
@@ -1058,8 +1160,36 @@ class DueTimeIndex:
                         hits.append((1.2 + e.confidence, e, clue))
                         seen_rids.add(rid)
 
-        hits.sort(key=lambda x: (-x[0], -x[1].rec_ts_epoch, x[1].record_id))
-        return [(e, clue) for _, e, clue in hits[: max(1, top_k)]]
+        hits.sort(
+            key=lambda x: (-x[0], -x[1].rec_ts_epoch, 0 if x[1].source_turn is None else 1, x[1].record_id)
+        )
+        limit = max(1, top_k)
+        out: list[tuple[DueEntry, str]] = []
+        # Deduplicate derived notes (explicit source_turn) against their parent turn in the same
+        # session or duplicate notes from the same source_turn, without collapsing distinct
+        # independent records that merely share a default turn number.
+        seen_parent_keys: set[tuple[str, int, str]] = set()
+        seen_derived_keys: set[tuple[str, int, str]] = set()
+        for _, e, clue in hits:
+            sess_key = e.session_id or ""
+            is_derived = e.source_turn is not None
+            eff_turn = e.source_turn if is_derived else e.turn
+            tk = (sess_key, eff_turn, e.due_date_iso) if eff_turn is not None else None
+            if tk is not None:
+                if is_derived:
+                    if tk in seen_parent_keys or tk in seen_derived_keys:
+                        continue
+                elif tk in seen_derived_keys:
+                    continue
+            out.append((e, clue))
+            if tk is not None:
+                if is_derived:
+                    seen_derived_keys.add(tk)
+                else:
+                    seen_parent_keys.add(tk)
+            if len(out) >= limit:
+                break
+        return out
 
 
 def apply_due_time_boost(
@@ -1067,6 +1197,8 @@ def apply_due_time_boost(
     query: str,
     now: datetime | str | None,
     scores: Mapping[str, float],
+    *,
+    exclude_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Add up to three due records to the primary query's scores and date clues.
 
@@ -1079,7 +1211,7 @@ def apply_due_time_boost(
     if clock is None or not 1 < clock.year < 9998:
         return ranked, clues
     peak = max(ranked.values(), default=1.0)
-    for rank, (entry, clue) in enumerate(index.query(clock, query_text=query, top_k=3)):
+    for rank, (entry, clue) in enumerate(index.query(clock, query_text=query, top_k=3, exclude_ids=exclude_ids)):
         rid = entry.record_id
         ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
         clues[rid] = clue

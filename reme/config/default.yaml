@@ -805,7 +805,7 @@ jobs:
 
   load:
     backend: base
-    description: "Load a complete text file for the local editor without agent-output truncation."
+    description: "Load a complete text file (enforces memory revocation and future-time gates)."
     parameters:
       type: object
       properties:
@@ -817,6 +817,23 @@ jobs:
     steps:
       - backend: load_step
         max_bytes: 5242880
+        enforce_memory_gate: true
+
+  editor_load:
+    backend: base
+    description: "Load a complete text file for the local human editor/panel (unrestricted owner view)."
+    parameters:
+      type: object
+      properties:
+        path:
+          type: string
+          description: "workspace-relative path"
+      required:
+        - path
+    steps:
+      - backend: load_step
+        max_bytes: 5242880
+        enforce_memory_gate: false
 
   read_image:
     backend: base

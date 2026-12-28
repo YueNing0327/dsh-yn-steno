@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Any, Iterable, Sequence
 
 from .contracts import LiveAuthChecker, PipelineProfile, RenderReceipt
-from .l0_auth import parse_iso_timestamp
+from .l0_auth import build_authorized_view, parse_iso_timestamp
 from .pipeline import StenoV3Pipeline
 from .due_runtime import DueRequest
 
@@ -106,6 +106,54 @@ def describe_fusion_strategy(primary_weight: float, primary_top_k_floor: int) ->
     }
 
 
+def filter_authorized_evidence_map(
+    evidence_map: Mapping[str, Any],
+    *,
+    query: str,
+    now: datetime | str | None = None,
+    cutoff_turn: int | None = None,
+    domain: str = "default",
+    auth_version: str = "v1",
+    allowed_paths: Iterable[str] | None = None,
+    revoked_ids: Iterable[str] | None = None,
+    live_auth_checker: LiveAuthChecker | None = None,
+    calendar_zone: tzinfo | None = None,
+) -> dict[str, Any]:
+    """Filter `evidence_map` strictly through L0 authorization/clock/revocation/live-check BEFORE reranking.
+
+    Ensures revoked, future, out-of-domain, or live-denied sources can NEVER affect candidate pool width
+    (`adaptive_pool_size`), snapshot statistics, or reranker scoring.
+    """
+    if not evidence_map:
+        return {}
+    eff_zone = calendar_zone
+    if eff_zone is None:
+        clock = parse_iso_timestamp(now)
+        eff_zone = clock.tzinfo if (clock is not None and clock.tzinfo is not None) else timezone.utc
+    records = evidence_map_to_records(evidence_map, calendar_zone=eff_zone)
+    view = build_authorized_view(
+        query=query or "",
+        raw_records=records,
+        now=now,
+        cutoff_turn=cutoff_turn,
+        domain=domain,
+        auth_version=auth_version,
+        allowed_paths=allowed_paths,
+        revoked_ids=revoked_ids,
+        live_auth_checker=live_auth_checker,
+    )
+    admitted_ids = {rec.record_id for rec in view.records}
+    if not admitted_ids:
+        return {}
+    out: dict[str, Any] = {}
+    for eid, ev in evidence_map.items():
+        source = getattr(ev, "source", None)
+        rec_id = str(source.get("source_id") or eid) if isinstance(source, Mapping) else str(eid)
+        if rec_id in admitted_ids:
+            out[eid] = ev
+    return out
+
+
 def score_evidence_with_r4(
     *,
     evidence_map: Mapping[str, Any],
@@ -114,11 +162,20 @@ def score_evidence_with_r4(
     now: datetime | None = None,
     top_k: int = 12,
     env: Mapping[str, str] | None = None,
+    cutoff_turn: int | None = None,
+    domain: str = "default",
+    auth_version: str = "v1",
+    allowed_paths: Iterable[str] | None = None,
+    revoked_ids: Iterable[str] | None = None,
+    live_auth_checker: LiveAuthChecker | None = None,
+    calendar_zone: tzinfo | None = None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Score visible `Evidence` map with bundled R4 GBDT reranker if enabled.
+    """Score L0-authorized `Evidence` map with bundled R5 D2_H2 (when opted in) or R4 GBDT reranker.
 
+    Always applies L0 authorization/clock/revocation/live-auth filtering BEFORE pool sizing and scoring
+    so excluded sources can never perturb adaptive pool widths or normalization statistics.
     Returns `(scores_by_chunk_id, r4_meta)` where `r4_meta` has keys:
-    `r4_reranker_active`, `r4_model_version`, `r4_scored_count`.
+    `r4_reranker_active`, `r4_model_version`, `r4_scored_count` (and `r5_d2_active` when D2_H2 runs).
     """
     if not is_steno_v3_r4_enabled(env):
         return {}, {
@@ -126,7 +183,14 @@ def score_evidence_with_r4(
             "r4_model_version": "disabled",
             "r4_scored_count": 0,
         }
-    from .debiased_reranker import get_default_r4_scorer
+    from .debiased_reranker import (
+        _can_use_r5_d2,
+        get_default_d2_h2_scorer,
+        get_default_r4_scorer,
+        is_downstream_v2_enabled,
+        is_r5_d2_enabled,
+        latest_authorized_evidence_id,
+    )
 
     if not evidence_map or not isinstance(query, str) or not query.strip():
         scorer = get_default_r4_scorer()
@@ -135,14 +199,62 @@ def score_evidence_with_r4(
             "r4_model_version": scorer.model_version,
             "r4_scored_count": 0,
         }
+
+    eff_evidence_map = filter_authorized_evidence_map(
+        evidence_map,
+        query=query,
+        now=now,
+        cutoff_turn=cutoff_turn,
+        domain=domain,
+        auth_version=auth_version,
+        allowed_paths=allowed_paths,
+        revoked_ids=revoked_ids,
+        live_auth_checker=live_auth_checker,
+        calendar_zone=calendar_zone,
+    )
+    if not eff_evidence_map:
+        scorer = get_default_r4_scorer()
+        return {}, {
+            "r4_reranker_active": False,
+            "r4_model_version": scorer.model_version,
+            "r4_scored_count": 0,
+        }
+
+    if is_r5_d2_enabled(env) and _can_use_r5_d2(eff_evidence_map, q_vec):
+        try:
+            d2_scorer = get_default_d2_h2_scorer()
+            last_id = (
+                latest_authorized_evidence_id(eff_evidence_map)
+                if is_downstream_v2_enabled(env)
+                else None
+            )
+            scores = d2_scorer.score_evidence_map(
+                evidence_map=eff_evidence_map,
+                query=query,
+                q_vec=q_vec,
+                now=now,
+                top_k=top_k,
+                correction_protect=True,
+                preserve_last_id=last_id,
+            )
+            return scores, {
+                "r4_reranker_active": bool(scores),
+                "r4_model_version": d2_scorer.model_version,
+                "r4_scored_count": len(scores),
+                "r5_d2_active": True,
+            }
+        except Exception:
+            pass
+
     scorer = get_default_r4_scorer()
     scores = scorer.score_evidence_map(
-        evidence_map=evidence_map,
+        evidence_map=eff_evidence_map,
         query=query,
         q_vec=q_vec,
         now=now,
         top_k=top_k,
         correction_protect=True,
+        use_r5_d2=False,
     )
     return scores, {
         "r4_reranker_active": bool(scores),
@@ -372,6 +484,10 @@ def evidence_map_to_records(
         for flag in ("revoked", "_REVOKED", "secret", "_SECRET"):
             if meta.get(flag) is True or source.get(flag) is True:
                 rec[flag] = True
+        status_val = _first_present(meta, source, "status")
+        if status_val is not None:
+            rec["status"] = status_val
+            extra["status"] = status_val
         if not _FIVE4_KEYS.isdisjoint(meta) or not _FIVE4_KEYS.isdisjoint(source):
             for key, aliases in _FIVE4_FIELDS.items():
                 value = _first_present(meta, source, key, *aliases)

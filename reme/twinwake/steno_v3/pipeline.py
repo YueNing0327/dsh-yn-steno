@@ -12,6 +12,7 @@ from time import perf_counter
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
+from ..nextgen_v12._p0b1_tracks import is_downstream_v2_enabled
 from .contracts import (
     AuthorizedView,
     BudgetLedger,
@@ -95,6 +96,7 @@ def _fuse_dialogue_channels(
     max_primary: int,
     primary_weight: float = 1.0,
     primary_top_k_floor: int = 0,
+    downstream_v2: bool | None = None,
 ) -> tuple[list[EvidenceItem], dict[str, float] | None]:
     """Merge multi-query L1 dialogue pools with scale-invariant RRF + optional primary anchoring.
 
@@ -102,7 +104,16 @@ def _fuse_dialogue_channels(
     - Equal RRF (Standard / Arm 00 / Arm 01): primary_weight=1.0, primary_top_k_floor=0
     - Asymmetric Primary Anchoring (Arm 10 / Arm 11): primary_weight=2.0, primary_top_k_floor=6
     - Weighted RRF without seat locking (Arm 20): primary_weight=1.5, primary_top_k_floor=0
+
+    When `downstream_v2` is active (S2a):
+    1. Only externally scored items participate in RRF voting when `eff_ext` is present
+       (prevents unranked L1 filler items from accumulating multi-query RRF mass).
+    2. Per-query reranker `dedup18` head items (`rank < max_primary`) receive `HEAD_TIER_BONUS`
+       and `_mq_head_tier=True` metadata for two-tier AdaGReS protection in L2.
     """
+    use_s2a = is_downstream_v2_enabled() if downstream_v2 is None else bool(downstream_v2)
+    head_tier_bonus = 0.10
+
     eff_primary_weight = (
         float(primary_weight)
         if isinstance(primary_weight, (int, float))
@@ -115,6 +126,7 @@ def _fuse_dialogue_channels(
 
     merged_by_key: dict[str, EvidenceItem] = {}
     rank_entries: dict[str, list[tuple[int, int, float]]] = {}  # (q_idx, rank, norm_s)
+    head_tier_keys: set[str] = set()
     has_any_ext = False
     active_queries_with_signal = 0
 
@@ -130,13 +142,23 @@ def _fuse_dialogue_channels(
             else:
                 merged_by_key[key] = it
 
-            has_signal = (bool(eff_ext) and it.item_id in eff_ext) or it.score > 0.0
-            if not has_signal:
-                continue
-            if eff_ext:
-                raw_s = float(eff_ext[it.item_id]) if it.item_id in eff_ext else float(floor_ext + it.score * 1e-3)
+            if use_s2a:
+                if eff_ext:
+                    if it.item_id not in eff_ext:
+                        continue
+                    raw_s = float(eff_ext[it.item_id])
+                else:
+                    if it.score <= 0.0:
+                        continue
+                    raw_s = float(it.score)
             else:
-                raw_s = float(it.score)
+                has_signal = (bool(eff_ext) and it.item_id in eff_ext) or it.score > 0.0
+                if not has_signal:
+                    continue
+                if eff_ext:
+                    raw_s = float(eff_ext[it.item_id]) if it.item_id in eff_ext else float(floor_ext + it.score * 1e-3)
+                else:
+                    raw_s = float(it.score)
             prev = local_best.get(key)
             if prev is None or raw_s > prev[0]:
                 local_best[key] = (raw_s, it)
@@ -154,11 +176,14 @@ def _fuse_dialogue_channels(
         for rank, (key, (raw_s, _)) in enumerate(ordered):
             norm_s = ((raw_s - s_min) / span) if span > 1e-12 else 1.0
             rank_entries.setdefault(key, []).append((q_idx, rank, norm_s))
+            if use_s2a and rank < max_primary:
+                head_tier_keys.add(key)
 
     quota_per_query = max(1, min(3, max_primary // max(1, active_queries_with_signal)))
     fused_items: list[EvidenceItem] = []
     for key, it in merged_by_key.items():
         entries = rank_entries.get(key)
+        in_head = use_s2a and (key in head_tier_keys)
         if entries:
             rrf = sum(
                 (eff_primary_weight if qi == 0 else 1.0) / (60.0 + r + 1.0)
@@ -174,9 +199,16 @@ def _fuse_dialogue_channels(
                 best_rank = min(r for _, r, _ in entries)
                 quota_bonus = (0.05 / (1.0 + best_rank)) if best_rank < quota_per_query else 0.0
                 fused_score = quota_bonus + rrf + 0.002 * max_norm
+            if in_head:
+                fused_score += head_tier_bonus
         else:
             fused_score = 0.0
-        fused_items.append(replace(it, score=fused_score))
+        if in_head:
+            new_meta = dict(it.metadata)
+            new_meta["_mq_head_tier"] = True
+            fused_items.append(replace(it, score=fused_score, metadata=new_meta))
+        else:
+            fused_items.append(replace(it, score=fused_score))
 
     fused_items.sort(key=lambda it: (-it.score, it.turn if it.turn is not None else 0, it.item_id))
     if has_any_ext:
@@ -339,12 +371,23 @@ class StenoV3Pipeline:
             l2_dropped=adj.dropped_reasons,
             elapsed_ms=elapsed_ms,
         )
-        if not enabled or not base.commit_ok or base.commit_reject_reason or not base.text:
+        downstream_v2 = is_downstream_v2_enabled()
+        if not base.commit_ok or base.commit_reject_reason or not base.text:
+            return base
+        if not enabled:
+            if downstream_v2:
+                from .balanced_refill import apply_s1_v2_post_refill
+
+                return apply_s1_v2_post_refill(view, base, adj)
             return base
         if not observations and not (eligible and adj.primary_items):
+            if downstream_v2:
+                from .balanced_refill import apply_s1_v2_post_refill
+
+                return apply_s1_v2_post_refill(view, base, adj)
             return base
 
-        from .balanced_refill import refill
+        from .balanced_refill import apply_s1_v2_post_refill, refill
         from .refill_rank import rank_candidates
 
         ranked = rank_candidates(
@@ -359,6 +402,8 @@ class StenoV3Pipeline:
             head=view.profile.max_primary,
         )
         refilled = refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
+        if downstream_v2:
+            refilled = apply_s1_v2_post_refill(view, refilled, adj)
         from .rc1_postpack import apply_rc1_postpack
 
         return apply_rc1_postpack(

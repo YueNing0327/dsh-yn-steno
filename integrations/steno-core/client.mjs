@@ -316,7 +316,13 @@ export class StenoClient {
 
       const loadRes = await this.loadFile(safeFile, { signal: options.signal });
       scannedFiles += 1;
-      if (!loadRes.ok) return { ...loadRes, matches: [], scannedFiles, truncated: false };
+      if (!loadRes.ok) {
+        const code = String(loadRes.metadata?.code || '');
+        if (code === 'memory_revoked' || code === 'future_memory' || code === 'memory_restricted') {
+          continue;
+        }
+        return { ...loadRes, matches: [], scannedFiles, truncated: false };
+      }
       if (typeof loadRes.content !== 'string') continue;
 
       const lines = loadRes.content.split(/\r?\n/);

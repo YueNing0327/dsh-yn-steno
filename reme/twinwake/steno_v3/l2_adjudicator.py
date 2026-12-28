@@ -19,6 +19,7 @@ try:
 except Exception:  # pragma: no cover
     _np = None
 
+from ..nextgen_v12._p0b1_tracks import is_downstream_v2_enabled
 from .contracts import (
     AdjudicationPlan,
     AuthorizedView,
@@ -26,6 +27,23 @@ from .contracts import (
     EvidenceItem,
 )
 from .l1_channels import bilingual_tokens, cosine_sim
+
+
+def latest_authorized_dialogue_id(records: Sequence[object]) -> str | None:
+    """Return the record_id of the latest L0-authorized non-daily-index turn strictly from view.records."""
+    best_key: tuple[int, str, int] | None = None
+    best_id: str | None = None
+    for idx, rec in enumerate(records):
+        if getattr(rec, "is_daily_index", False):
+            continue
+        turn = getattr(rec, "turn", None)
+        t_val = int(turn) if turn is not None else -1
+        ts = getattr(rec, "timestamp", None) or ""
+        key = (t_val, ts, idx)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_id = getattr(rec, "record_id", None)
+    return best_id
 
 
 def _has_embedding(emb: object) -> bool:
@@ -257,13 +275,54 @@ def adjudicate(
             est_k = int(10500.0 / max(120.0, avg_chars))
             eff_top_k = max(profile.max_primary, min(profile.max_primary_cap, est_k))
 
-    primary_list, prim_dropped = _adagres_select(
-        base_scored,
-        adj_scores,
-        top_k=eff_top_k,
-        alpha=profile.dedup_alpha,
-        correction_exempt=profile.enable_correction_exempt_dedup,
-    )
+    downstream_v2 = is_downstream_v2_enabled()
+
+    # S2a Tier-Protected AdaGReS (multi-query only: prevents anchor_n=30 zero-clamping
+    # from evicting dedup18 items ranked #31..#48 in favor of orthogonal tail noise).
+    has_mq_head = downstream_v2 and any(it.metadata.get("_mq_head_tier") for it in base_scored)
+    if has_mq_head:
+        head_cands = [it for it in base_scored if it.metadata.get("_mq_head_tier")]
+        tail_cands = [it for it in base_scored if not it.metadata.get("_mq_head_tier")]
+        head_sel, head_drop = _adagres_select(
+            head_cands,
+            adj_scores,
+            top_k=eff_top_k,
+            alpha=profile.dedup_alpha,
+            correction_exempt=profile.enable_correction_exempt_dedup,
+        )
+        rem = eff_top_k - len(head_sel)
+        if rem > 0 and tail_cands:
+            tail_sel, tail_drop = _adagres_select(
+                tail_cands,
+                adj_scores,
+                top_k=rem,
+                alpha=profile.dedup_alpha,
+                correction_exempt=profile.enable_correction_exempt_dedup,
+            )
+        else:
+            tail_sel = []
+            tail_drop = {it.item_id: "below_primary_top_k" for it in tail_cands}
+        primary_list = list(head_sel) + list(tail_sel)
+        prim_dropped: dict[str, str] = {}
+        prim_dropped.update(head_drop)
+        prim_dropped.update(tail_drop)
+    else:
+        primary_list, prim_dropped = _adagres_select(
+            base_scored,
+            adj_scores,
+            top_k=eff_top_k,
+            alpha=profile.dedup_alpha,
+            correction_exempt=profile.enable_correction_exempt_dedup,
+        )
+
+    # S1_v2: Record latest L0-authorized turn for fail-safe post-balanced_refill floor
+    # strictly WITHOUT perturbing L2 primary ranking order.
+    s1_v2_item: EvidenceItem | None = None
+    if downstream_v2 and eff_top_k > profile.max_primary and view.records:
+        last_id_v2 = latest_authorized_dialogue_id(view.records)
+        if last_id_v2 is not None and (external_rank_scores is None or last_id_v2 in external_rank_scores):
+            s1_v2_item = next((it for it in base_scored if it.item_id == last_id_v2), None)
+
     dropped.update(prim_dropped)
     if on_scored is not None:
         # Expose exactly the second AdaGReS inputs without rerunning selection.
@@ -290,7 +349,7 @@ def adjudicate(
         if is_anchored:
             anchored_deps.append(vit)
         elif vit.metadata.get("primary_only"):
-            dropped[vit.item_id] = "unanchored_note_date"
+            dropped[vit.item_id] = "unanchored_note_date" if vit.date_clue_text else "unanchored_note_only"
         else:
             independent_verbatim.append(vit)
 
@@ -319,13 +378,33 @@ def adjudicate(
     supplements.extend(broad_items)
     supplements.extend(active_events)
 
-    # 4. P3 refill candidates (only valid non-primary neighbor/recent; NEVER resurrect rejected primary)
+    # 4. P3 refill candidates (only valid non-primary neighbor/recent; NEVER resurrect rejected primary).
+    # For physical neighbors, only drop those already in the core primary head (`[:max_primary]`):
+    # neighbors sitting in the dynamic-K expanded tail (`[max_primary:]`) stay eligible for L3
+    # Phase 3A priority packing ahead of lower-ranked tail items (L3 deduplicates via `packed_roots`).
+    core_primary_roots = {it.span.root_id for it in primary_list[: max(1, int(profile.max_primary))]}
     refills: list[EvidenceItem] = []
-    for item in (*neighbor_items, *recent_items):
+    for item in neighbor_items:
+        if item.span.root_id in core_primary_roots:
+            dropped[item.item_id] = "already_in_primary"
+            continue
+        refills.append(item)
+    for item in recent_items:
         if item.span.root_id in primary_roots:
             dropped[item.item_id] = "already_in_primary"
             continue
         refills.append(item)
+
+    ranking_notes: dict[str, object] = {
+        "mode": "0_llm_deterministic",
+        "position_unbiased": profile.enable_position_unbiased_rank,
+        "correction_exempt_dedup": profile.enable_correction_exempt_dedup,
+        "primary_count": len(primary_list),
+        "anchored_dep_count": len(anchored_deps),
+        "supplement_count": len(supplements),
+    }
+    if downstream_v2:
+        ranking_notes["_s1_v2_last_item"] = s1_v2_item
 
     return AdjudicationPlan(
         primary_items=tuple(primary_list),
@@ -335,12 +414,5 @@ def adjudicate(
         broad_active=broad_active,
         event_suppressed_by_broad=event_suppressed,
         dropped_reasons=dropped,
-        ranking_notes={
-            "mode": "0_llm_deterministic",
-            "position_unbiased": profile.enable_position_unbiased_rank,
-            "correction_exempt_dedup": profile.enable_correction_exempt_dedup,
-            "primary_count": len(primary_list),
-            "anchored_dep_count": len(anchored_deps),
-            "supplement_count": len(supplements),
-        },
+        ranking_notes=ranking_notes,
     )
