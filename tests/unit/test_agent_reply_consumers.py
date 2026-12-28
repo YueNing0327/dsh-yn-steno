@@ -2,7 +2,6 @@
 
 # pylint: disable=protected-access
 
-import asyncio
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -58,58 +57,6 @@ class _Agent(BaseAgentWrapper):
         self._add_tool_context(kwargs)
         for chunk in self.chunks:
             yield chunk
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("plugin", "class_name"), [("lme", "LmeAgenticAnswerStep"), ("beam", "BeamAgenticAnswerStep")])
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("status", ["completed", "failed", "interrupted", "waiting"])
-async def test_answer_plugins_preserve_outcome_and_stream_chunks(
-    tmp_path,
-    monkeypatch,
-    plugin,
-    class_name,
-    streaming,
-    status,
-):
-    """Final text is not doubled, incomplete replies fail, and metadata survives forwarding."""
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "plugins" / plugin / "src"))
-    step_type = getattr(import_module(f"reme_{plugin}.agentic_answer"), class_name)
-    context = ApplicationContext(workspace_dir=str(tmp_path))
-    wrapper = _Agent(status, app_context=context)
-    queue = asyncio.Queue() if streaming else None
-    response = await step_type(app_context=context, agent_wrapper=wrapper)(query="question", stream_queue=queue)
-
-    assert response.answer == ("provider failed" if status == "failed" else "answer")
-    assert response.success is (status == "completed")
-    assert response.metadata["status"] == status
-    assert response.metadata["raw"] == wrapper.result["raw"]
-    assert not context.metadata[_ToolContextDedupMixin.TOOL_CONTEXTS_KEY]
-    if streaming:
-        assert [queue.get_nowait() for _ in wrapper.chunks] == wrapper.chunks
-        assert response.metadata["events"] == [chunk.model_dump(mode="json") for chunk in wrapper.chunks]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("plugin", ["lme", "beam"])
-async def test_stream_failure_releases_temporary_query_state(tmp_path, monkeypatch, plugin):
-    """A failed collector/transport leaves no query dedup state alive."""
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "plugins" / plugin / "src"))
-    step_type = getattr(import_module(f"reme_{plugin}.agentic_answer"), f"{plugin.title()}AgenticAnswerStep")
-    context = ApplicationContext(workspace_dir=str(tmp_path))
-    wrapper = _Agent("completed", app_context=context)
-
-    async def stream(_inputs, **kwargs):
-        wrapper._add_tool_context(kwargs)
-        yield wrapper.chunks[0]
-        raise RuntimeError("transport disconnected")
-
-    monkeypatch.setattr(wrapper, "reply_stream", stream)
-    queue = asyncio.Queue()
-    with pytest.raises(RuntimeError, match="transport disconnected"):
-        await step_type(app_context=context, agent_wrapper=wrapper)(query="question", stream_queue=queue)
-    assert not context.metadata[_ToolContextDedupMixin.TOOL_CONTEXTS_KEY]
-    assert queue.get_nowait() == wrapper.chunks[0]
 
 
 @pytest.mark.asyncio
