@@ -17,8 +17,9 @@ codex plugin marketplace add /absolute/path/steno-market
 codex plugin add steno@steno-codex
 ```
 
-打开项目后，在宿主里审核两个 Hook。仅经验证的主会话在启动、恢复、压缩、清空时注入已发布热层；
-每 12 轮后刷新。仅保存绑定指纹、轮次编号和计数，不信任事件里的原话文件路径。
+打开项目后，在宿主里审核两个 Hook。仅经验证的主会话在启动、恢复、压缩、清空时注入一次已发布热层；
+`UserPromptSubmit` 仅在首注漏触发或瞬时失败时兜底补注一次，之后本会话不再重复注入。仅保存绑定指纹、
+已注入标记（及兜底轮次编号），不信任事件里的原话文件路径。
 
 ## 绑定工作区
 
