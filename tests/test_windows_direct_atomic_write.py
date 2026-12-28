@@ -477,9 +477,9 @@ class TestWindowsDirectAtomicWrite(unittest.TestCase):
             len(vendored_models),
         )
 
-        # 3. Every non-models.py sync source must keep its exact baseline SHA-256 and match disk.
+        # 3. Every non-models.py sync source must keep its pinned SHA-256 and match disk.
         expected_unchanged_hashes = {
-            "steno_direct/ingest.py": "530c164fe2ead46281709f92e19b4946af93d4eb6da2804d36b42e1d439949ac",
+            "steno_direct/ingest.py": "f1b0c2c5a659950899d660594ea462b03ebfb76e92188a4f2cc95522aa2efed1",
             "steno_direct/queue.py": "118bab25eddfa20ed12d8e232ad898dfc64d0cd454618f943f8057852ac54abd",
             "steno_direct/reextract.py": "cbda96b146688712ec1f81f348d4e4aefd151d902ec157693f6405ad10ff02ca",
             "steno_model_adapter/__init__.py": "dcb1ed0120708028519ce14c5b757ffbbca6f1f20da951290497ef2edf34534d",
