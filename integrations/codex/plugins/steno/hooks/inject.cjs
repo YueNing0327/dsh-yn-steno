@@ -37,30 +37,30 @@ async function handle(event, home, root, render, binding) {
   if (!mainThread(home, id, root)) return {}
 
   const dir = path.join(home, 'steno-hooks')
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, {mode: 0o700})
-  if (!fs.lstatSync(dir).isDirectory()) return {}
+  if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) return {}
   const file = path.join(dir, id + '.json')
-  let old = {}
   if (fs.existsSync(file)) {
     if (!fs.lstatSync(file).isFile() || fs.lstatSync(file).nlink !== 1) return {}
-    old = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const old = JSON.parse(fs.readFileSync(file, 'utf8'))
     if (old.binding !== binding) return {}
+    // Once injected for this session, UserPromptSubmit stays silent with zero
+    // network/write I/O. Explicit SessionStart (startup/resume/compact/clear)
+    // still re-injects once when Codex resets or resumes context.
+    if (!start && old.injected === true) return {}
   }
-  if (!start && old.turn === turn) return {}
-  // A start event covers the next prompt. If its rollout wasn't available yet,
-  // the first UserPromptSubmit acts as a second chance to initialize context.
-  const due = start || !Number.isInteger(old.count) || old.count >= 12
-  const output = {}
-  if (due) {
-    const context = await render()
-    if (typeof context !== 'string' || !context.trim()) return {}
-    output.hookSpecificOutput = {hookEventName: name, additionalContext: context}
-  }
-  const state = start ? {count: 0, binding} : {count: due ? 1 : old.count + 1, turn, binding}
+
+  // A start event covers the session. If its rollout wasn't available yet or
+  // the backend was transiently down, the first UserPromptSubmit initializes
+  // context once and then never re-injects on subsequent prompts.
+  const context = await render()
+  if (typeof context !== 'string' || !context.trim()) return {}
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, {mode: 0o700})
+  if (!fs.lstatSync(dir).isDirectory()) return {}
+  const state = start ? {injected: true, binding} : {injected: true, turn, binding}
   const temp = file + '.' + process.pid + '.tmp'
   fs.writeFileSync(temp, JSON.stringify(state), {flag:'wx', mode: 0o600})
   try { fs.renameSync(temp, file) } finally { fs.rmSync(temp, {force: true}) }
-  return output
+  return {hookSpecificOutput: {hookEventName: name, additionalContext: context}}
 }
 
 async function main() {

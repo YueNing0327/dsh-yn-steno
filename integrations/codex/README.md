@@ -20,9 +20,10 @@ codex plugin marketplace add /absolute/path/steno-market
 codex plugin add steno@steno-codex
 ```
 
-Open the project and review both hooks before trusting them. SessionStart and UserPromptSubmit
-inject the published hot pool on verified main conversations at start/resume/compact/clear and
-refresh after twelve prompts. The only state is a binding fingerprint, turn ID and counter.
+Open the project and review both hooks before trusting them. SessionStart injects the published
+hot pool once on verified main conversations at start/resume/compact/clear; UserPromptSubmit only
+acts as a one-time fallback if SessionStart was missed and never re-injects on later prompts. The
+only state is a binding fingerprint and injected marker (plus optional fallback turn ID).
 No prompt or transcript path from hook input selects a library.
 
 ## Bind an existing service
