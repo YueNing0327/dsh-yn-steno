@@ -26,6 +26,7 @@ Key properties:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import heapq
 from typing import Callable, Sequence
 
 from .features import has_time_anchor, tokenize_content
@@ -155,9 +156,24 @@ def bala_pack(
             fidelity_ok=True,
         )
 
-    # Precompute token sets and costs per sentence
+    # Precompute token sets, inverted token index (for O(1) novelty updates), and costs per sentence
     sent_tok_sets = [set(tokenize_content(sp.text)) for sp in spans]
+    sent_tok_lens = [len(s) for s in sent_tok_sets]
+    uncovered_cnt = list(sent_tok_lens)
+    tok_to_sents: dict[str, list[int]] = {}
+    for i, tset in enumerate(sent_tok_sets):
+        for tok in tset:
+            lst = tok_to_sents.get(tok)
+            if lst is None:
+                tok_to_sents[tok] = [i]
+            else:
+                lst.append(i)
     sent_costs = [max(1, token_counter(sp.text)) for sp in spans]
+    gap_costs = [
+        token_counter(original_text[spans[i].end : spans[i + 1].start]) if spans[i + 1].start > spans[i].end else 0
+        for i in range(n - 1)
+    ]
+    ellipsis_cost = max(2, token_counter(f" {ELLIPSIS}"))
 
     # Step 1: Collect prioritized hard anchors
     # Priority order: caller anchors > time anchors > first sentence > last sentence
@@ -186,46 +202,127 @@ def bala_pack(
     selected: set[int] = set()
     locked_kept: list[int] = []
     covered_tokens: set[str] = set()
+    cur_tokens = 0
+    upper_tokens = 0
+    tokens_exact = True
+
+    def _cover(idx: int) -> None:
+        new_toks = sent_tok_sets[idx] - covered_tokens
+        if not new_toks:
+            return
+        covered_tokens.update(new_toks)
+        for tok in new_toks:
+            for j in tok_to_sents[tok]:
+                uncovered_cnt[j] -= 1
 
     def _fits(cand_set: set[int]) -> tuple[bool, int]:
         rendered, _ = render_kept_spans(original_text, spans, sorted(cand_set))
         tks = token_counter(rendered)
         return (tks <= token_budget, tks)
 
-    for idx in anchor_priority:
-        cand = selected | {idx}
-        ok, _ = _fits(cand)
-        if ok:
-            selected = cand
-            locked_kept.append(idx)
-            covered_tokens |= sent_tok_sets[idx]
-
-    # Step 2: Cost-scaled greedy submodular packing
-    remaining = set(range(n)) - selected
-    alpha = 1.0 - novelty_weight
-    while remaining:
-        best_idx = -1
-        best_ratio = -1.0
-        for i in remaining:
-            # Fast approximate bound before exact render check
-            toks_i = sent_tok_sets[i]
-            if toks_i:
-                novelty = len(toks_i - covered_tokens) / len(toks_i)
+    def _sync_exact_tokens() -> None:
+        nonlocal cur_tokens, upper_tokens, tokens_exact
+        if not tokens_exact:
+            if selected:
+                rendered, _ = render_kept_spans(original_text, spans, sorted(selected))
+                cur_tokens = token_counter(rendered)
             else:
-                novelty = 0.0
-            gain = alpha * max(0.0, float(scores[i])) + novelty_weight * novelty
-            ratio = gain / (sent_costs[i] ** cost_exponent)
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_idx = i
-        if best_idx < 0:
-            break
-        remaining.remove(best_idx)
-        cand = selected | {best_idx}
-        ok, _ = _fits(cand)
+                cur_tokens = 0
+            upper_tokens = cur_tokens
+            tokens_exact = True
+
+    def _try_add(idx: int) -> bool:
+        """Exact budget check using safe upper/lower bounds to avoid redundant token_counter calls."""
+        nonlocal selected, cur_tokens, upper_tokens, tokens_exact
+        left_adj = (idx - 1) in selected
+        right_adj = (idx + 1) in selected
+        # Safe upper bound on token delta when inserting `idx`
+        delta_ub = (
+            sent_costs[idx]
+            + (gap_costs[idx - 1] if left_adj else 0)
+            + (gap_costs[idx] if right_adj else 0)
+            + (ellipsis_cost * 2 if not selected else ellipsis_cost)
+            + 2
+        )
+        if upper_tokens + delta_ub <= token_budget:
+            selected.add(idx)
+            upper_tokens += delta_ub
+            tokens_exact = False
+            return True
+
+        _sync_exact_tokens()
+        if cur_tokens + delta_ub <= token_budget:
+            selected.add(idx)
+            upper_tokens = cur_tokens + delta_ub
+            tokens_exact = False
+            return True
+
+        # Safe lower bound on token delta when inserting `idx` into non-empty `selected`.
+        # - Isolated interior sentence adds `" [...]"` + `spans[idx].text` (never shrinks).
+        # - Extending one side removes 0 ellipses (only at most 1-token BPE boundary merge).
+        # - Bridging both sides or covering boundary 0 / n-1 removes 1 `" [...]"` separator.
+        if selected:
+            if left_adj and right_adj:
+                min_delta = sent_costs[idx] - ellipsis_cost - 2
+            elif left_adj or right_adj:
+                if idx == 0 or idx == n - 1:
+                    min_delta = sent_costs[idx] - ellipsis_cost - 1
+                else:
+                    min_delta = sent_costs[idx] - 1
+            elif idx == 0 or idx == n - 1:
+                min_delta = sent_costs[idx] - 1
+            else:
+                min_delta = sent_costs[idx] + ellipsis_cost - 2
+            if cur_tokens + min_delta > token_budget:
+                return False
+
+        cand = selected | {idx}
+        ok, tks = _fits(cand)
         if ok:
             selected = cand
-            covered_tokens |= sent_tok_sets[best_idx]
+            cur_tokens = tks
+            upper_tokens = tks
+            tokens_exact = True
+            return True
+        return False
+
+    for idx in anchor_priority:
+        if _try_add(idx):
+            locked_kept.append(idx)
+            _cover(idx)
+
+    # Step 2: Exact CELF (Cost-Effective Lazy Forward) submodular greedy packing.
+    # Because `uncovered_cnt[i]` is monotonically non-increasing as `covered_tokens` grows,
+    # each candidate's marginal ratio can only decrease; a max-heap with lazy O(1)
+    # recomputation via `uncovered_cnt` is mathematically bit-exact identical to full-scan
+    # greedy while reducing worst-case complexity from O(N^2) to O(N log N).
+    alpha = 1.0 - novelty_weight
+    denoms = [c ** cost_exponent for c in sent_costs]
+    base_gains = [alpha * max(0.0, float(scores[i])) for i in range(n)]
+
+    heap: list[tuple[float, int, int]] = []
+    for i in range(n):
+        if i in selected:
+            continue
+        u = uncovered_cnt[i]
+        nov = (u / sent_tok_lens[i]) if sent_tok_lens[i] else 0.0
+        ratio = (base_gains[i] + novelty_weight * nov) / denoms[i]
+        heap.append((-ratio, i, u))
+    heapq.heapify(heap)
+
+    max_possible_save = ellipsis_cost + 4
+    while heap:
+        _neg_r, cand_idx, cached_u = heapq.heappop(heap)
+        if tokens_exact and selected and cur_tokens + sent_costs[cand_idx] - max_possible_save > token_budget:
+            continue
+        u_now = uncovered_cnt[cand_idx]
+        if u_now != cached_u:
+            nov = (u_now / sent_tok_lens[cand_idx]) if sent_tok_lens[cand_idx] else 0.0
+            ratio = (base_gains[cand_idx] + novelty_weight * nov) / denoms[cand_idx]
+            heapq.heappush(heap, (-ratio, cand_idx, u_now))
+            continue
+        if _try_add(cand_idx):
+            _cover(cand_idx)
 
     # Step 3: Single-sentence gap bridging (if i and i+2 kept, try adding i+1)
     bridged: list[int] = []

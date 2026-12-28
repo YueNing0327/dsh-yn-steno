@@ -349,7 +349,7 @@ def adjudicate(
         if is_anchored:
             anchored_deps.append(vit)
         elif vit.metadata.get("primary_only"):
-            dropped[vit.item_id] = "unanchored_note_date"
+            dropped[vit.item_id] = "unanchored_note_date" if vit.date_clue_text else "unanchored_note_only"
         else:
             independent_verbatim.append(vit)
 
@@ -378,9 +378,18 @@ def adjudicate(
     supplements.extend(broad_items)
     supplements.extend(active_events)
 
-    # 4. P3 refill candidates (only valid non-primary neighbor/recent; NEVER resurrect rejected primary)
+    # 4. P3 refill candidates (only valid non-primary neighbor/recent; NEVER resurrect rejected primary).
+    # For physical neighbors, only drop those already in the core primary head (`[:max_primary]`):
+    # neighbors sitting in the dynamic-K expanded tail (`[max_primary:]`) stay eligible for L3
+    # Phase 3A priority packing ahead of lower-ranked tail items (L3 deduplicates via `packed_roots`).
+    core_primary_roots = {it.span.root_id for it in primary_list[: max(1, int(profile.max_primary))]}
     refills: list[EvidenceItem] = []
-    for item in (*neighbor_items, *recent_items):
+    for item in neighbor_items:
+        if item.span.root_id in core_primary_roots:
+            dropped[item.item_id] = "already_in_primary"
+            continue
+        refills.append(item)
+    for item in recent_items:
         if item.span.root_id in primary_roots:
             dropped[item.item_id] = "already_in_primary"
             continue

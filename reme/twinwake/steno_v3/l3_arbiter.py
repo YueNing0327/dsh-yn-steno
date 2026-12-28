@@ -56,6 +56,11 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
+# Universal Phase 3A priority neighbor guardrails (when dynamic-K expanded primaries also compete for slack).
+MAX_PRIORITY_P3_NEIGHBORS: int = 6
+MIN_PRIORITY_P3_NEIGHBORS: int = 2
+PRIORITY_P3_NEIGHBOR_BUDGET_SHARE: float = 0.45
+
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n])\s*")
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _WS_RE = re.compile(r"\s+")
@@ -596,113 +601,141 @@ def _arbitrate_and_pack_once(
 
     p0_tokens = count_tokens(ANTI_FABRICATION_CONTRACT) if include_contract else 0
 
-    # Phase 1: batch the easy prefix to avoid retokenizing a growing draft for every primary.
-    # Block costs only predict the batch boundary: section titles, separators and BPE joins
-    # are accounted for by the exact renderer before admitting the prefix.
-    estimated = p0_tokens
-    for item in adj.primary_items:
-        if _is_duplicate_of_packed(item, packed_roots, packed_coords, packed_user_texts):
-            break
-        estimated += count_tokens(_format_item_block(item, text_overrides) + "\n\n")
-        if estimated > p1_cap:
-            break
-        p1_primary.append(item)
-        _register_packed(item, packed_roots, packed_coords, packed_user_texts)
-
-    if p1_primary and measure() > p1_cap:
-        # Replay from the first unconfirmed rank through normal compression/skip logic.
-        # Only the speculative prefix exists here: no dependencies or clues to unwind.
-        p1_primary.pop()
-        while p1_primary and measure() > p1_cap:
-            p1_primary.pop()
-        packed_roots.clear()
-        packed_coords.clear()
-        packed_user_texts.clear()
-        for item in p1_primary:
-            _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+    # Universal two-stage primary split: only defer dynamic-K tail (`#max_primary+1..eff_top_k`)
+    # to Phase 3B when eligible physical neighbor candidates exist to claim Phase 3A priority.
+    # When no neighbors exist, all primaries stay contiguous in Phase 1 (0 overhead, 100% bit-parity).
+    has_neighbor_cands = any(it.channel == ChannelKind.NEIGHBOR for it in adj.refill_candidates)
+    core_k = max(1, int(profile.max_primary))
+    if has_neighbor_cands and len(adj.primary_items) > core_k:
+        core_primary_items = adj.primary_items[:core_k]
+        expanded_primary_items = adj.primary_items[core_k:]
+    else:
+        core_primary_items = adj.primary_items
+        expanded_primary_items = ()
+    expanded_primary_roots = {it.span.root_id for it in expanded_primary_items}
 
     skipped_primary_for_space: list[EvidenceItem] = []
     stage1b_compressed: set[str] = set()
-    for item in adj.primary_items[len(p1_primary) :]:
-        if _is_duplicate_of_packed(item, packed_roots, packed_coords, packed_user_texts):
-            dedup_skipped += 1
-            dropped[item.item_id] = "dedup_primary_duplicate"
-            continue
-        p1_primary.append(item)
-        if measure() <= p1_cap:
-            _register_packed(item, packed_roots, packed_coords, packed_user_texts)
-            continue
 
-        # Stage 1A: Single-item 62% long-assistant folding (keeps 100% verbatim user text)
-        if profile.enable_compression_proposals and item.allow_assistant_compress:
-            folded = _compress_long_assistant(item, view.query, target_ratio=0.62, request=request)
-            if folded is not None:
-                orig_t = count_tokens(item.text)
-                new_t = count_tokens(folded)
-                text_overrides[item.item_id] = folded
-                if measure() <= p1_cap:
-                    compressed_items += 1
-                    saved_by_compression += max(0, orig_t - new_t)
-                    _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+    def _try_stage1b_fit(budget_limit: int) -> bool:
+        nonlocal compressed_items, saved_by_compression
+        for pass_idx in (0, 1):
+            for rank_idx in range(len(p1_primary) - 1, -1, -1):
+                prev = p1_primary[rank_idx]
+                tag = f"{prev.item_id}:p{pass_idx}"
+                if not prev.allow_assistant_compress or tag in stage1b_compressed:
                     continue
-                text_overrides.pop(item.item_id, None)
-
-        # Stage 1B (Track A1 Two-Pass Tail-First Progressive Reallocation):
-        # Pass 0 compresses lowest-rank primaries first and stops as soon as measure() <= p1_cap;
-        # Pass 1 falls back to tight baseline quotas so no primary is evicted unnecessarily.
-        if profile.enable_compression_proposals:
-            fit_after_1b = False
-            for pass_idx in (0, 1):
-                for rank_idx in range(len(p1_primary) - 1, -1, -1):
-                    prev = p1_primary[rank_idx]
-                    tag = f"{prev.item_id}:p{pass_idx}"
-                    if not prev.allow_assistant_compress or tag in stage1b_compressed:
-                        continue
-                    if pass_idx == 0:
-                        if rank_idx >= 8:
-                            ratio, max_asst, min_trig = 0.18, 90, 70
-                        elif rank_idx >= 4:
-                            ratio, max_asst, min_trig = 0.30, 160, 80
-                        elif rank_idx >= 2:
-                            ratio, max_asst, min_trig = 0.45, 260, 100
-                        else:
-                            ratio, max_asst, min_trig = 0.60, 380, 120
+                if pass_idx == 0:
+                    if rank_idx >= 8:
+                        ratio, max_asst, min_trig = 0.18, 90, 70
+                    elif rank_idx >= 4:
+                        ratio, max_asst, min_trig = 0.30, 160, 80
+                    elif rank_idx >= 2:
+                        ratio, max_asst, min_trig = 0.45, 260, 100
                     else:
-                        ratio = 0.35 if rank_idx < 4 else (0.20 if rank_idx < 8 else 0.12)
-                        max_asst = 220 if rank_idx < 4 else (110 if rank_idx < 8 else 65)
-                        min_trig = 70
-                    folded_prev = _compress_long_assistant(
-                        prev,
-                        view.query,
-                        target_ratio=ratio,
-                        max_asst_tokens=max_asst,
-                        min_asst_trigger=min_trig,
-                        request=request,
-                    )
-                    stage1b_compressed.add(tag)
-                    if folded_prev is not None:
-                        prev_cur = text_overrides.get(prev.item_id, prev.text)
-                        orig_t = count_tokens(prev_cur)
-                        new_t = count_tokens(folded_prev)
-                        if new_t < orig_t - 8:
-                            text_overrides[prev.item_id] = folded_prev
-                            compressed_items += 1
-                            saved_by_compression += max(0, orig_t - new_t)
-                            actual = measure()
-                            if actual <= p1_cap:
-                                fit_after_1b = True
-                                break
-                if fit_after_1b:
-                    break
-            if fit_after_1b:
+                        ratio, max_asst, min_trig = 0.60, 380, 120
+                else:
+                    ratio = 0.35 if rank_idx < 4 else (0.20 if rank_idx < 8 else 0.12)
+                    max_asst = 220 if rank_idx < 4 else (110 if rank_idx < 8 else 65)
+                    min_trig = 70
+                folded_prev = _compress_long_assistant(
+                    prev,
+                    view.query,
+                    target_ratio=ratio,
+                    max_asst_tokens=max_asst,
+                    min_asst_trigger=min_trig,
+                    request=request,
+                )
+                stage1b_compressed.add(tag)
+                if folded_prev is not None:
+                    prev_cur = text_overrides.get(prev.item_id, prev.text)
+                    orig_t = count_tokens(prev_cur)
+                    new_t = count_tokens(folded_prev)
+                    if new_t < orig_t - 8:
+                        text_overrides[prev.item_id] = folded_prev
+                        compressed_items += 1
+                        saved_by_compression += max(0, orig_t - new_t)
+                        if measure() <= budget_limit:
+                            return True
+        return False
+
+    def _pack_primary_slice(
+        items_slice: Sequence[EvidenceItem],
+        budget_limit: int,
+        *,
+        record_skipped: bool,
+        base_tokens: int,
+    ) -> None:
+        nonlocal dedup_skipped, compressed_items, saved_by_compression
+        if not items_slice:
+            return
+        # Fast speculative prefix batching to avoid retokenizing a growing draft for every item.
+        estimated = base_tokens
+        spec_items: list[EvidenceItem] = []
+        spec_roots = set(packed_roots)
+        spec_coords = list(packed_coords)
+        spec_user_texts = set(packed_user_texts)
+        consumed = 0
+        for item in items_slice:
+            if _is_duplicate_of_packed(item, spec_roots, spec_coords, spec_user_texts):
+                break
+            estimated += count_tokens(_format_item_block(item, text_overrides) + "\n\n")
+            if estimated > budget_limit:
+                break
+            spec_items.append(item)
+            _register_packed(item, spec_roots, spec_coords, spec_user_texts)
+            consumed += 1
+
+        if spec_items:
+            p1_primary.extend(spec_items)
+            if measure() > budget_limit:
+                # Pop only speculative items until confirmed <= budget_limit; replay from first unconfirmed item.
+                p1_primary.pop()
+                consumed -= 1
+                while consumed > 0 and measure() > budget_limit:
+                    p1_primary.pop()
+                    consumed -= 1
+            for confirmed in spec_items[:consumed]:
+                _register_packed(confirmed, packed_roots, packed_coords, packed_user_texts)
+
+        for item in items_slice[consumed:]:
+            if _is_duplicate_of_packed(item, packed_roots, packed_coords, packed_user_texts):
+                dedup_skipped += 1
+                dropped[item.item_id] = "dedup_primary_duplicate"
+                continue
+            p1_primary.append(item)
+            if measure() <= budget_limit:
                 _register_packed(item, packed_roots, packed_coords, packed_user_texts)
                 continue
 
-        # Still doesn't fit in p1_cap -> skip this oversized item and continue trying smaller primaries
-        p1_primary.pop()
-        text_overrides.pop(item.item_id, None)
-        skipped_primary_for_space.append(item)
-        dropped[item.item_id] = "p1_exceeded_cap"
+            # Stage 1A: Single-item 62% long-assistant folding (keeps 100% verbatim user text)
+            if profile.enable_compression_proposals and item.allow_assistant_compress:
+                folded = _compress_long_assistant(item, view.query, target_ratio=0.62, request=request)
+                if folded is not None:
+                    orig_t = count_tokens(item.text)
+                    new_t = count_tokens(folded)
+                    text_overrides[item.item_id] = folded
+                    if measure() <= budget_limit:
+                        compressed_items += 1
+                        saved_by_compression += max(0, orig_t - new_t)
+                        _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+                        continue
+                    text_overrides.pop(item.item_id, None)
+
+            # Stage 1B (Track A1 Two-Pass Tail-First Progressive Reallocation)
+            if profile.enable_compression_proposals and _try_stage1b_fit(budget_limit):
+                _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+                continue
+
+            # Still doesn't fit -> skip this oversized item and continue trying smaller primaries
+            p1_primary.pop()
+            text_overrides.pop(item.item_id, None)
+            if record_skipped:
+                skipped_primary_for_space.append(item)
+            dropped[item.item_id] = "p1_exceeded_cap"
+
+    # Phase 1: Pack Core Primary DialogueUnits (`#1..max_primary`) up to p1_cap
+    _pack_primary_slice(core_primary_items, p1_cap, record_skipped=True, base_tokens=p0_tokens)
 
     # Cut 2 (D5-L1b): Phase 1 Giant-Turn Anti-Collapse Hard Guard (0% gold FER)
     # If any compressed item still > 2,000 tok AND collapsed p1_primary below 12 seats while
@@ -748,180 +781,294 @@ def _arbitrate_and_pack_once(
                             dropped.pop(item.item_id, None)
                             continue
                         text_overrides.pop(item.item_id, None)
-                if profile.enable_compression_proposals:
-                    fit_after_1b = False
-                    for pass_idx in (0, 1):
-                        for rank_idx in range(len(p1_primary) - 1, -1, -1):
-                            prev = p1_primary[rank_idx]
-                            tag = f"{prev.item_id}:p{pass_idx}"
-                            if not prev.allow_assistant_compress or tag in stage1b_compressed:
-                                continue
-                            if pass_idx == 0:
-                                if rank_idx >= 8:
-                                    ratio, max_asst, min_trig = 0.18, 90, 70
-                                elif rank_idx >= 4:
-                                    ratio, max_asst, min_trig = 0.30, 160, 80
-                                elif rank_idx >= 2:
-                                    ratio, max_asst, min_trig = 0.45, 260, 100
-                                else:
-                                    ratio, max_asst, min_trig = 0.60, 380, 120
-                            else:
-                                ratio = 0.35 if rank_idx < 4 else (0.20 if rank_idx < 8 else 0.12)
-                                max_asst = 220 if rank_idx < 4 else (110 if rank_idx < 8 else 65)
-                                min_trig = 70
-                            folded_prev = _compress_long_assistant(
-                                prev,
-                                view.query,
-                                target_ratio=ratio,
-                                max_asst_tokens=max_asst,
-                                min_asst_trigger=min_trig,
-                                request=request,
-                            )
-                            stage1b_compressed.add(tag)
-                            if folded_prev is not None:
-                                prev_cur = text_overrides.get(prev.item_id, prev.text)
-                                orig_t = count_tokens(prev_cur)
-                                new_t = count_tokens(folded_prev)
-                                if new_t < orig_t - 8:
-                                    text_overrides[prev.item_id] = folded_prev
-                                    compressed_items += 1
-                                    saved_by_compression += max(0, orig_t - new_t)
-                                    actual = measure()
-                                    if actual <= p1_cap:
-                                        fit_after_1b = True
-                                        break
-                        if fit_after_1b:
-                            break
-                    if fit_after_1b:
-                        _register_packed(item, packed_roots, packed_coords, packed_user_texts)
-                        dropped.pop(item.item_id, None)
-                        continue
+                if profile.enable_compression_proposals and _try_stage1b_fit(p1_cap):
+                    _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+                    dropped.pop(item.item_id, None)
+                    continue
                 p1_primary.pop()
                 text_overrides.pop(item.item_id, None)
                 skipped_primary_for_space.append(item)
                 dropped[item.item_id] = "p1_exceeded_cap"
 
-    # Pack anchored dependencies bound to delivered primaries (dedup against already-packed primaries)
-    for dep in adj.anchored_dependencies:
-        if _is_duplicate_of_packed(dep, packed_roots, packed_coords, packed_user_texts):
-            # Even if verbatim text is already covered in P1 primary, bind date clue strictly to root_id
-            if dep.date_clue_text:
-                p2_date_clues.append((dep.date_clue_text, (dep.span.root_id,)))
-                if measure() > total_budget:
-                    p2_date_clues.pop()
-            dedup_skipped += 1
-            dropped[dep.item_id] = "dedup_covered_by_primary"
-            continue
-        p1_anchored.append(dep)
-        added_clue = False
-        if dep.date_clue_text:
-            p2_date_clues.append((dep.date_clue_text, (dep.item_id,)))
-            added_clue = True
-        if measure() <= total_budget:
-            _register_packed(dep, packed_roots, packed_coords, packed_user_texts)
-        else:
-            if added_clue:
+    # Surface DueRuntime date clues attached to delivered P1 dialogue turns into 【今日事项线索】
+    # (preserves 100% verbatim [user @ ts] integrity while ensuring due hits are visible to the model).
+    seen_p1_clues: set[str] = set()
+
+    def _surface_p1_clues(items_iter: Sequence[EvidenceItem]) -> None:
+        for p1_it in items_iter:
+            if not p1_it.date_clue_text or p1_it.date_clue_text in seen_p1_clues or len(p2_date_clues) >= 2:
+                continue
+            p2_date_clues.append((p1_it.date_clue_text, (p1_it.span.root_id,)))
+            if measure() <= total_budget:
+                seen_p1_clues.add(p1_it.date_clue_text)
+            else:
                 p2_date_clues.pop()
-                # Retry verbatim without date clue before giving up
-                if measure() <= total_budget:
-                    _register_packed(dep, packed_roots, packed_coords, packed_user_texts)
-                    continue
-            p1_anchored.pop()
-            dropped[dep.item_id] = "anchored_exceeded_budget"
+
+    _surface_p1_clues(p1_primary)
+
+    def _pack_anchored_deps(deps: Sequence[EvidenceItem]) -> None:
+        nonlocal dedup_skipped
+        for dep in deps:
+            if _is_duplicate_of_packed(dep, packed_roots, packed_coords, packed_user_texts):
+                # Even if verbatim text is already covered in P1 primary, bind date clue strictly to root_id
+                if dep.date_clue_text and dep.date_clue_text not in seen_p1_clues and len(p2_date_clues) < 2:
+                    p2_date_clues.append((dep.date_clue_text, (dep.span.root_id,)))
+                    if measure() <= total_budget:
+                        seen_p1_clues.add(dep.date_clue_text)
+                    else:
+                        p2_date_clues.pop()
+                dedup_skipped += 1
+                dropped[dep.item_id] = "dedup_covered_by_primary"
+                continue
+            p1_anchored.append(dep)
+            added_clue = False
+            if dep.date_clue_text:
+                p2_date_clues.append((dep.date_clue_text, (dep.item_id,)))
+                added_clue = True
+            if measure() <= total_budget:
+                _register_packed(dep, packed_roots, packed_coords, packed_user_texts)
+            else:
+                if added_clue:
+                    p2_date_clues.pop()
+                    # Retry verbatim without date clue before giving up
+                    if measure() <= total_budget:
+                        _register_packed(dep, packed_roots, packed_coords, packed_user_texts)
+                        continue
+                p1_anchored.pop()
+                dropped[dep.item_id] = "anchored_exceeded_budget"
+
+    # Pack anchored dependencies bound to core primaries; defer any whose root sits in expanded_primary
+    # until Phase 3B so full User+Assistant dialogue turns take precedence over verbatim excerpts.
+    core_anchored_deps = [d for d in adj.anchored_dependencies if d.span.root_id not in expanded_primary_roots]
+    deferred_anchored_deps = [d for d in adj.anchored_dependencies if d.span.root_id in expanded_primary_roots]
+    _pack_anchored_deps(core_anchored_deps)
 
     tokens_after_p1 = measure()
+    p1_tokens_total = tokens_after_p1
 
-    # --- Phase 2: Pack P2 Elastic Supplement Zone up to full total_budget (4,500) ---
-    # Priority inside P2: temporal MemAnchor timeline (if active) -> Broad (cross-period) -> Verbatim -> ordinary Events
+    # --- Phase 2: Pack P2 Elastic Supplement Zone ---
+    # When dynamic-K expanded primaries compete for post-core space, Phase 2 first claims its
+    # guaranteed `p2_floor` (default 600), leaving surplus room for Phase 3A (priority physical
+    # neighbors) and Phase 3B (expanded dynamic-K primaries), then expands organically into any
+    # remaining slack in Phase 3C. When `expanded_primary_items` is empty, Phase 2 runs up to
+    # `total_budget` in one pass (100% backward compatible).
+    p2_phase_cap = min(total_budget, tokens_after_p1 + p2_floor) if expanded_primary_items else total_budget
+
     broad_cands = [it for it in adj.supplement_candidates if it.channel == ChannelKind.BROAD]
     verb_cands = [it for it in adj.supplement_candidates if it.channel == ChannelKind.VERBATIM]
     temp_event_cands = [it for it in adj.supplement_candidates if it.channel == ChannelKind.EVENT and it.metadata.get("temporal_mode")]
     ord_event_cands = [it for it in adj.supplement_candidates if it.channel == ChannelKind.EVENT and not it.metadata.get("temporal_mode")]
 
-    # Cut 1A (True L1 Dedup): skip temporal events whose root_id is already packed in P1,
-    # preserving any leading date_window_note for the first non-skipped temporal event.
     pending_date_window_note = ""
-    for eit in temp_event_cands:
-        if eit.span.root_id in packed_roots:
-            txt = eit.text or ""
-            if not pending_date_window_note and "\n" in txt and not txt.startswith("["):
-                pending_date_window_note = txt[: txt.index("\n") + 1]
-            dedup_skipped += 1
-            dropped[eit.item_id] = "dedup_covered_by_p1"
-            continue
-        eit_use = eit
-        if pending_date_window_note and not (eit.text or "").startswith(pending_date_window_note):
-            eit_use = replace(eit, text=pending_date_window_note + (eit.text or ""))
-        p2_events.append(eit_use)
-        if measure() > total_budget:
-            p2_events.pop()
-            dropped[eit.item_id] = "p2_event_exceeded_budget"
-        else:
-            pending_date_window_note = ""
-
     broad_seg_counts: dict[str, int] = defaultdict(int)
     broad_packed_roots: set[str] = set()
-    for bit in broad_cands:
-        if bit.span.root_id in packed_roots or bit.span.root_id in broad_packed_roots:
-            dedup_skipped += 1
-            dropped[bit.item_id] = "dedup_broad_covered_by_p1"
-            continue
-        seg = str(bit.metadata.get("segment") or "")
-        if seg and broad_seg_counts[seg] >= 3:
-            dropped[bit.item_id] = "p2_broad_bucket_cap"
-            continue
-        p2_broad.append(bit)
-        if measure() <= total_budget:
-            if seg:
-                broad_seg_counts[seg] += 1
-            broad_packed_roots.add(bit.span.root_id)
-        else:
-            p2_broad.pop()
-            dropped[bit.item_id] = "p2_broad_exceeded_budget"
 
-    for vit in verb_cands:
-        if _is_duplicate_of_packed(vit, packed_roots, packed_coords, packed_user_texts):
-            dedup_skipped += 1
-            dropped[vit.item_id] = "dedup_covered"
-            continue
-        p2_verbatim.append(vit)
-        added_clue = False
-        if vit.date_clue_text:
-            p2_date_clues.append((vit.date_clue_text, (vit.item_id,)))
-            added_clue = True
-        if measure() <= total_budget:
-            _register_packed(vit, packed_roots, packed_coords, packed_user_texts)
-        else:
-            # Atomic date-clue fallback: never emit orphan date clue; try salvaging verbatim alone
-            if added_clue:
-                p2_date_clues.pop()
-                if measure() <= total_budget:
-                    _register_packed(vit, packed_roots, packed_coords, packed_user_texts)
-                    continue
-            p2_verbatim.pop()
-            dropped[vit.item_id] = "p2_verbatim_exceeded_budget"
+    deferred_temp_events: list[EvidenceItem] = []
+    deferred_broad: list[EvidenceItem] = []
+    deferred_verb: list[EvidenceItem] = []
+    deferred_ord_events: list[EvidenceItem] = []
 
-    for eit in ord_event_cands:
-        if eit.span.root_id in packed_roots:
-            dedup_skipped += 1
-            dropped[eit.item_id] = "dedup_covered"
-            continue
-        p2_events.append(eit)
-        if measure() <= total_budget:
-            packed_roots.add(eit.span.root_id)
-        else:
-            p2_events.pop()
-            dropped[eit.item_id] = "p2_event_exceeded_budget"
+    def _pack_p2_zone(
+        t_ev: Sequence[EvidenceItem],
+        b_cands: Sequence[EvidenceItem],
+        v_cands: Sequence[EvidenceItem],
+        o_ev: Sequence[EvidenceItem],
+        limit: int,
+        *,
+        defer_expanded_roots: bool,
+        defer_on_cap: bool,
+    ) -> None:
+        nonlocal dedup_skipped, pending_date_window_note
+        for eit in t_ev:
+            if defer_expanded_roots and eit.span.root_id in expanded_primary_roots:
+                deferred_temp_events.append(eit)
+                continue
+            if eit.span.root_id in packed_roots:
+                txt = eit.text or ""
+                if not pending_date_window_note and "\n" in txt and not txt.startswith("["):
+                    pending_date_window_note = txt[: txt.index("\n") + 1]
+                dedup_skipped += 1
+                dropped[eit.item_id] = "dedup_covered_by_p1"
+                continue
+            eit_use = eit
+            if pending_date_window_note and not (eit.text or "").startswith(pending_date_window_note):
+                eit_use = replace(eit, text=pending_date_window_note + (eit.text or ""))
+            p2_events.append(eit_use)
+            if measure() > limit:
+                p2_events.pop()
+                if defer_on_cap:
+                    deferred_temp_events.append(eit)
+                else:
+                    dropped[eit.item_id] = "p2_event_exceeded_budget"
+            else:
+                pending_date_window_note = ""
+
+        for bit in b_cands:
+            if defer_expanded_roots and bit.span.root_id in expanded_primary_roots:
+                deferred_broad.append(bit)
+                continue
+            if bit.span.root_id in packed_roots or bit.span.root_id in broad_packed_roots:
+                dedup_skipped += 1
+                dropped[bit.item_id] = "dedup_broad_covered_by_p1"
+                continue
+            seg = str(bit.metadata.get("segment") or "")
+            if seg and broad_seg_counts[seg] >= 3:
+                dropped[bit.item_id] = "p2_broad_bucket_cap"
+                continue
+            p2_broad.append(bit)
+            if measure() <= limit:
+                if seg:
+                    broad_seg_counts[seg] += 1
+                broad_packed_roots.add(bit.span.root_id)
+            else:
+                p2_broad.pop()
+                if defer_on_cap:
+                    deferred_broad.append(bit)
+                else:
+                    dropped[bit.item_id] = "p2_broad_exceeded_budget"
+
+        for vit in v_cands:
+            if defer_expanded_roots and vit.span.root_id in expanded_primary_roots:
+                deferred_verb.append(vit)
+                continue
+            if _is_duplicate_of_packed(vit, packed_roots, packed_coords, packed_user_texts):
+                dedup_skipped += 1
+                dropped[vit.item_id] = "dedup_covered"
+                continue
+            p2_verbatim.append(vit)
+            added_clue = False
+            if vit.date_clue_text:
+                p2_date_clues.append((vit.date_clue_text, (vit.item_id,)))
+                added_clue = True
+            if measure() <= limit:
+                _register_packed(vit, packed_roots, packed_coords, packed_user_texts)
+            else:
+                # Atomic date-clue fallback: never emit orphan date clue; try salvaging verbatim alone
+                if added_clue:
+                    p2_date_clues.pop()
+                    if measure() <= limit:
+                        _register_packed(vit, packed_roots, packed_coords, packed_user_texts)
+                        continue
+                p2_verbatim.pop()
+                if defer_on_cap:
+                    deferred_verb.append(vit)
+                else:
+                    dropped[vit.item_id] = "p2_verbatim_exceeded_budget"
+
+        for eit in o_ev:
+            if defer_expanded_roots and eit.span.root_id in expanded_primary_roots:
+                deferred_ord_events.append(eit)
+                continue
+            if eit.span.root_id in packed_roots:
+                dedup_skipped += 1
+                dropped[eit.item_id] = "dedup_covered"
+                continue
+            p2_events.append(eit)
+            if measure() <= limit:
+                packed_roots.add(eit.span.root_id)
+            else:
+                p2_events.pop()
+                if defer_on_cap:
+                    deferred_ord_events.append(eit)
+                else:
+                    dropped[eit.item_id] = "p2_event_exceeded_budget"
+
+    _pack_p2_zone(
+        temp_event_cands,
+        broad_cands,
+        verb_cands,
+        ord_event_cands,
+        p2_phase_cap,
+        defer_expanded_roots=bool(expanded_primary_items),
+        defer_on_cap=p2_phase_cap < total_budget,
+    )
 
     tokens_after_p2 = measure()
     p2_tokens_used = max(0, tokens_after_p2 - tokens_after_p1)
-    p2_floor_returned = max(0, p2_floor - p2_tokens_used)
 
-    # --- Phase 3: Surplus Refill (return unused P2 slack + post-eviction small-item recovery) ---
+    # --- Phase 3: Universal Priority Surplus Packing ---
+    # Order when dynamic-K expanded primaries exist:
+    #   3A: Core continuous physical neighbors (`p3_neighbors`, anchored to core P1, bounded by fair share)
+    #   3B: Elastic dynamic-K expanded primaries (`#max_primary+1 .. eff_top_k`) + skipped core recovery + G8 unfold
+    #   3C: Remaining `p3_neighbors` -> deferred overflow P2 -> `p3_recent`
     reclaimed_items = 0
+    recents = [it for it in adj.refill_candidates if it.channel == ChannelKind.RECENT]
 
-    # 3a. Post-eviction small-item recovery for primary items that only missed p1_cap but fit now in total_budget
+    def _prioritize_neighbors(
+        cands: Sequence[EvidenceItem],
+        anchor_rank: dict[str, int],
+        anchor_turn: dict[str, int],
+    ) -> list[EvidenceItem]:
+        def _key(pair: tuple[int, EvidenceItem]) -> tuple[int, int, int, float, int]:
+            orig_idx, nit = pair
+            if not nit.anchor_ids:
+                return (0, 0, 0, -float(nit.score), orig_idx)
+            best_sr = len(anchor_rank)
+            best_dist = 999
+            for aid in nit.anchor_ids:
+                if aid in anchor_rank:
+                    sr = anchor_rank[aid]
+                    st = anchor_turn.get(aid)
+                    dist = abs(nit.turn - st) if (nit.turn is not None and st is not None) else 1
+                    if (sr, dist) < (best_sr, best_dist):
+                        best_sr = sr
+                        best_dist = dist
+            dist_tier = 0 if best_dist <= 1 else 1
+            return (dist_tier, best_sr, best_dist, -float(nit.score), orig_idx)
+
+        return [nit for _, nit in sorted(enumerate(cands), key=_key)]
+
+    remaining_neighbors: list[EvidenceItem] = []
+    tried_neighbor_ids: set[str] = set()
+
+    if expanded_primary_items:
+        # Phase 3A: Admit priority physical neighbors anchored to core P1 BEFORE dynamic-K tail `#19..#48`.
+        # Zero-cost no-op when no neighbor candidates exist (flat single-span corpora).
+        core_rank_by_root = {it.span.root_id: idx for idx, it in enumerate(p1_primary)}
+        core_turn_by_root = {it.span.root_id: it.turn for it in p1_primary if it.turn is not None}
+        core_neighbors = [
+            it for it in adj.refill_candidates
+            if it.channel == ChannelKind.NEIGHBOR and (not it.anchor_ids or core_rank_by_root.keys() & it.anchor_ids)
+        ]
+        if core_neighbors:
+            ordered_nbrs = _prioritize_neighbors(core_neighbors, core_rank_by_root, core_turn_by_root)
+            cur_before_3a = measure()
+            rem_before_3a = max(0, total_budget - cur_before_3a)
+            p3a_budget_cap = cur_before_3a + int(rem_before_3a * PRIORITY_P3_NEIGHBOR_BUDGET_SHARE)
+            admitted_3a = 0
+            for nit in ordered_nbrs:
+                tried_neighbor_ids.add(nit.item_id)
+                if _is_duplicate_of_packed(nit, packed_roots, packed_coords, packed_user_texts):
+                    dedup_skipped += 1
+                    dropped[nit.item_id] = "dedup_covered"
+                    continue
+                if admitted_3a >= MAX_PRIORITY_P3_NEIGHBORS:
+                    remaining_neighbors.append(nit)
+                    continue
+                p3_neighbors.append(nit)
+                cand_tok = measure()
+                within_share = (admitted_3a < MIN_PRIORITY_P3_NEIGHBORS) or (cand_tok <= p3a_budget_cap)
+                if cand_tok <= total_budget and within_share:
+                    _register_packed(nit, packed_roots, packed_coords, packed_user_texts)
+                    reclaimed_items += 1
+                    admitted_3a += 1
+                else:
+                    p3_neighbors.pop()
+                    remaining_neighbors.append(nit)
+
+        # Phase 3B: Pack elastic dynamic-K tail (`expanded_primary_items`) into `p1_primary` up to `total_budget`
+        tok_before_3b = measure()
+        prev_p1_len = len(p1_primary)
+        _pack_primary_slice(expanded_primary_items, total_budget, record_skipped=False, base_tokens=tok_before_3b)
+        if len(p1_primary) > prev_p1_len:
+            _surface_p1_clues(p1_primary[prev_p1_len:])
+        if deferred_anchored_deps:
+            _pack_anchored_deps(deferred_anchored_deps)
+        p1_tokens_total += max(0, measure() - tok_before_3b)
+
+    # Post-eviction small-item recovery for core primary items that only missed p1_cap but fit now in total_budget
     if profile.allow_eviction_refill and skipped_primary_for_space:
+        tok_before_rec = measure()
         for item in skipped_primary_for_space:
             if _is_duplicate_of_packed(item, packed_roots, packed_coords, packed_user_texts):
                 continue
@@ -948,33 +1095,40 @@ def _arbitrate_and_pack_once(
                         continue
                     text_overrides.pop(item.item_id, None)
             p1_primary.pop()
+        p1_tokens_total += max(0, measure() - tok_before_rec)
 
-    # 3b. Admit up to 2 highest-priority neighbors first (preserves cross-turn recall),
-    # then use remaining slack to un-fold compressed P1 primaries in rank order (Rank 0 -> 1 -> ...),
-    # then admit any remaining neighbors & recents.
-    primary_roots = {item.span.root_id for item in p1_primary}
-    neighbors = [
-        it for it in adj.refill_candidates
-        if it.channel == ChannelKind.NEIGHBOR and (not it.anchor_ids or primary_roots.intersection(it.anchor_ids))
-    ]
-    recents = [it for it in adj.refill_candidates if it.channel == ChannelKind.RECENT]
-
-    admitted_pre_neighbors = 0
-    remaining_neighbors: list[EvidenceItem] = []
-    for nit in neighbors:
-        if admitted_pre_neighbors < 2:
-            if _is_duplicate_of_packed(nit, packed_roots, packed_coords, packed_user_texts):
-                dedup_skipped += 1
-                dropped[nit.item_id] = "dedup_covered"
-                continue
-            p3_neighbors.append(nit)
-            if measure() <= total_budget:
-                _register_packed(nit, packed_roots, packed_coords, packed_user_texts)
-                reclaimed_items += 1
-                admitted_pre_neighbors += 1
-                continue
-            p3_neighbors.pop()
-        remaining_neighbors.append(nit)
+    if not expanded_primary_items:
+        # Original Phase 3b pre-unfold path when no dynamic-K expanded tail exists
+        primary_roots = {item.span.root_id for item in p1_primary}
+        neighbors = [
+            it for it in adj.refill_candidates
+            if it.channel == ChannelKind.NEIGHBOR and (not it.anchor_ids or primary_roots.intersection(it.anchor_ids))
+        ]
+        admitted_pre_neighbors = 0
+        for nit in neighbors:
+            if admitted_pre_neighbors < 2:
+                if _is_duplicate_of_packed(nit, packed_roots, packed_coords, packed_user_texts):
+                    dedup_skipped += 1
+                    dropped[nit.item_id] = "dedup_covered"
+                    continue
+                p3_neighbors.append(nit)
+                if measure() <= total_budget:
+                    _register_packed(nit, packed_roots, packed_coords, packed_user_texts)
+                    reclaimed_items += 1
+                    admitted_pre_neighbors += 1
+                    continue
+                p3_neighbors.pop()
+            remaining_neighbors.append(nit)
+    else:
+        # Also allow any neighbor anchored to a newly packed expanded primary in Phase 3C surplus
+        all_primary_roots = {item.span.root_id for item in p1_primary}
+        for nit in adj.refill_candidates:
+            if (
+                nit.channel == ChannelKind.NEIGHBOR
+                and nit.item_id not in tried_neighbor_ids
+                and (not nit.anchor_ids or all_primary_roots.intersection(nit.anchor_ids))
+            ):
+                remaining_neighbors.append(nit)
 
     # Cut 3 (L2 Phase 3b G8 Unfold Risk Control): only allow unfolding rank <= 1 compressed items
     # whose excluded delta carries positive NewInfo_proxy against packed P1.
@@ -993,12 +1147,14 @@ def _arbitrate_and_pack_once(
                 saved_override = text_overrides.pop(item.item_id)
                 new_tok = measure()
                 if new_tok <= total_budget:
+                    p1_tokens_total += max(0, new_tok - cur_tok)
                     cur_tok = new_tok
                     if cur_tok >= total_budget - 30:
                         break
                 else:
                     text_overrides[item.item_id] = saved_override
 
+    # Phase 3C: Surplus refill — remaining neighbors, deferred overflow P2, then `p3_recent`
     for nit in remaining_neighbors:
         if _is_duplicate_of_packed(nit, packed_roots, packed_coords, packed_user_texts):
             dedup_skipped += 1
@@ -1011,6 +1167,19 @@ def _arbitrate_and_pack_once(
         else:
             p3_neighbors.pop()
             dropped[nit.item_id] = "p3_neighbor_exceeded_budget"
+
+    if deferred_temp_events or deferred_broad or deferred_verb or deferred_ord_events:
+        tok_before_p2b = measure()
+        _pack_p2_zone(
+            deferred_temp_events,
+            deferred_broad,
+            deferred_verb,
+            deferred_ord_events,
+            total_budget,
+            defer_expanded_roots=False,
+            defer_on_cap=False,
+        )
+        p2_tokens_used += max(0, measure() - tok_before_p2b)
 
     for rit in recents:
         if _is_duplicate_of_packed(rit, packed_roots, packed_coords, packed_user_texts):
@@ -1026,12 +1195,13 @@ def _arbitrate_and_pack_once(
             dropped[rit.item_id] = "p3_recent_exceeded_budget"
 
     final_tokens = measure()
-    p3_refill_tokens = max(0, final_tokens - tokens_after_p2)
+    p2_floor_returned = max(0, p2_floor - p2_tokens_used)
+    p3_refill_tokens = max(0, final_tokens - p1_tokens_total - p2_tokens_used)
 
     ledger = BudgetLedger(
         total_budget=total_budget,
         p0_tokens=p0_tokens,
-        p1_tokens=tokens_after_p1,
+        p1_tokens=p1_tokens_total,
         p2_floor_requested=p2_floor,
         p2_tokens_used=p2_tokens_used,
         p2_floor_returned=p2_floor_returned,

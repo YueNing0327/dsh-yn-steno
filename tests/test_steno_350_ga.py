@@ -1199,3 +1199,601 @@ def test_n2_query_feature_cache_bit_exact_equivalence() -> None:
     diff = float(np.max(np.abs(np.asarray(tr_cached["raw"]) - np.asarray(tr_uncached["raw"]))))
     assert diff == 0.0
     assert sc_cached == sc_uncached
+
+
+# ---------------------------------------------------------------------------
+# 11. P0 Read-Side Regressions: Unsigned Note P2 Isolation & 4-Layer due_day
+# ---------------------------------------------------------------------------
+
+
+def test_p0_unsigned_direct_notes_never_reserve_p2_floor_end_to_end() -> None:
+    """Unsigned `_note_body` direct notes (new/add/confirm/edit/cancel/replace) must NOT
+    independently enter P2 or lock `p2_floor=600`, even with dense vec > 0 and CJK unigram overlap."""
+    now = datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc)
+    raw_records: list[dict] = [
+        {
+            "id": "t1",
+            "path": "session/dialog/s1.jsonl",
+            "start_line": 1,
+            "end_line": 1,
+            "session": "s1",
+            "turn": 1,
+            "timestamp": "2026-04-10T10:00:00+00:00",
+            "known_at": "2026-04-10T10:00:00+00:00",
+            "user": "我上个月买的那台富士相机是 X-T5 银色机身。",
+            "assistant": "好的，已记录你买的是富士 X-T5 银色机身。",
+            "text": "我上个月买的那台富士相机是 X-T5 银色机身。",
+        },
+        {
+            "id": "t2",
+            "path": "session/dialog/s1.jsonl",
+            "start_line": 2,
+            "end_line": 2,
+            "session": "s1",
+            "turn": 2,
+            "timestamp": "2026-04-12T10:00:00+00:00",
+            "known_at": "2026-04-12T10:00:00+00:00",
+            "user": "顺便配了一颗 35mm f/1.4 定焦镜头。",
+            "assistant": "收到，搭配 35mm f/1.4 镜头。",
+            "text": "顺便配了一颗 35mm f/1.4 定焦镜头。",
+        },
+    ]
+
+    # Inject a realistic mix of unsigned `reme/direct` notes across ALL ops (including edit/cancel/replace
+    # and _EVENT_UPDATE_RE keywords like "记住/改为/取消/以后都", plus common CJK chars "我/的/了").
+    ops_cycle = ("new", "add", "confirm", "edit", "replace", "cancel")
+    vec_scores: dict[str, float] = {"t1": 0.92, "t2": 0.85}
+    for i in range(1, 37):
+        op = ops_cycle[(i - 1) % len(ops_cycle)]
+        nid = f"note_{i}"
+        sup = [f"digest/prev_{i}.md"] if op in ("edit", "replace", "cancel") else []
+        raw_records.append(
+            {
+                "id": nid,
+                "path": f"digest/note_{i}.md",
+                "start_line": 1,
+                "end_line": 1,
+                "session": "s9",
+                "turn": 2,
+                "timestamp": f"2026-04-{(i % 15) + 1:02d}T09:00:00+00:00",
+                "known_at": f"2026-04-{(i % 15) + 1:02d}T09:00:00+00:00",
+                "user": "",
+                "assistant": "",
+                "text": f"日常杂项{i}：我记住以后都要改为每天喝温水，之前的咖啡习惯取消了。",
+                "supersedes_ids": sup,
+                "five4_op": op,
+                "five4_item": f"杂项{i}",
+                "five4_target": sup[0] if sup else "",
+                "extra": {
+                    "_note_body": True,
+                    "five4_op": op,
+                    "five4_item": f"杂项{i}",
+                    "five4_target": sup[0] if sup else "",
+                    "status": "active",
+                    "source_turn": 2,
+                },
+            }
+        )
+        # Positive dense similarity (just like real 0.6B embeddings) to verify vec > 0 does not leak P2
+        vec_scores[nid] = 0.52
+
+    ext_scores = {"t1": 5.0, "t2": 4.2}
+    pipe = StenoV3Pipeline(profile=PipelineProfile(max_primary=12, dynamic_primary_k=False, total_budget=4500))
+    # 1) Ordinary (non-temporal) query containing common CJK unigrams ("我/的/了"):
+    #    ZERO unsigned notes enter P2 verbatim or P2 events, and p2_floor_requested == 0.
+    receipt = pipe.run(
+        query="我买的那台相机是什么型号？",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert receipt.commit_ok and not receipt.commit_reject_reason
+    assert receipt.plan.p2_verbatim == ()
+    assert receipt.plan.p2_events == ()
+    assert receipt.plan.ledger.p2_floor_requested == 0
+    assert "X-T5" in receipt.text
+    assert "【相关原文】" not in receipt.text
+    assert "【关键状态与事件演进】" not in receipt.text
+
+    # 2) Temporal query ("之前"): unsigned notes STILL must not enter temporal P2 events in mixed corpora.
+    receipt_temp = pipe.run(
+        query="我之前买的那台相机是什么型号？",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert receipt_temp.commit_ok and not receipt_temp.commit_reject_reason
+    assert receipt_temp.plan.p2_verbatim == ()
+    assert all(not it.span.root_id.startswith("note_") for it in receipt_temp.plan.p2_events)
+
+
+def test_p0_anchored_edit_note_pulled_with_primary_while_unanchored_blocked() -> None:
+    """An unsigned `op=edit` note superseding a selected P1 primary MUST still be pulled into
+    `p1_anchored`, while an unanchored `op=edit` note MUST be dropped without locking `p2_floor`."""
+    now = datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc)
+    raw_records = [
+        {
+            "id": "old_hotel",
+            "path": "digest/hotel_v1.md",
+            "start_line": 1,
+            "end_line": 1,
+            "session": "s1",
+            "turn": 1,
+            "timestamp": "2026-04-10T10:00:00+00:00",
+            "known_at": "2026-04-10T10:00:00+00:00",
+            "user": "",
+            "assistant": "",
+            "text": "京都住宿预订了四条河原町酒店。",
+            "extra": {"_note_body": True, "five4_op": "new", "five4_item": "京都住宿", "status": "active"},
+        },
+        {
+            "id": "new_hotel",
+            "path": "digest/hotel_v2.md",
+            "start_line": 1,
+            "end_line": 1,
+            "session": "s2",
+            "turn": 5,
+            "timestamp": "2026-04-15T10:00:00+00:00",
+            "known_at": "2026-04-15T10:00:00+00:00",
+            "user": "",
+            "assistant": "",
+            "text": "最终换成岚山温泉旅馆。",
+            "supersedes_ids": ["digest/hotel_v1.md"],
+            "five4_op": "edit",
+            "five4_target": "digest/hotel_v1.md",
+            "extra": {
+                "_note_body": True,
+                "five4_op": "edit",
+                "five4_item": "京都住宿",
+                "five4_target": "digest/hotel_v1.md",
+                "status": "active",
+            },
+        },
+        {
+            "id": "unrelated_edit",
+            "path": "digest/other_v2.md",
+            "start_line": 1,
+            "end_line": 1,
+            "session": "s3",
+            "turn": 6,
+            "timestamp": "2026-04-16T10:00:00+00:00",
+            "known_at": "2026-04-16T10:00:00+00:00",
+            "user": "",
+            "assistant": "",
+            "text": "我改了健身房会员卡到城西分店。",
+            "supersedes_ids": ["digest/other_v1.md"],
+            "five4_op": "edit",
+            "five4_target": "digest/other_v1.md",
+            "extra": {
+                "_note_body": True,
+                "five4_op": "edit",
+                "five4_item": "健身房",
+                "five4_target": "digest/other_v1.md",
+                "status": "active",
+            },
+        },
+    ]
+    # Only `old_hotel` is scored by external ranker; `new_hotel` has zero lexical overlap with query "京都住宿".
+    # Test both default supersedes-monotone promotion (new_hotel enters P1 primary) AND non-monotone
+    # anchoring (old_hotel stays P1 primary while new_hotel is pulled into p1_anchored).
+    ext_scores = {"old_hotel": 8.0}
+    vec_scores = {"old_hotel": 0.90, "new_hotel": 0.10, "unrelated_edit": 0.35}
+
+    pipe_monotone = StenoV3Pipeline(profile=PipelineProfile(max_primary=1, dynamic_primary_k=False, total_budget=4500))
+    r_mono = pipe_monotone.run(
+        query="我的京都住宿定在哪儿？",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert r_mono.commit_ok
+    assert "new_hotel" in {it.span.root_id for it in (*r_mono.plan.p1_primary, *r_mono.plan.p1_anchored)}
+    assert "岚山温泉旅馆" in r_mono.text
+    assert r_mono.plan.p2_verbatim == ()
+    assert r_mono.plan.p2_events == ()
+    assert r_mono.plan.ledger.p2_floor_requested == 0
+    assert "健身房" not in r_mono.text
+
+    pipe_anchored = StenoV3Pipeline(
+        profile=PipelineProfile(
+            max_primary=1,
+            dynamic_primary_k=False,
+            enable_position_unbiased_rank=False,
+            total_budget=4500,
+        )
+    )
+    receipt = pipe_anchored.run(
+        query="我的京都住宿定在哪儿？",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert receipt.commit_ok
+    assert {it.span.root_id for it in receipt.plan.p1_primary} == {"old_hotel"}
+    assert "new_hotel" in {it.span.root_id for it in receipt.plan.p1_anchored}
+    assert "岚山温泉旅馆" in receipt.text
+    assert receipt.plan.p2_verbatim == ()
+    assert receipt.plan.p2_events == ()
+    assert receipt.plan.ledger.p2_floor_requested == 0
+    assert receipt.trace.l2_dropped.get("v54:unrelated_edit") == "unanchored_note_only"
+    assert "健身房" not in receipt.text
+
+
+def test_p0_due_day_four_layer_fixes() -> None:
+    """Regression coverage for all 4 layers of `due_day` fixes in `DueTimeIndex`."""
+    from reme.twinwake.steno_v3.due_time_index import DueTimeIndex, apply_due_time_boost
+
+    day = datetime.fromisoformat("2026-04-20T12:00:00+08:00")
+
+    # 1. Path-based explicit invalidation (`_path_to_rids`): supersedes_ids references path, not record_id
+    idx_path = DueTimeIndex()
+    idx_path.ingest_records(
+        [
+            {
+                "id": "note_rent_1",
+                "path": "digest/rent_v1.md",
+                "turn": 1,
+                "timestamp": "2026-04-19T10:00:00+08:00",
+                "text": "提醒我明天交房租。",
+            },
+            {
+                "id": "note_rent_cancel",
+                "path": "digest/rent_v2.md",
+                "turn": 2,
+                "timestamp": "2026-04-19T15:00:00+08:00",
+                "text": "变更记录",
+                "five4_op": "cancel",
+                "supersedes_ids": ["digest/rent_v1.md"],
+            },
+        ]
+    )
+    assert "note_rent_1" in idx_path.invalidated_ids
+    assert idx_path.query(day) == []
+
+    # 2. `op="edit"` with explicit unrelated target and NO cancel/reschedule cue must NOT implicitly kill
+    idx_edit = DueTimeIndex()
+    idx_edit.ingest_records(
+        [
+            {
+                "id": "t_dental",
+                "path": "session/s1.jsonl",
+                "session_id": "s1",
+                "turn": 1,
+                "timestamp": "2026-04-19T09:00:00+08:00",
+                "user": "提醒我明天去瑞尔医院复查牙科。",
+            },
+            {
+                "id": "note_edit_other",
+                "path": "digest/edit_other.md",
+                "session_id": "s1",
+                "turn": 2,
+                "timestamp": "2026-04-19T14:00:00+08:00",
+                "text": "瑞尔医院复查牙科的交通路线补充：地铁二号线直达。",
+                "five4_op": "edit",
+                "supersedes_ids": ["digest/route_v1.md"],
+            },
+        ]
+    )
+    assert "t_dental" not in idx_edit.invalidated_ids
+    assert [e.record_id for e, _ in idx_edit.query(day)] == ["t_dental"]
+
+    # 3. Long multi-sentence turn: cancel cue in Sentence 2 must NOT use Sentence 1 tokens to kill another reminder
+    idx_sent = DueTimeIndex()
+    idx_sent.ingest_records(
+        [
+            {
+                "id": "t_rent",
+                "session_id": "s1",
+                "turn": 1,
+                "timestamp": "2026-04-19T08:00:00+08:00",
+                "user": "提醒我明天交房租给张房东。",
+            },
+            {
+                "id": "t_mixed",
+                "session_id": "s1",
+                "turn": 2,
+                "timestamp": "2026-04-19T16:00:00+08:00",
+                "user": "刚才跟张房东聊了交房租的细节。另外上周的宽带维修预约已经取消了。",
+            },
+        ]
+    )
+    assert "t_rent" not in idx_sent.invalidated_ids
+    assert [e.record_id for e, _ in idx_sent.query(day)] == ["t_rent"]
+
+    # 4. Same-turn verbatim + derived note dedup (preferring verbatim) + pre-topK `exclude_ids` backfill
+    idx_dedup = DueTimeIndex()
+    idx_dedup.ingest_records(
+        [
+            {
+                "id": "t10",
+                "session_id": "s1",
+                "turn": 10,
+                "timestamp": "2026-04-19T09:00:00+08:00",
+                "user": "提醒我明天上午提交季度报告。",
+            },
+            {
+                "id": "n10",
+                "session_id": "s1",
+                "turn": 10,
+                "source_turn": 10,
+                "timestamp": "2026-04-19T09:00:00+08:00",
+                "text": "提醒我明天上午提交季度报告。",
+            },
+            {
+                "id": "t20",
+                "session_id": "s1",
+                "turn": 20,
+                "timestamp": "2026-04-19T10:00:00+08:00",
+                "user": "提醒我明天下午去银行续签。",
+            },
+            {
+                "id": "t30",
+                "session_id": "s1",
+                "turn": 30,
+                "timestamp": "2026-04-19T11:00:00+08:00",
+                "user": "提醒我明天晚上接机。",
+            },
+            {
+                "id": "t40",
+                "session_id": "s1",
+                "turn": 40,
+                "timestamp": "2026-04-19T12:00:00+08:00",
+                "user": "提醒我明天给妈妈打电话。",
+            },
+        ]
+    )
+    # Without exclusion: t10+n10 dedup to 1 slot (verbatim t10 wins over n10) -> top-3 are 3 distinct turns
+    top3_ids = [e.record_id for e, _ in idx_dedup.query(day, top_k=3)]
+    assert len(top3_ids) == 3
+    assert "n10" not in top3_ids
+    # With t20 excluded pre-topK: remaining 3 distinct active turns backfill cleanly
+    _, clues = apply_due_time_boost(idx_dedup, "你好", day, {}, exclude_ids=frozenset({"t20"}))
+    assert set(clues.keys()) == {"t10", "t30", "t40"}
+
+
+def test_p0_verbatim_cap_preserves_date_clue_and_l3_renders_p1_due_clue() -> None:
+    """`build_verbatim_channel[:28]` must preserve `date_clue_text` items ahead of >28 updates,
+    and `l3_arbiter` must surface P1 due clues into `【今日事项线索】` without altering `[user @ ts]`."""
+    from reme.twinwake.steno_v3.due_runtime import DueRequest, DueSnapshotCache
+    from reme.twinwake.steno_v3.l1_channels import build_verbatim_channel
+
+    now = datetime.fromisoformat("2026-04-20T12:00:00+08:00")
+    raw_records: list[dict] = []
+    # 35 spoken update turns matching the query strongly (> 28 cap)
+    for i in range(1, 36):
+        raw_records.append(
+            {
+                "id": f"upd_{i}",
+                "path": "session/dialog/s1.jsonl",
+                "start_line": i,
+                "end_line": i,
+                "session": "s1",
+                "turn": i,
+                "timestamp": f"2026-04-{(i % 15) + 1:02d}T10:00:00+08:00",
+                "known_at": f"2026-04-{(i % 15) + 1:02d}T10:00:00+08:00",
+                "user": f"项目气象站更新第{i}条：今日天气预报模块配置已调整。",
+                "assistant": f"已记录第{i}条天气预报模块更新。",
+                "five4_op": "update",
+                "five4_item": f"气象站{i}",
+            }
+        )
+    # 1 due reminder with ZERO lexical overlap with query "今日天气预报"
+    due_user_text = "提醒我明天提交季度审计材料。"
+    raw_records.append(
+        {
+            "id": "t_due",
+            "path": "session/dialog/s2.jsonl",
+            "start_line": 1,
+            "end_line": 1,
+            "session": "s2",
+            "turn": 40,
+            "timestamp": "2026-04-19T11:00:00+08:00",
+            "known_at": "2026-04-19T11:00:00+08:00",
+            "user": due_user_text,
+            "assistant": "好的，明天提醒你提交季度审计材料。",
+        }
+    )
+
+    # 1) Direct L1 check: [:28] truncation preserves `t_due`'s date_clue_text despite >28 higher-BM25 updates
+    view = build_authorized_view(query="今日天气预报", raw_records=raw_records, now=now)
+    v_items = build_verbatim_channel(view)
+    assert len(v_items) == 28
+    assert any(it.span.root_id == "t_due" and it.date_clue_text for it in v_items)
+
+    # 2) Full pipeline with DueRequest: P1 delivers verbatim `t_due` AND renders 【今日事项线索】
+    due_req = DueRequest(DueSnapshotCache(), now, "daily")
+    ext_scores = {f"upd_{i}": 5.0 - 0.05 * i for i in range(1, 20)}
+    pipe = StenoV3Pipeline(profile=PipelineProfile(max_primary=12, total_budget=4500), due_request=due_req)
+    receipt = pipe.run(
+        query="今日天气预报",
+        raw_records=raw_records,
+        now=now,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert receipt.commit_ok and not receipt.commit_reject_reason
+    assert "t_due" in due_req.hits
+    assert any(it.span.root_id == "t_due" for it in receipt.plan.p1_primary)
+    assert f"[user @ 2026-04-19T11:00:00+08:00] {due_user_text}" in receipt.text
+    assert "【今日事项线索】" in receipt.text
+    clue_sec = receipt.text.split("【今日事项线索】", 1)[1].split("【作答契约】", 1)[0]
+    assert "提交季度审计材料" in clue_sec
+
+
+# ---------------------------------------------------------------------------
+# 12. Universal Packing Priority (dynamic_primary_k=True + p3_neighbors Fair Share)
+# ---------------------------------------------------------------------------
+
+
+def test_universal_pack_priority_neighbors_not_starved_under_dynamic_primary_k() -> None:
+    """With `dynamic_primary_k=True` and physical neighbors present:
+      1) Core P1 (`#1..max_primary`) packs first;
+      2) Priority continuous physical neighbors (`p3_neighbors`, including any sitting in `#max_primary+1..48`)
+         are admitted in Phase 3A BEFORE the dynamic-K tail (`#max_primary+1..48`);
+      3) Remaining slack after Phase 3A STILL admits dynamic-K tail items into `p1_primary`
+         (neither neighbors nor expanded tail starves the other);
+      4) Zero duplicate roots across `p1_primary` & `p3_neighbors`, and final tokens <= hard budget."""
+    now = datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc)
+    # Build 60 consecutive turns (~75 tok each) on one continuous session path
+    raw_records: list[dict] = []
+    for i in range(1, 61):
+        ts = (datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc) + timedelta(hours=i * 4)).isoformat()
+        u_txt = (
+            f"第{i}轮工作沟通记录：关于北极星模块第{i}号子任务的参数、接口字段与联调进度确认。"
+        )
+        a_txt = (
+            f"收到，已记录北极星第{i}号子任务联调参数与负责人说明，后续按节点跟进。"
+        )
+        raw_records.append(
+            {
+                "id": f"t{i}",
+                "path": "session/dialog/continuous.jsonl",
+                "start_line": i,
+                "end_line": i,
+                "session": "s1",
+                "turn": i,
+                "timestamp": ts,
+                "known_at": ts,
+                "user": u_txt,
+                "assistant": a_txt,
+                "text": u_txt,
+            }
+        )
+
+    # Physical ±2 neighbors over all 60 continuous turns
+    neighbor_ids: dict[str, tuple[str, ...]] = {}
+    for i in range(1, 61):
+        nbrs = tuple(f"t{j}" for j in (i - 2, i - 1, i + 1, i + 2) if 1 <= j <= 60)
+        neighbor_ids[f"t{i}"] = nbrs
+
+    # Put 12 spaced core hits (t5, t10, t15, ..., t60? use t5,t10,...,t55 + t2 -> 12 seeds whose ±1 neighbors
+    # are NOT in core Top-12). Give the remaining 48 turns lower scores so dynamic_primary_k=True expands
+    # eff_top_k to 48, INCLUDING e.g. t6 (neighbor of rank-1 seed t5) at rank ~#35!
+    core_seeds = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 58]
+    core_set = set(core_seeds)
+    ext_scores: dict[str, float] = {}
+    vec_scores: dict[str, float] = {}
+    for rank_idx, tid in enumerate(core_seeds):
+        ext_scores[f"t{tid}"] = 100.0 - rank_idx * 1.0
+        vec_scores[f"t{tid}"] = 0.95 - rank_idx * 0.01
+
+    tail_tids = [i for i in range(1, 61) if i not in core_set]
+    # Place t6 (immediate +1 neighbor of #1 seed t5) deliberately deep in the expanded tail (#35)
+    tail_tids.remove(6)
+    tail_tids.insert(22, 6)
+    for pos, tid in enumerate(tail_tids):
+        ext_scores[f"t{tid}"] = 50.0 - pos * 0.5
+        vec_scores[f"t{tid}"] = 0.30 - pos * 0.002
+
+    # Choose a tight budget (~2,800 tok) where Top-12 core (~950 tok) leaves ~1,850 tok:
+    # previously dynamic_primary_k=True packed #13..#48 first and starved p3_neighbors to 0!
+    profile = PipelineProfile(
+        name="universal_pack_priority_test",
+        total_budget=2800,
+        supplement_floor=0,
+        max_primary=12,
+        max_primary_cap=48,
+        dynamic_primary_k=True,
+        dedup_alpha=0.0,
+        enable_compression_proposals=False,
+        neighbor_seed_limit=6,
+        neighbor_ids=neighbor_ids,
+    )
+    pipe = StenoV3Pipeline(profile=profile)
+    receipt = pipe.run(
+        query="北极星模块联调进度",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=(),
+    )
+    assert receipt.commit_ok and not receipt.commit_reject_reason
+    assert receipt.final_tokens <= 2800
+    assert count_tokens(receipt.text) == receipt.final_tokens
+
+    p1_roots = [it.span.root_id for it in receipt.plan.p1_primary]
+    nbr_roots = [it.span.root_id for it in receipt.plan.p3_neighbors]
+
+    # 1) All 12 core seeds packed in p1_primary
+    for tid in core_seeds:
+        assert f"t{tid}" in p1_roots[:12]
+
+    # 2) Physical neighbors are NOT starved (at least 3-6 neighbors packed, including deep-tail neighbor t6!)
+    assert len(nbr_roots) >= 3
+    assert "t6" in nbr_roots or "t4" in nbr_roots
+
+    # 3) Remaining budget after Phase 3A STILL packs expanded tail items into p1_primary!
+    assert len(p1_roots) > 12
+
+    # 4) Zero duplicate roots across p1_primary and p3_neighbors
+    assert set(p1_roots).isdisjoint(set(nbr_roots))
+
+
+def test_universal_pack_priority_no_neighbors_expands_to_cap48_and_respects_4500(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without neighbor candidates (flat single-span corpora):
+      1) Short-utterance corpus with `dynamic_primary_k=True` still expands up to `max_primary_cap=48`;
+      2) `S1_v2` post-refill `last-1` floor remains intact;
+      3) Strictly <= 4,500 cl100k_base tokens."""
+    _clear_ga_env(monkeypatch)
+    monkeypatch.setenv(ENV_DOWNSTREAM_V2, "1")
+    now = datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc)
+
+    raw_records: list[dict] = []
+    ext_scores: dict[str, float] = {}
+    vec_scores: dict[str, float] = {}
+    for i in range(1, 55):
+        ts = (datetime(2026, 2, 1, 8, 0, tzinfo=timezone.utc) + timedelta(hours=i * 6)).isoformat()
+        u_txt = f"Short note {i}: alpha metric value {i}."
+        a_txt = f"Ack {i}."
+        raw_records.append(
+            {
+                "id": f"s{i}",
+                "path": "session/s1.jsonl",
+                "start_line": i,
+                "end_line": i,
+                "session": "s1",
+                "turn": i,
+                "timestamp": ts,
+                "known_at": ts,
+                "user": u_txt,
+                "assistant": a_txt,
+                "text": u_txt,
+            }
+        )
+        # Make the latest turn s54 rank last so S1_v2 must recover it into the packet
+        ext_scores[f"s{i}"] = -10.0 if i == 54 else (100.0 - i)
+        vec_scores[f"s{i}"] = 0.50
+
+    profile = PipelineProfile(
+        total_budget=4500,
+        max_primary=12,
+        max_primary_cap=48,
+        dynamic_primary_k=True,
+        dedup_alpha=0.0,
+    )
+    receipt = StenoV3Pipeline(profile=profile).run(
+        query="alpha metric value",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=(),
+    )
+    assert receipt.commit_ok and not receipt.commit_reject_reason
+    assert receipt.final_tokens <= 4500
+    assert count_tokens(receipt.text) == receipt.final_tokens
+    assert receipt.plan.p3_neighbors == ()
+    # Dynamic-K expanded to full cap=48 (plus S1_v2 slack-appended s54 -> 49 total)
+    assert len(receipt.plan.p1_primary) >= 48
+    assert "s54" in {it.span.root_id for it in receipt.plan.p1_primary}

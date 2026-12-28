@@ -38,7 +38,7 @@ from .bilingual_temporal import (
     build_bilingual_event_channel,
     is_bilingual_temporal_query,
 )
-from .l1_channels import _BROAD_SUMMARY_RE
+from .l1_channels import _BROAD_SUMMARY_RE, _FIVE4_SUPERS_OPS
 from .l4_renderer import _get_cl100k_encoder, count_tokens
 
 _MILESTONE_SIGNAL_RE = re.compile(
@@ -138,18 +138,33 @@ def build_enhanced_event_channel(
         n_vc = (vec_scores[idx] / max_vc) if has_vec else 0.0
         rel = (0.65 * n_vc + 0.35 * n_bm) if has_vec else n_bm
 
+        is_unsigned_note = bool(rec.extra.get("_note_body") and not rec.user_text)
+        five4_op_norm = str(rec.extra.get("five4_op") or "").strip().lower()
         st = status_map.get(rec.record_id)
         # An inferred status (e.g. a completion verb) is not itself relevance.
-        declared = rec.extra.get("status") if rec.extra.get("_note_body") else None
+        raw_declared = str(rec.extra.get("status") or "").strip() if is_unsigned_note else ""
+        declared = raw_declared if (raw_declared and raw_declared.lower() != "active") else None
         if note_view and not declared and rel <= 0.0 and rec.record_id not in (external_rank_scores or {}):
             st = None
-        explicit_event = bool(
-            rec.extra.get("event_type") or rec.supersedes_ids or rec.extra.get("five4_op") or declared or st
-        )
+        if is_unsigned_note:
+            # Unsigned notes never independently reserve P2 via five4_op / supersedes / inferred status;
+            # only explicit event_type or explicit non-active declared status qualifies.
+            explicit_event = bool(rec.extra.get("event_type") or declared)
+        else:
+            explicit_event = bool(
+                rec.extra.get("event_type")
+                or rec.supersedes_ids
+                or five4_op_norm in _FIVE4_SUPERS_OPS
+                or st
+            )
         if explicit_event:
-            ev_label = st or str(rec.extra.get("event_type") or rec.extra.get("five4_op") or declared or "状态演进")
+            ev_label = (
+                str(rec.extra.get("event_type") or declared or "状态演进")
+                if is_unsigned_note
+                else (st or str(rec.extra.get("event_type") or rec.extra.get("five4_op") or "状态演进"))
+            )
             scored.append((rel + 0.25, idx, ev_label))
-        elif rel >= 0.48 and _EVENT_UPDATE_RE.search(body):
+        elif not is_unsigned_note and rel >= 0.48 and _EVENT_UPDATE_RE.search(body):
             scored.append((rel, idx, "偏好/指令演进"))
 
     scored.sort(key=lambda x: (-x[0], x[1]))

@@ -22,7 +22,7 @@ from .nextgen_v12.v12_bridge import (
 )
 from .steno_v3 import PipelineProfile, TOTAL_BUDGET
 from .steno_v3.due_runtime import DueRequest, DueSnapshotCache, daily_date, due_enabled
-from .steno_v3.l0_auth import build_authorized_view
+from .steno_v3.l0_auth import build_authorized_view, build_direct_policy_live_checker
 from .steno_v3.reme_adapter import (
     describe_fusion_strategy,
     evidence_map_to_records,
@@ -607,11 +607,31 @@ def _revocations(settings, context):
     return ids
 
 
+def _direct_policy_auth(step):
+    """Optionally load workspace direct_memory/policy.json (zero overhead when absent)."""
+    workspace_dir = None
+    metadata_dir = "metadata"
+    try:
+        config_value = getattr(step, "config_value", None)
+        if callable(config_value):
+            workspace_dir = config_value("workspace_dir")
+            metadata_dir = str(config_value("metadata_dir") or "metadata")
+    except Exception:
+        workspace_dir = None
+    if not workspace_dir:
+        workspace_dir = getattr(step, "workspace_path", None)
+    return build_direct_policy_live_checker(workspace_dir, metadata_dir=metadata_dir)
+
+
 def _authorized_fallback(step, settings, query, now, evidence, selected):
     """The legacy packer has no L0 or live commit gate. Never give it raw candidates."""
     if getattr(settings, "live_auth_checker", None) or _context_get(step.context, "live_auth_checker"):
         return {}
     vis = settings.visibility
+    policy_revoked, policy_checker = _direct_policy_auth(step)
+    revoked_ids = _revocations(settings, step.context)
+    if policy_revoked:
+        revoked_ids = revoked_ids | policy_revoked
     try:
         records = evidence_map_to_records(
             {key: evidence[key] for key in selected},
@@ -623,7 +643,8 @@ def _authorized_fallback(step, settings, query, now, evidence, selected):
             now=now,
             allowed_paths=vis.paths if vis else None,
             cutoff_turn=vis.cutoff_turn if vis else None,
-            revoked_ids=_revocations(settings, step.context),
+            revoked_ids=revoked_ids,
+            live_auth_checker=policy_checker,
         )
         return {rec.record_id: evidence[rec.record_id] for rec in view.records}
     except Exception:
@@ -683,6 +704,19 @@ async def _run_steno_v3_branch(
     cutoff_turn = vis.cutoff_turn if vis is not None else None
     revoked_ids = _revocations(settings, step.context)
     raw_live_auth_checker = getattr(settings, "live_auth_checker", None) or _context_get(step.context, "live_auth_checker")
+    policy_revoked, policy_checker = _direct_policy_auth(step)
+    if policy_revoked:
+        revoked_ids = revoked_ids | policy_revoked
+    if policy_checker is not None:
+        if callable(raw_live_auth_checker):
+            _upstream_checker = raw_live_auth_checker
+
+            def _combined_live_auth(root_id: str, path: str, version: str) -> bool:
+                return bool(policy_checker(root_id, path, version)) and bool(_upstream_checker(root_id, path, version))
+
+            raw_live_auth_checker = _combined_live_auth
+        else:
+            raw_live_auth_checker = policy_checker
     r4_enabled = is_steno_v3_r4_enabled()
 
     # Coalesce L0 entry checks across R4 pre-filtering (single or multi-query) and pipeline L0

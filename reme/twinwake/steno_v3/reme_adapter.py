@@ -484,6 +484,10 @@ def evidence_map_to_records(
         for flag in ("revoked", "_REVOKED", "secret", "_SECRET"):
             if meta.get(flag) is True or source.get(flag) is True:
                 rec[flag] = True
+        status_val = _first_present(meta, source, "status")
+        if status_val is not None:
+            rec["status"] = status_val
+            extra["status"] = status_val
         if not _FIVE4_KEYS.isdisjoint(meta) or not _FIVE4_KEYS.isdisjoint(source):
             for key, aliases in _FIVE4_FIELDS.items():
                 value = _first_present(meta, source, key, *aliases)
