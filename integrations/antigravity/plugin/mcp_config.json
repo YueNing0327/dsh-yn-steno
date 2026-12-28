@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "steno": {
+      "command": "node",
+      "args": [
+        "./server.mjs"
+      ],
+      "env": {
+        "STENO_ENABLE_LEGACY_REME_ALIAS": "0"
+      },
+      "tools": {
+        "steno_search": {
+          "eager": true
+        },
+        "steno_load": {
+          "eager": true
+        },
+        "steno_write": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

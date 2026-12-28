@@ -1,0 +1,12 @@
+{
+  "name": "steno",
+  "version": "3.4.1",
+  "description": "Steno: workspace-bound memory, automatic hot-layer injection, literal source checks and protected notes for Google Antigravity.",
+  "author": {
+    "name": "Steno"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YueNing0327/dsh-yn-steno"
+  }
+}

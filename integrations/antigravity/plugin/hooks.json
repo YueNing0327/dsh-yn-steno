@@ -1,0 +1,19 @@
+{
+  "steno-hot-layer": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/inject.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/inject.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
