@@ -49,7 +49,7 @@ try {
   assert.equal([...files].filter(f => f.startsWith(bundle)).length, runtime.length);
   await execFileAsync(process.execPath, ['--input-type=module', '-e', [
     "import {PLUGIN_VERSION} from './index.mjs';",
-    "if (PLUGIN_VERSION !== '3.4.1') process.exit(1);",
+    "if (PLUGIN_VERSION !== '3.5.1') process.exit(1);",
   ].join(' ')], { cwd: unpacked, windowsHide: true });
   console.log('[PASS] offline import + byte-identical bundled client core: ' + runtime.length + ' files');
 
@@ -92,17 +92,31 @@ try {
   const { stdout: count } = await execFileAsync(python, ['-I', '-B', '-X', 'utf8', '-c', String.raw`
 import re, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as wheel:
-    for name in wheel.namelist():
+    names = wheel.namelist()
+    for name in names:
+        if name.endswith('.pt'):
+            continue
         data = wheel.read(name)
         if data.startswith(b'\xef\xbb\xbf') or re.search(rb'(?<![A-Za-z])(?:F:[\\/]|C:[\\/]Users[\\/]1\b)', data, re.I):
             raise ValueError('BOM or machine-local path in ' + name)
-    print(len(wheel.namelist()))
+    pts = sorted(n for n in names if n.startswith('reme/twinwake/steno_v3/weights/r5_d2/') and n.endswith('.pt'))
+    expected_pts = [
+        'reme/twinwake/steno_v3/weights/r5_d2/d2_h2.pt',
+        'reme/twinwake/steno_v3/weights/r5_d2/delta.pt',
+        'reme/twinwake/steno_v3/weights/r5_d2/full.pt',
+        'reme/twinwake/steno_v3/weights/r5_d2/prior.pt',
+    ]
+    if pts != expected_pts:
+        raise ValueError(f'Missing r5_d2 .pt weights in wheel: {pts}')
+    if 'reme/direct/shared_embedding/server.py' not in names:
+        raise ValueError('Missing reme/direct/shared_embedding/server.py in wheel')
+    print(len(names))
 `, path.join(unpacked, wheelFiles[0])], { windowsHide: true });
   console.log('[PASS] wheel hygiene: ' + count.trim() + ' entries');
 
   const pkg = JSON.parse(await readFile(path.join(unpacked, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@yuening0327/dsh-steno-plugin');
-  assert.equal(pkg.version, '3.4.1');
+  assert.equal(pkg.version, '3.5.1');
   assert.equal(pkg.repository.url, 'git+https://github.com/YueNing0327/dsh-yn-steno.git');
   for (const file of files) {
     assert.doesNotMatch(file, /(?:^|\/)(?:instance-token|\.env|\.venv|__pycache__|node_modules)(?:$|\/)/);

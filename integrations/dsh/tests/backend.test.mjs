@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { startBackend } from '../plugins/dsh-steno-plugin/package/lib/backend.mjs';
+import {
+  resolveSharedModelDir, shouldManageSharedEmbedding, startBackend, startSharedEmbedding,
+} from '../plugins/dsh-steno-plugin/package/lib/backend.mjs';
+import { SpaceRegistry } from '../plugins/dsh-steno-plugin/package/lib/space-registry.mjs';
 
 function fixture(t) {
   const rootDir = mkdtempSync(join(tmpdir(), 'steno-backend-'));
@@ -104,4 +107,140 @@ test('auth failure, unhealthy response and cancelled startup reap only the owned
   assert.equal(calls.length, 3);
   assert.ok(calls.every(call => call.stopped));
   assert.equal(existsSync(join(a.dataDir, 'steno-managed.pid')), false);
+});
+
+test('3.5.1 managed backend defaults STENO_35_GA_ENABLED=1, STENO_REEXTRACT_JOINT_06B=1, REME_STENO_DIRECT=1 and respects explicit overrides', async t => {
+  const { a, b, deps, calls } = fixture(t);
+  const hDefault = await startBackend(a, deps);
+  t.after(() => hDefault.dispose());
+  const envDefault = calls[0].options.env;
+  assert.equal(envDefault.REME_STENO_V3, '1');
+  assert.equal(envDefault.REME_STENO_V3_R4, '1');
+  assert.equal(envDefault.REME_STENO_DIRECT, '1');
+  assert.equal(envDefault.STENO_35_GA_ENABLED, '1');
+  assert.equal(envDefault.STENO_REEXTRACT_JOINT_06B, '1');
+
+  const hOverride = await startBackend(b, {
+    ...deps,
+    env: {
+      ...deps.env,
+      STENO_35_GA_ENABLED: '0',
+      STENO_REEXTRACT_JOINT_06B: '0',
+      REME_STENO_DIRECT: '0',
+    },
+  });
+  t.after(() => hOverride.dispose());
+  const envOverride = calls[1].options.env;
+  assert.equal(envOverride.STENO_35_GA_ENABLED, '0');
+  assert.equal(envOverride.STENO_REEXTRACT_JOINT_06B, '0');
+  assert.equal(envOverride.REME_STENO_DIRECT, '0');
+});
+
+test('native shared 0.6B service lifecycle, unified cache modelDir, token hygiene, and SpaceRegistry multi-space wiring', async t => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'steno-shared-emb-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+
+  // Unified cache path resolution prefers STENO_MODEL_CACHE_DIR/steno-qwen3-embedding-0.6b-v2-mrl
+  const cacheDir = join(rootDir, 'cache');
+  const unifiedModelDir = join(cacheDir, 'steno-qwen3-embedding-0.6b-v2-mrl');
+  mkdirSync(unifiedModelDir, { recursive: true });
+  writeFileSync(join(unifiedModelDir, 'config.json'), '{}');
+  writeFileSync(join(unifiedModelDir, 'model.safetensors'), 'stub');
+  assert.equal(resolveSharedModelDir({ STENO_MODEL_CACHE_DIR: cacheDir }, rootDir), unifiedModelDir);
+
+  // Activation policy: 2+ managed spaces auto-enable; single space or external openai disables
+  assert.equal(shouldManageSharedEmbedding([{ id: 'a', managed: true }], {}), false);
+  assert.equal(shouldManageSharedEmbedding([{ id: 'a', managed: true }, { id: 'b', managed: true }], {}), true);
+  assert.equal(
+    shouldManageSharedEmbedding([{ id: 'a', managed: true }, { id: 'b', managed: true }], { EMBEDDING_BACKEND: 'openai' }),
+    false,
+  );
+  assert.equal(
+    shouldManageSharedEmbedding([{ id: 'a', managed: true }, { id: 'b', managed: true }], { STENO_SHARED_EMBEDDING_MANAGED: '0' }),
+    false,
+  );
+  assert.equal(
+    shouldManageSharedEmbedding([{ id: 'a', managed: true }], { STENO_SHARED_EMBEDDING_MANAGED: '1' }),
+    true,
+  );
+
+  // Rejects forbidden legacy 4B port 18883
+  await assert.rejects(
+    startSharedEmbedding({
+      rootDir, homeDir: rootDir,
+      env: { STENO_PYTHON: process.execPath, STENO_SHARED_EMBEDDING_PORT: '18883' },
+    }),
+    /Invalid STENO_SHARED_EMBEDDING_PORT/,
+  );
+
+  // End-to-end SpaceRegistry multi-space test: spawns 1 shared 0.6B service + 2 space workers
+  const spawned = [];
+  const spawnImpl = (exe, args, options) => {
+    const child = new EventEmitter();
+    const call = { exe, args, options, child, stopped: false };
+    spawned.push(call);
+    child.pid = 9100000 + spawned.length;
+    child.stdout = new EventEmitter();
+    child.stdin = {
+      end() {
+        if (!call.stopped) {
+          call.stopped = true;
+          child.emit('exit', 0);
+        }
+      },
+    };
+    setImmediate(() => {
+      if (args.includes('reme.direct.shared_embedding.server')) {
+        child.stdout.emit('data', Buffer.from('STENO_SHARED_EMBEDDING_LISTENING 18922\n'));
+      } else {
+        child.stdout.emit('data', Buffer.from('STENO_LISTENING\r\n'));
+      }
+    });
+    return child;
+  };
+  const healthTokens = [];
+  const fetchImpl = async (url, req) => {
+    if (url.endsWith('/health')) {
+      healthTokens.push(req.headers['X-Steno-Embedding-Token']);
+      return Response.json({ ok: true, engine_loaded: true, dimensions: 1024 });
+    }
+    return Response.json({ success: true, metadata: { health: { healthy: true } } });
+  };
+
+  const registry = new SpaceRegistry(
+    { logger: { info() {}, warn() {}, error() {} } },
+    { workspaceDir: rootDir, spaces: [{ id: 'default' }, { id: 'science' }] },
+    {
+      rootDir, homeDir: rootDir,
+      env: { STENO_PYTHON: process.execPath, STENO_MODEL_CACHE_DIR: cacheDir },
+      spawnImpl, fetchImpl,
+    },
+  );
+  await registry.update();
+
+  assert.equal(spawned.length, 3, 'Expected 1 shared 0.6B server + 2 managed space workers');
+  const sharedCall = spawned[0];
+  assert.ok(sharedCall.args.includes('reme.direct.shared_embedding.server'));
+  assert.ok(sharedCall.args.includes('--exit-on-stdin-eof'));
+  assert.ok(sharedCall.args.includes('--model-dir'));
+  assert.equal(sharedCall.args[sharedCall.args.indexOf('--model-dir') + 1], unifiedModelDir);
+  assert.equal(sharedCall.args[sharedCall.args.indexOf('--allowed-spaces') + 1], 'default,science');
+  const tokenFile = sharedCall.args[sharedCall.args.indexOf('--token-file') + 1];
+  const tokenValue = readFileSync(tokenFile, 'utf8').trim();
+  assert.ok(tokenValue.length >= 64);
+  assert.equal(healthTokens[0], tokenValue);
+  assert.ok(!sharedCall.args.join(' ').includes(tokenValue), 'Token must never appear in CLI args');
+  assert.equal(existsSync(join(rootDir, 'control', 'shared-embedding.pid')), true);
+
+  for (const workerCall of spawned.slice(1)) {
+    assert.equal(workerCall.options.env.EMBEDDING_BACKEND, 'shared_embedding');
+    assert.equal(workerCall.options.env.STENO_SHARED_EMBEDDING_URL, 'http://127.0.0.1:18922');
+    assert.equal(workerCall.options.env.STENO_SHARED_EMBEDDING_TOKEN_FILE, tokenFile);
+    assert.equal(workerCall.options.env.STENO_35_GA_ENABLED, '1');
+    assert.equal(workerCall.options.env.STENO_REEXTRACT_JOINT_06B, '1');
+  }
+
+  await registry.dispose();
+  assert.ok(spawned.every(call => call.stopped), 'Dispose must stop both space workers and shared 0.6B server');
+  assert.equal(existsSync(join(rootDir, 'control', 'shared-embedding.pid')), false);
 });

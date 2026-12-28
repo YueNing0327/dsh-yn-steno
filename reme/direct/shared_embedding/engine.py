@@ -38,6 +38,7 @@ from .contract import (
     compute_file_sha256,
     compute_model_fingerprint,
     format_embedding_input,
+    resolve_model_dir,
     validate_dimensions,
 )
 
@@ -77,7 +78,7 @@ class LocalHFCPUFP32Engine(EmbeddingEngine):
     def __init__(
         self,
         *,
-        model_dir: str | Path = DEFAULT_MODEL_DIR,
+        model_dir: str | Path | None = None,
         model_id: str = DEFAULT_MODEL_ID,
         expected_weights_sha256: str = EXPECTED_WEIGHTS_SHA256,
         dimensions: int = REQUIRED_DIMENSIONS,
@@ -87,7 +88,7 @@ class LocalHFCPUFP32Engine(EmbeddingEngine):
         transformers_module: Any = None,
     ) -> None:
         validate_dimensions(dimensions)
-        self._model_dir = Path(model_dir)
+        self._model_dir = Path(resolve_model_dir(model_dir))
         self._verify_weights_sha256 = bool(verify_weights_sha256)
         self._cpu_threads = int(cpu_threads) if cpu_threads is not None else None
         if self._cpu_threads is not None and self._cpu_threads <= 0:

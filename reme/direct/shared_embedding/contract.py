@@ -12,6 +12,7 @@ This module encodes the immutable Steno 3.4.1 / 0.6B shared-embedding contract:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -37,7 +38,9 @@ REQUIRED_POOLING: str = "last_token"
 REQUIRED_NORMALIZE: str = "l2"
 
 DEFAULT_MODEL_ID: str = "YueNing0327/steno-qwen3-embedding-0.6b-v2-mrl"
-DEFAULT_MODEL_DIR: str = str(Path.home() / ".steno" / "models" / "qwen3-0.6b-v2-mt-mrl")
+DEFAULT_MODEL_CACHE_SUBDIR: str = "steno-qwen3-embedding-0.6b-v2-mrl"
+LEGACY_MODEL_DIR: str = str(Path.home() / ".steno" / "models" / "qwen3-0.6b-v2-mt-mrl")
+DEFAULT_MODEL_DIR: str = str(Path.home() / ".cache" / "steno" / "models" / DEFAULT_MODEL_CACHE_SUBDIR)
 EXPECTED_WEIGHTS_FILENAME: str = "model.safetensors"
 EXPECTED_WEIGHTS_SHA256: str = "3322a67a21d9d3b6e91b27367a149b8b49b0e4e876e33953dab4b4854a70bdac"
 
@@ -564,6 +567,49 @@ def verify_remote_fingerprint(
             f"Response header {WEIGHTS_SHA256_HEADER} mismatch: got {header_weights_sha256!r}, "
             f"expected {expected.weights_sha256!r}.",
         )
+
+
+def _is_valid_model_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and (path / "config.json").is_file()
+        and (path / EXPECTED_WEIGHTS_FILENAME).is_file()
+    )
+
+
+def resolve_model_dir(
+    model_dir: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | os._Environ[str] | None = None,
+) -> str:
+    """Resolve the local 0.6B model directory, unifying STENO_MODEL_CACHE_DIR with legacy paths."""
+    if model_dir is not None and str(model_dir).strip():
+        return str(model_dir).strip()
+    src = os.environ if env is None else env
+    explicit = str(src.get(ENV_SHARED_EMBEDDING_MODEL_DIR, "") or "").strip()
+    if explicit:
+        return explicit
+
+    candidates: list[Path] = []
+    cache_dir = str(src.get("STENO_MODEL_CACHE_DIR", "") or "").strip()
+    if cache_dir:
+        cpath = Path(cache_dir)
+        candidates.append(cpath / DEFAULT_MODEL_CACHE_SUBDIR)
+        candidates.append(cpath)
+    hf_home = str(src.get("HF_HOME", "") or "").strip()
+    if hf_home:
+        hf_path = Path(hf_home)
+        candidates.append(hf_path / DEFAULT_MODEL_CACHE_SUBDIR)
+        candidates.append(hf_path)
+    candidates.append(Path(DEFAULT_MODEL_DIR))
+    candidates.append(Path(LEGACY_MODEL_DIR))
+
+    for cand in candidates:
+        if _is_valid_model_dir(cand):
+            return str(cand)
+    if cache_dir:
+        return str(Path(cache_dir) / DEFAULT_MODEL_CACHE_SUBDIR)
+    return DEFAULT_MODEL_DIR
 
 
 def resolve_token_from_options(

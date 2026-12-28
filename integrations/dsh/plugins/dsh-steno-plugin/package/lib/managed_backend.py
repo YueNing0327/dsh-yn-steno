@@ -41,6 +41,17 @@ except ImportError:  # pragma: no cover - compatibility with ReMe builds lacking
     HostContinuationScope = None
     ModelPolicy = None
 
+try:
+    from reme.direct.shared_embedding import (
+        SharedEmbeddingClientConfig,
+        bind_shared_embedding_to_app,
+        register_shared_embedding_backend,
+    )
+except ImportError:  # pragma: no cover - compatibility with ReMe builds lacking shared_embedding
+    SharedEmbeddingClientConfig = None
+    bind_shared_embedding_to_app = None
+    register_shared_embedding_backend = None
+
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "on", "yes"})
 ENV_REEXTRACT_JOINT_06B = "STENO_REEXTRACT_JOINT_06B"
 _JOINT_MODULE_NAME = "reme.direct.joint"
@@ -443,9 +454,14 @@ def model_settings(settings=None):
     # Only bootstrap writes the shared model cache; workers read local weights.
     components = {}
     host_model = bool((settings or {}).get("hostModel"))
-    backend = os.getenv("EMBEDDING_BACKEND", "local_hf")
-    if backend == "local_hf":
-        components["as_embedding"] = {"default": {"local_files_only": True}}
+    tokenizer_backend = os.getenv("STENO_TOKENIZER_BACKEND", "").strip()
+    if tokenizer_backend:
+        components["tokenizer"] = {"default": {"backend": tokenizer_backend}}
+    backend = os.getenv("EMBEDDING_BACKEND", "local_hf").strip() or "local_hf"
+    if backend in {"local_hf", "shared_embedding"}:
+        # For shared_embedding, local_hf acts as a zero-I/O pre-start placeholder until
+        # bind_shared_embedding_to_app() binds SharedEmbeddingAsEmbedding before app.start().
+        components["as_embedding"] = {"default": {"backend": "local_hf", "local_files_only": True}}
     elif backend == "openai":
         components["as_embedding"] = {
             "default": {
@@ -543,7 +559,25 @@ def build_managed_app(
     if extra_jobs:
         job_overrides.update(extra_jobs)
 
-    config = resolve_app_config(
+    resolve_env = None
+    shared_emb_cfg = None
+    if os.getenv("EMBEDDING_BACKEND", "local_hf").strip() == "shared_embedding":
+        if (
+            SharedEmbeddingClientConfig is None
+            or bind_shared_embedding_to_app is None
+            or register_shared_embedding_backend is None
+        ):
+            raise RuntimeError(
+                "EMBEDDING_BACKEND=shared_embedding requested, but reme.direct.shared_embedding is unavailable",
+            )
+        shared_emb_cfg = SharedEmbeddingClientConfig.from_env(space_id=space_id)
+        resolve_env = dict(os.environ)
+        for _legacy_key in ("EMBEDDING_BACKEND", "EMBEDDING_BASE_URL", "EMBEDDING_MODEL_NAME", "EMBEDDING_API_KEY"):
+            resolve_env.pop(_legacy_key, None)
+        resolve_env["EMBEDDING_BACKEND"] = "local_hf"
+        resolve_env["STENO_EMBEDDING_ENABLED"] = "1"
+
+    resolve_kwargs = dict(
         log_config=False,
         enable_logo=False,
         log_to_file=False,
@@ -558,6 +592,10 @@ def build_managed_app(
         },
         jobs=job_overrides,
     )
+    if resolve_env is not None:
+        resolve_kwargs["_environment"] = resolve_env
+
+    config = resolve_app_config(**resolve_kwargs)
     # Steno's own lifespan recovers the watched Markdown index before serving jobs.
     # Expose hardened direct_reextract and direct_queue (safe stats + authorized recovery;
     # submit_receipt and untrusted parameters remain locked down in DirectQueueStep).
@@ -571,6 +609,15 @@ def build_managed_app(
     _apply_direct_step_policy(config, allow_remote=allow_remote)
 
     app = Application(**config)
+    if shared_emb_cfg is not None:
+        register_shared_embedding_backend(app)
+        bind_shared_embedding_to_app(
+            app,
+            shared_emb_cfg,
+            component_name="default",
+            embedding_store_name="default",
+            verify_on_start=False,
+        )
     app.context.metadata[META_SPACE_ID_KEY] = space_id
     app.context.metadata[META_REEXTRACT_GRANT_KEY] = None
     attach_joint_reextract_hook(app, settings=settings, space_id=space_id, hook=reextract_lifecycle_hook)

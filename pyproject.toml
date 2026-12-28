@@ -120,9 +120,10 @@ packages = { find = { where = ["."], include = ["reme", "reme.*"], exclude = ["r
 include-package-data = true
 
 [tool.setuptools.package-data]
-"*" = ["py.typed", "**/*.yaml", "**/*.json"]
+"*" = ["py.typed", "**/*.yaml", "**/*.json", "**/*.pt"]
 "reme.components.tokenizer" = ["stopwords"]
 "reme.twinwake" = ["CONTRACT.md", "RELEASE.md", "LICENSE", "bridge.mjs", "core.mjs", "upstream/engine/*.mjs", "upstream/vendor/twinwake/package.json", "upstream/vendor/twinwake/lib/*.js"]
+"reme.twinwake.steno_v3" = ["weights/r5_d2/*.pt"]
 
 [tool.setuptools.dynamic]
 version = { attr = "reme._version.__version__" }

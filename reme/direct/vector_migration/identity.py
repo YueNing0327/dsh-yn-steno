@@ -87,6 +87,7 @@ EXPECTED_WEIGHTS_SHA256 = EXPECTED_FILE_SHA256["model.safetensors"]
 EXPECTED_WEIGHTS_SIZE_BYTES = 1_191_586_416
 
 DEFAULT_LOCAL_MODEL_CANDIDATES: tuple[str, ...] = (
+    str(Path.home() / ".cache" / "steno" / "models" / "steno-qwen3-embedding-0.6b-v2-mrl"),
     str(Path.home() / ".steno" / "models" / "qwen3-0.6b-v2-mt-mrl"),
     str(Path.home() / ".steno" / "models" / "steno-qwen3-embedding-0.6b-v2-mrl"),
 )
@@ -218,8 +219,21 @@ def resolve_local_model_dir(
             )
         return candidate.resolve()
 
+    candidates: list[Path] = []
+    cache_dir = str(src_env.get("STENO_MODEL_CACHE_DIR") or "").strip()
+    if cache_dir:
+        cpath = Path(cache_dir)
+        candidates.append(cpath / "steno-qwen3-embedding-0.6b-v2-mrl")
+        candidates.append(cpath)
+    hf_home = str(src_env.get("HF_HOME") or "").strip()
+    if hf_home:
+        hf_path = Path(hf_home)
+        candidates.append(hf_path / "steno-qwen3-embedding-0.6b-v2-mrl")
+        candidates.append(hf_path)
     for default_candidate in DEFAULT_LOCAL_MODEL_CANDIDATES:
-        p = Path(default_candidate)
+        candidates.append(Path(default_candidate))
+
+    for p in candidates:
         if p.is_dir() and (p / "model.safetensors").is_file():
             return p.resolve()
 

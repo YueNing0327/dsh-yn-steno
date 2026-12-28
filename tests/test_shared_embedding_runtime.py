@@ -991,6 +991,34 @@ class TestReMe341RoutingMultiSpaceAndShadowBuild(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_resolve_model_dir_unifies_steno_model_cache_dir(self) -> None:
+        from reme.direct.shared_embedding import (
+            DEFAULT_MODEL_CACHE_SUBDIR,
+            resolve_model_dir,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            unified_dir = cache_root / DEFAULT_MODEL_CACHE_SUBDIR
+            unified_dir.mkdir(parents=True)
+            (unified_dir / "config.json").write_text("{}", encoding="utf-8")
+            (unified_dir / "model.safetensors").write_bytes(b"stub")
+
+            resolved = resolve_model_dir(env={"STENO_MODEL_CACHE_DIR": str(cache_root)})
+            self.assertEqual(Path(resolved), unified_dir)
+
+            srv_cfg = SharedEmbeddingServerConfig.from_env(
+                env={"STENO_MODEL_CACHE_DIR": str(cache_root)},
+                token=_TEST_TOKEN,
+            )
+            self.assertEqual(Path(srv_cfg.model_dir), unified_dir)
+
+            explicit_dir = str(Path(tmp) / "custom-dir")
+            self.assertEqual(
+                resolve_model_dir(explicit_dir, env={"STENO_MODEL_CACHE_DIR": str(cache_root)}),
+                explicit_dir,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

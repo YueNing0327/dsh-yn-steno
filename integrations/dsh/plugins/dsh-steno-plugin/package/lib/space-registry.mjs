@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createAutoMemory } from './auto-memory.mjs';
-import { startBackend } from './backend.mjs';
+import { shouldManageSharedEmbedding, startBackend, startSharedEmbedding } from './backend.mjs';
 import core from './core.mjs';
 import { StenoClient } from './client.mjs';
 import { resolveConfig, unwrapVolatile } from './config.mjs';
@@ -122,6 +122,7 @@ export class SpaceRegistry {
   #preferences;
   #previews = new Set();
   #revision = randomUUID();
+  #sharedEmbedding = null;
   #closing;
   ready = Promise.resolve();
 
@@ -394,6 +395,44 @@ export class SpaceRegistry {
     this.#revision = randomUUID();
     this.config = config;
     this.#previews.delete(preview);
+    // Start or maintain one host-owned shared 0.6B embedding server for multi-space managed runs.
+    const managedSpaces = [...next.values()].filter(space => !space.fault && space.managed);
+    const wantShared = shouldManageSharedEmbedding(managedSpaces, this.#env);
+    const desiredSpaces = managedSpaces.map(space => space.id).sort();
+    let sharedEmbedding = null;
+    let sharedEmbeddingError = null;
+    if (wantShared && !this.#closing) {
+      let alive = false;
+      if (this.#sharedEmbedding) {
+        try {
+          this.#sharedEmbedding.assertRunning();
+          alive = desiredSpaces.every(id => this.#sharedEmbedding.allowedSpaces.includes(id));
+        } catch {
+          alive = false;
+        }
+      }
+      if (!alive) {
+        if (this.#sharedEmbedding) {
+          try { await this.#sharedEmbedding.dispose(); }
+          catch (error) { this.#ctx.logger?.error?.('Steno shared embedding shutdown: ' + error.message); }
+          this.#sharedEmbedding = null;
+        }
+        try {
+          this.#sharedEmbedding = await startSharedEmbedding({
+            ...this.#deps,
+            allowedSpaces: desiredSpaces,
+          });
+        } catch (error) {
+          sharedEmbeddingError = error.message;
+          this.#ctx.logger?.error?.('Steno shared embedding: ' + error.message);
+        }
+      }
+      sharedEmbedding = this.#sharedEmbedding;
+    } else if (this.#sharedEmbedding) {
+      try { await this.#sharedEmbedding.dispose(); }
+      catch (error) { this.#ctx.logger?.error?.('Steno shared embedding shutdown: ' + error.message); }
+      this.#sharedEmbedding = null;
+    }
     // Publish the complete binding map before waiting for slow cold starts.
     await Promise.all([...next.values()].map(async space => {
       if (space === old.get(space.id) || this.#closing) return;
@@ -436,7 +475,10 @@ export class SpaceRegistry {
         space.paused = paused;
         try {
           if (!space.fault && space.managed && !space.backend) {
-            space.backend = await startBackend(space, { ...this.#deps, registry: this });
+            if (wantShared && sharedEmbeddingError) {
+              throw new Error('Shared embedding unavailable: ' + sharedEmbeddingError);
+            }
+            space.backend = await startBackend(space, { ...this.#deps, registry: this, sharedEmbedding });
           }
         } catch (error) { space.fault = error.message; }
       }
@@ -484,7 +526,14 @@ export class SpaceRegistry {
   dispose() {
     if (!this.#closing) {
       this.#lifetime.abort();
-      this.#closing = this.ready.catch(() => {}).then(() => stop([...this.#spaces.values()], this.#ctx.logger));
+      this.#closing = this.ready.catch(() => {}).then(async () => {
+        await stop([...this.#spaces.values()], this.#ctx.logger);
+        if (this.#sharedEmbedding) {
+          try { await this.#sharedEmbedding.dispose(); }
+          catch (error) { this.#ctx.logger?.error?.('Steno shared embedding shutdown: ' + error.message); }
+          this.#sharedEmbedding = null;
+        }
+      });
     }
     return this.#closing;
   }

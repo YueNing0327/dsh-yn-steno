@@ -1482,6 +1482,49 @@ class TestHostDirectManagedBackend(unittest.TestCase):
         step_backends = [s.backend for s in app.config.jobs["auto_memory"].steps]
         self.assertEqual(step_backends, ["auto_memory_step", "auto_tag_step"])
 
+    def test_managed_backend_native_shared_embedding_binding(self) -> None:
+        """EMBEDDING_BACKEND=shared_embedding binds SharedEmbeddingAsEmbedding before app.start() and fails closed."""
+        from reme.direct.shared_embedding import (
+            SharedEmbeddingAsEmbedding,
+            SharedEmbeddingConfigError,
+        )
+        from reme.enumeration import ComponentEnum
+
+        ws = self.root / "shared-emb-space"
+        ws.mkdir()
+        tok_file = self.root / "shared-embedding.token"
+        tok_file.write_text("s" * 64 + "\n", encoding="utf-8")
+
+        app, _, _ = _build_app(
+            ws,
+            settings={"hostModel": False, "llmConfigured": False, "spaceId": "alpha"},
+            env_overrides={
+                "EMBEDDING_BACKEND": "shared_embedding",
+                "EMBEDDING_BASE_URL": "http://127.0.0.1:18883/v1",
+                "STENO_SHARED_EMBEDDING_URL": "http://127.0.0.1:18906",
+                "STENO_SHARED_EMBEDDING_TOKEN_FILE": str(tok_file),
+            },
+            api_token=self.token,
+        )
+        emb = app.context.components[ComponentEnum.AS_EMBEDDING.value]["default"]
+        self.assertIsInstance(emb, SharedEmbeddingAsEmbedding)
+        self.assertEqual(emb.space_id, "alpha")
+        self.assertEqual(emb.dimensions, 1024)
+        self.assertEqual(app.config.components[ComponentEnum.AS_EMBEDDING.value]["default"].backend, "shared_embedding")
+
+        # Forbidden legacy 4B port 18883 fails closed
+        with self.assertRaises(SharedEmbeddingConfigError):
+            _build_app(
+                ws,
+                settings={"hostModel": False, "llmConfigured": False, "spaceId": "alpha"},
+                env_overrides={
+                    "EMBEDDING_BACKEND": "shared_embedding",
+                    "STENO_SHARED_EMBEDDING_URL": "http://127.0.0.1:18883",
+                    "STENO_SHARED_EMBEDDING_TOKEN_FILE": str(tok_file),
+                },
+                api_token=self.token,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

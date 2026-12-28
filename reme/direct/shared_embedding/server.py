@@ -66,6 +66,7 @@ from .contract import (
     SharedEmbeddingConfigError,
     SharedEmbeddingError,
     SharedEmbeddingLimitError,
+    resolve_model_dir,
     resolve_token_from_options,
     validate_bind_host,
     validate_dimensions,
@@ -198,7 +199,7 @@ class SharedEmbeddingServerConfig:
             token=resolved_token,
             host=overrides.pop("host", str(src.get(ENV_SHARED_EMBEDDING_HOST, "") or DEFAULT_SHARED_EMBEDDING_HOST)),
             port=int(raw_port),
-            model_dir=overrides.pop("model_dir", str(src.get(ENV_SHARED_EMBEDDING_MODEL_DIR, "") or DEFAULT_MODEL_DIR)),
+            model_dir=resolve_model_dir(overrides.pop("model_dir", None), env=src),
             model_id=overrides.pop("model_id", str(src.get(ENV_SHARED_EMBEDDING_MODEL_ID, "") or DEFAULT_MODEL_ID)),
             expected_weights_sha256=overrides.pop(
                 "expected_weights_sha256",
@@ -907,7 +908,12 @@ class SharedEmbeddingServer:
         self._uvicorn_server = None
         self._thread = None
 
-    def serve_forever(self) -> None:
+    def serve_forever(
+        self,
+        *,
+        exit_on_stdin_eof: bool = False,
+        announce_listening: bool = False,
+    ) -> None:
         """Run the loopback shared 0.6B server synchronously until interrupted."""
         sock = _bind_loopback_socket(self.config.host, self.config.port)
         bound_port = int(sock.getsockname()[1])
@@ -928,6 +934,16 @@ class SharedEmbeddingServer:
         )
         uv_server = uvicorn.Server(uv_cfg)
         self._uvicorn_server = uv_server
+        if exit_on_stdin_eof:
+            def _stop_with_owner() -> None:
+                try:
+                    _wait_for_owner_stdin()
+                finally:
+                    uv_server.should_exit = True
+
+            threading.Thread(target=_stop_with_owner, name="steno-shared-emb-owner", daemon=True).start()
+        if announce_listening:
+            print(f"STENO_SHARED_EMBEDDING_LISTENING {bound_port}", flush=True)
         try:
             asyncio.run(uv_server.serve(sockets=[sock]))
         finally:
@@ -944,13 +960,27 @@ class SharedEmbeddingServer:
         self.stop()
 
 
+def _wait_for_owner_stdin() -> None:
+    """Exit cleanly when a parent host closes the stdin pipe (mirrors managed_backend.py)."""
+    if os.name != "nt":
+        while os.read(sys.stdin.fileno(), 4096):
+            pass
+        return
+    import ctypes
+    import msvcrt
+
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    while ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, None, None):
+        time.sleep(0.25)
+
+
 def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run the Steno local shared 0.6B CPU fp32 embedding service (loopback-only).",
     )
     parser.add_argument("--host", default=os.getenv(ENV_SHARED_EMBEDDING_HOST, DEFAULT_SHARED_EMBEDDING_HOST))
     parser.add_argument("--port", type=int, default=int(os.getenv(ENV_SHARED_EMBEDDING_PORT, DEFAULT_SHARED_EMBEDDING_PORT)))
-    parser.add_argument("--model-dir", default=os.getenv(ENV_SHARED_EMBEDDING_MODEL_DIR, DEFAULT_MODEL_DIR))
+    parser.add_argument("--model-dir", default=None)
     parser.add_argument("--model-id", default=os.getenv(ENV_SHARED_EMBEDDING_MODEL_ID, DEFAULT_MODEL_ID))
     parser.add_argument(
         "--weights-sha256",
@@ -961,12 +991,18 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-batch-size", type=int, default=DEFAULT_MAX_BATCH_SIZE)
     parser.add_argument("--max-request-bytes", type=int, default=DEFAULT_MAX_REQUEST_BYTES)
     parser.add_argument("--allowed-spaces", default="", help="Optional comma-separated space_id allowlist.")
+    parser.add_argument(
+        "--exit-on-stdin-eof",
+        action="store_true",
+        help="Shutdown cleanly when stdin reaches EOF (for host-managed subprocess lifecycle).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_cli_args(argv)
     token = resolve_token_from_options(token_file=args.token_file)
+    resolved_model_dir = resolve_model_dir(args.model_dir)
     allowed = (
         frozenset(s.strip() for s in args.allowed_spaces.split(",") if s.strip())
         if args.allowed_spaces.strip()
@@ -976,7 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
         token=token,
         host=args.host,
         port=args.port,
-        model_dir=args.model_dir,
+        model_dir=resolved_model_dir,
         model_id=args.model_id,
         expected_weights_sha256=args.weights_sha256,
         cpu_threads=args.cpu_threads,
@@ -1002,7 +1038,10 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
         flush=True,
     )
-    server.serve_forever()
+    server.serve_forever(
+        exit_on_stdin_eof=bool(args.exit_on_stdin_eof),
+        announce_listening=bool(args.exit_on_stdin_eof),
+    )
     return 0
 
 

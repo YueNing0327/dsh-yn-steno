@@ -1,8 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,9 @@ const windows = process.platform === 'win32';
 const preparing = new Map();
 const SAFE_SPACE_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const RESERVED_SPACE_ID_PATTERN = /^(?:con|prn|aux|nul|com\d|lpt\d)$/i;
+const DEFAULT_SHARED_EMBEDDING_PORT = 18906;
+const FORBIDDEN_SHARED_EMBEDDING_PORT = 18883;
+const SHARED_MODEL_SUBDIR = 'steno-qwen3-embedding-0.6b-v2-mrl';
 
 function resolveTrustedSpaceId(space, registry) {
   const rawId = typeof space?.id === 'string' ? space.id : '';
@@ -96,7 +100,7 @@ async function bootstrapRuntime(rootDir, env, spawnImpl, signal) {
   const wheel = existsSync(wheelDir) && readdirSync(wheelDir).sort().reverse().find(name => /^reme_ai-.*\.whl$/.test(name));
   if (!wheel) throw new Error('Missing bundled Steno wheel. Install the complete plugin or set STENO_PYTHON.');
   const script = fileURLToPath(new URL('managed_runtime.py', import.meta.url));
-  const local = (!env.EMBEDDING_BACKEND || env.EMBEDDING_BACKEND === 'local_hf')
+  const local = (!env.EMBEDDING_BACKEND || env.EMBEDDING_BACKEND === 'local_hf' || env.EMBEDDING_BACKEND === 'shared_embedding')
     && !/^(0|no|false|off)$/i.test(env.STENO_EMBEDDING_ENABLED);
   const signature = createHash('sha256').update(readFileSync(join(wheelDir, wheel)))
     .update(JSON.stringify(local ? [env.STENO_MODEL_CACHE_DIR, env.STENO_LOCAL_EMBEDDING_MODEL] : [])).digest('hex');
@@ -211,9 +215,202 @@ function recordPid(file, pid) {
   }
 }
 
+function hasModelWeights(dir) {
+  return Boolean(dir && existsSync(join(dir, 'config.json')) && existsSync(join(dir, 'model.safetensors')));
+}
+
+export function resolveSharedModelDir(sharedEnv, homeDir) {
+  const explicit = sharedEnv.STENO_SHARED_EMBEDDING_MODEL_DIR?.trim();
+  if (explicit) return explicit;
+  const cacheDir = sharedEnv.STENO_MODEL_CACHE_DIR?.trim() || join(homeDir, '.cache', 'steno', 'models');
+  const candidates = [
+    join(cacheDir, SHARED_MODEL_SUBDIR),
+    cacheDir,
+    join(homeDir, '.cache', 'steno', 'models', SHARED_MODEL_SUBDIR),
+    join(homeDir, '.steno', 'models', 'qwen3-0.6b-v2-mt-mrl'),
+  ];
+  for (const cand of candidates) {
+    if (hasModelWeights(cand)) return cand;
+  }
+  return join(cacheDir, SHARED_MODEL_SUBDIR);
+}
+
+export function shouldManageSharedEmbedding(managedSpaces, env = process.env) {
+  if (!Array.isArray(managedSpaces) || managedSpaces.length === 0) return false;
+  if (/^(0|no|false|off)$/i.test(String(env.STENO_EMBEDDING_ENABLED ?? '').trim())) return false;
+  if (/^(0|no|false|off)$/i.test(String(env.STENO_SHARED_EMBEDDING_MANAGED ?? '').trim())) return false;
+  if (env.STENO_SHARED_EMBEDDING_URL?.trim()) return false;
+  const backend = String(env.EMBEDDING_BACKEND ?? '').trim();
+  if (backend && backend !== 'local_hf' && backend !== 'shared_embedding') return false;
+  if (/^(1|yes|true|on)$/i.test(String(env.STENO_SHARED_EMBEDDING_MANAGED ?? '').trim())) return true;
+  if (backend === 'shared_embedding') return true;
+  return managedSpaces.length >= 2;
+}
+
+function ensureSharedEmbeddingToken(controlDir) {
+  const tokenFile = privatePath(join(controlDir, 'shared-embedding.token'));
+  if (existsSync(tokenFile)) {
+    const token = readFileSync(tokenFile, 'utf8').trim();
+    if (token.length < 32 || /[\r\n]/.test(token)) {
+      throw new Error('Managed shared embedding requires a valid >=32-char token file');
+    }
+    return { tokenFile, token };
+  }
+  const token = randomBytes(32).toString('hex');
+  const temp = tokenFile + '.' + randomUUID();
+  writeFileSync(temp, `${token}\n`, { flag: 'wx', mode: 0o600 });
+  try {
+    renameSync(temp, tokenFile);
+  } finally {
+    if (existsSync(temp)) unlinkSync(temp);
+  }
+  return { tokenFile, token };
+}
+
+async function isLoopbackPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once('error', () => resolve(false));
+    srv.listen(port, '127.0.0.1', () => {
+      srv.close(() => resolve(true));
+    });
+  });
+}
+
+async function pickSharedEmbeddingPort(env) {
+  const raw = env.STENO_SHARED_EMBEDDING_PORT?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535 || parsed === FORBIDDEN_SHARED_EMBEDDING_PORT) {
+      throw new Error(`Invalid STENO_SHARED_EMBEDDING_PORT: ${raw}`);
+    }
+    return parsed;
+  }
+  return (await isLoopbackPortFree(DEFAULT_SHARED_EMBEDDING_PORT)) ? DEFAULT_SHARED_EMBEDDING_PORT : 0;
+}
+
+async function waitSharedEmbeddingReady(processHandle, token, fetchImpl, signal) {
+  signal.throwIfAborted();
+  let buffer = '';
+  const listening = new Promise((resolve, reject) => {
+    processHandle.child.stdout.on('data', chunk => {
+      buffer = (buffer + chunk).slice(-4096);
+      const match = /(?:^|\n)STENO_SHARED_EMBEDDING_LISTENING (\d+)\r?\n/.exec(buffer);
+      if (match) {
+        const boundPort = Number(match[1]);
+        if (!Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535 || boundPort === FORBIDDEN_SHARED_EMBEDDING_PORT) {
+          reject(new Error(`Invalid shared embedding bound port: ${match[1]}`));
+        } else {
+          resolve(boundPort);
+        }
+      }
+    });
+  });
+  const aborted = new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const boundPort = await Promise.race([listening, aborted]);
+  const endpoint = `http://127.0.0.1:${boundPort}`;
+  for (;;) {
+    signal.throwIfAborted();
+    let response;
+    try {
+      response = await fetchImpl(`${endpoint}/health`, {
+        method: 'GET', redirect: 'error', signal,
+        headers: { 'X-Steno-Embedding-Token': token },
+      });
+    } catch {
+      await delay(150, undefined, { signal });
+      continue;
+    }
+    if (!response.ok) throw new Error(`Shared embedding health HTTP ${response.status}`);
+    const body = await response.json();
+    if (!body.ok || !body.engine_loaded || body.dimensions !== 1024) {
+      await delay(150, undefined, { signal });
+      continue;
+    }
+    return { port: boundPort, endpoint };
+  }
+}
+
+/** Start one host-owned loopback shared 0.6B embedding service for multi-space Steno deployments. */
+export async function startSharedEmbedding({
+  rootDir, homeDir, env = process.env, allowedSpaces = [], logger, signal, spawnImpl = spawn, fetchImpl = globalThis.fetch,
+}) {
+  signal?.throwIfAborted();
+  const normalizedSpaces = [...new Set(
+    (allowedSpaces || []).map(id => String(id || '').trim()).filter(Boolean),
+  )].sort();
+  for (const id of normalizedSpaces) {
+    if (!SAFE_SPACE_ID_PATTERN.test(id) || RESERVED_SPACE_ID_PATTERN.test(id)) {
+      throw new Error(`Invalid spaceId for shared embedding allowlist: ${id}`);
+    }
+  }
+  const shared = {
+    ...env,
+    STENO_MODEL_CACHE_DIR: env.STENO_MODEL_CACHE_DIR || join(homeDir, '.cache', 'steno', 'models'),
+    PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1',
+  };
+  const python = await resolvePython(rootDir, shared, spawnImpl, signal);
+  signal?.throwIfAborted();
+  const control = privatePath(join(rootDir, 'control'), true);
+  mkdirSync(control, { recursive: true });
+  const { tokenFile, token } = ensureSharedEmbeddingToken(control);
+  const modelDir = resolveSharedModelDir(shared, homeDir);
+  const requestedPort = await pickSharedEmbeddingPort(env);
+  const log = join(control, 'shared-embedding.log');
+  const childEnv = {
+    ...shared,
+    HF_HOME: shared.STENO_MODEL_CACHE_DIR, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
+    NO_PROXY: [env.NO_PROXY, 'localhost,127.0.0.1,::1'].filter(Boolean).join(','),
+  };
+  const args = [
+    '-I', '-B', '-X', 'utf8',
+    '-m', 'reme.direct.shared_embedding.server',
+    '--host', '127.0.0.1',
+    '--port', String(requestedPort),
+    '--token-file', tokenFile,
+    '--model-dir', modelDir,
+    '--exit-on-stdin-eof',
+  ];
+  if (normalizedSpaces.length > 0) {
+    args.push('--allowed-spaces', normalizedSpaces.join(','));
+  }
+  const handle = launch(python, args, rootDir, childEnv, log, spawnImpl);
+  const pid = handle.child.pid;
+  const pidFile = join(control, 'shared-embedding.pid');
+  const lifetime = new AbortController();
+  let ownsPidFile = false;
+  handle.exited.then(code => {
+    lifetime.abort(new Error(`Shared embedding exited (${code}); see ${log}`));
+    try {
+      if (ownsPidFile && readFileSync(pidFile, 'utf8').trim() === String(pid)) unlinkSync(pidFile);
+    } catch { /* Diagnostic PID file only. */ }
+  });
+  const signals = [lifetime.signal, AbortSignal.timeout(180000)];
+  if (signal) signals.push(signal);
+  try {
+    const { port, endpoint } = await waitSharedEmbeddingReady(handle, token, fetchImpl, AbortSignal.any(signals));
+    handle.assertRunning();
+    recordPid(pidFile, pid);
+    ownsPidFile = true;
+    logger?.info?.(`Steno shared 0.6B embedding ready (pid=${pid}, endpoint=${endpoint})`);
+    return {
+      pid, port, endpoint, tokenFile, modelDir,
+      allowedSpaces: normalizedSpaces,
+      dispose: handle.stop,
+      assertRunning: handle.assertRunning,
+    };
+  } catch (error) {
+    await handle.stop();
+    throw error.name === 'AbortError' && error.cause ? error.cause : error;
+  }
+}
+
 /** Only an explicitly managed space can own this handle. External endpoints are never adopted. */
 export async function startBackend(space, {
-  rootDir, homeDir, env = process.env, logger, signal, ctx, registry, spawnImpl = spawn, fetchImpl = globalThis.fetch,
+  rootDir, homeDir, env = process.env, logger, signal, ctx, registry, sharedEmbedding, spawnImpl = spawn, fetchImpl = globalThis.fetch,
 }) {
   const endpoint = new URL(space.endpoint);
   if (!space.managed || endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1'
@@ -243,10 +440,18 @@ export async function startBackend(space, {
     ...shared,
     REME_API_TOKEN: token, REME_DESKTOP_HOME: space.dataDir,
     REME_STENO_V3: env.REME_STENO_V3 ?? '1', REME_STENO_V3_R4: env.REME_STENO_V3_R4 ?? '1',
+    REME_STENO_DIRECT: env.REME_STENO_DIRECT ?? '1',
+    STENO_35_GA_ENABLED: env.STENO_35_GA_ENABLED ?? '1',
+    STENO_REEXTRACT_JOINT_06B: env.STENO_REEXTRACT_JOINT_06B ?? '1',
     STENO_DUE_INDEX_ENABLED: env.STENO_DUE_INDEX_ENABLED ?? '1',
     HF_HOME: shared.STENO_MODEL_CACHE_DIR, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
     NO_PROXY: [env.NO_PROXY, 'localhost,127.0.0.1,::1'].filter(Boolean).join(','),
   };
+  if (sharedEmbedding?.endpoint && sharedEmbedding?.tokenFile) {
+    childEnv.EMBEDDING_BACKEND = 'shared_embedding';
+    childEnv.STENO_SHARED_EMBEDDING_URL = sharedEmbedding.endpoint;
+    childEnv.STENO_SHARED_EMBEDDING_TOKEN_FILE = sharedEmbedding.tokenFile;
+  }
   const control = privatePath(join(space.dataDir, 'control'), true);
   mkdirSync(control, { recursive: true });
   const log = join(control, 'backend.log');
