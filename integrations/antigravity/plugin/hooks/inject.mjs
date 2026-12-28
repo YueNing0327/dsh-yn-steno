@@ -9,7 +9,6 @@ import {
   direct, inspectExternalSpaces, openRegistry, selectWorkspace, workspaceKey,
 } from '../runtime.mjs';
 
-export const REFRESH_EVERY = 12;
 const MAX_STDIN_BYTES = 5 * 1024 * 1024;
 const HOT_CALL_TIMEOUT_MS = 3500;
 const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -199,7 +198,6 @@ export async function handleEvent(event, {
   binding,
   render,
   rootAgentsOnly = true,
-  refreshEvery = REFRESH_EVERY,
 } = {}) {
   if (!event || typeof event !== 'object' || Array.isArray(event)) return {};
   const name = event.hookEventName;
@@ -215,45 +213,24 @@ export async function handleEvent(event, {
   }
 
   const dir = direct(join(stateDir, 'steno-hooks'));
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!lstatSync(dir).isDirectory()) return {};
-
   const file = direct(join(dir, id + '.json'));
-  let old = {};
   if (existsSync(file)) {
     const info = lstatSync(file);
     if (!info.isFile() || info.nlink !== 1) return {};
-    old = JSON.parse(readFileSync(file, 'utf8'));
+    const old = JSON.parse(readFileSync(file, 'utf8'));
     if (old.binding !== binding) return {};
+    // Inject at most once per conversation: once marked injected, skip all
+    // subsequent SessionStart or PreInvocation calls with zero network/write I/O.
+    if (old.injected === true) return {};
   }
 
-  const stepKey = Number.isInteger(event.initialNumSteps) ? event.initialNumSteps : null;
-  if (!start && stepKey !== null && old.lastStep === stepKey) return {};
+  const context = await render();
+  if (typeof context !== 'string' || !context.trim()) return {};
 
-  // SessionStart primes the conversation (count=0) so the immediate first
-  // PreInvocation (invocationNum=0) does not double-inject. If SessionStart was
-  // skipped or failed transiently, the first PreInvocation initializes context.
-  const due = start || !Number.isInteger(old.count) || old.count >= refreshEvery;
-  const output = {};
-  if (due) {
-    const context = await render();
-    if (typeof context !== 'string' || !context.trim()) return {};
-    output.injectSteps = [
-      {
-        systemMessage: {
-          systemMessage: context,
-        },
-      },
-    ];
-  }
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory()) return {};
 
-  const state = start
-    ? { count: 0, binding }
-    : {
-        count: due ? 1 : old.count + 1,
-        ...(stepKey !== null ? { lastStep: stepKey } : {}),
-        binding,
-      };
+  const state = { injected: true, binding };
   const temp = file + '.' + process.pid + '.' + randomUUID() + '.tmp';
   writeFileSync(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
   try {
@@ -261,7 +238,15 @@ export async function handleEvent(event, {
   } finally {
     rmSync(temp, { force: true });
   }
-  return output;
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: context,
+        },
+      },
+    ],
+  };
 }
 
 export async function runHook(event, {

@@ -160,7 +160,7 @@ function runShellCommand(command, { cwd, env, stdinJson }) {
   });
 }
 
-test('SessionStart injects protojson systemMessage and PreInvocation debounces every 12 turns', async t => {
+test('SessionStart injects once per conversation and never re-injects on subsequent turns', async t => {
   const fx = await createFixture(t);
   const env = {
     STENO_REGISTRY: fx.registryFile,
@@ -189,17 +189,19 @@ test('SessionStart injects protojson systemMessage and PreInvocation debounces e
   assert.match(injected, /P01 Shared fact U1,R01/);
   assert.equal(fx.requests.length, 1);
 
-  // 2. Immediate PreInvocation(invocationNum=0) after SessionStart does NOT double-inject.
-  const turn1 = await runHook({
-    hookEventName: 'PreInvocation',
-    invocationNum: 0,
-    initialNumSteps: 2,
+  const savedState = JSON.parse(readFileSync(join(fx.stateDir, 'steno-hooks', convA + '.json'), 'utf8'));
+  assert.equal(savedState.injected, true);
+  assert.equal(typeof savedState.binding, 'string');
+
+  // 2. Duplicate SessionStart for the same conversation does not re-inject or hit backend.
+  const dupStart = await runHook({
+    hookEventName: 'SessionStart',
     conversationId: convA,
     rootConversationId: convA,
     cwd: fx.wsAlpha,
     workspacePaths: [fx.wsAlpha],
   }, { env, homeDir: fx.homeDir });
-  assert.deepEqual(turn1, {});
+  assert.deepEqual(dupStart, {});
   assert.equal(fx.requests.length, 1);
 
   // 3. Follow-up invocationNum > 0 short-circuits with zero backend calls.
@@ -215,20 +217,8 @@ test('SessionStart injects protojson systemMessage and PreInvocation debounces e
   assert.deepEqual(followUp, {});
   assert.equal(fx.requests.length, 1);
 
-  // 4. Duplicate PreInvocation with identical initialNumSteps does not increment counter.
-  const dupTurn1 = await runHook({
-    hookEventName: 'PreInvocation',
-    invocationNum: 0,
-    initialNumSteps: 2,
-    conversationId: convA,
-    rootConversationId: convA,
-    cwd: fx.wsAlpha,
-    workspacePaths: [fx.wsAlpha],
-  }, { env, homeDir: fx.homeDir });
-  assert.deepEqual(dupTurn1, {});
-
-  // 5. Turns 2..12 do not re-inject (count progresses 2..12).
-  for (let turn = 2; turn <= 12; turn += 1) {
+  // 4. Subsequent 25 turns of PreInvocation(invocationNum=0) never re-inject or call backend.
+  for (let turn = 1; turn <= 25; turn += 1) {
     const out = await runHook({
       hookEventName: 'PreInvocation',
       invocationNum: 0,
@@ -241,34 +231,9 @@ test('SessionStart injects protojson systemMessage and PreInvocation debounces e
     assert.deepEqual(out, {}, `Turn ${turn} should not re-inject`);
   }
   assert.equal(fx.requests.length, 1);
-
-  // 6. Turn 13 (old.count === 12) triggers scheduled hot-layer refresh.
-  const refresh = await runHook({
-    hookEventName: 'PreInvocation',
-    invocationNum: 0,
-    initialNumSteps: 130,
-    conversationId: convA,
-    rootConversationId: convA,
-    cwd: fx.wsAlpha,
-    workspacePaths: [fx.wsAlpha],
-  }, { env, homeDir: fx.homeDir });
-  assert.equal(refresh.injectSteps?.[0]?.systemMessage?.systemMessage, injected);
-  assert.equal(fx.requests.length, 2);
-
-  // 7. Turn 14 does not inject again.
-  const turn14 = await runHook({
-    hookEventName: 'PreInvocation',
-    invocationNum: 0,
-    initialNumSteps: 140,
-    conversationId: convA,
-    rootConversationId: convA,
-    cwd: fx.wsAlpha,
-    workspacePaths: [fx.wsAlpha],
-  }, { env, homeDir: fx.homeDir });
-  assert.deepEqual(turn14, {});
 });
 
-test('PreInvocation self-heals when SessionStart was missed or backend recovered later', async t => {
+test('PreInvocation self-heals once when SessionStart was missed or backend recovered later', async t => {
   const fx = await createFixture(t, { healthy: false });
   const env = { STENO_REGISTRY: fx.registryFile, PLUGIN_DATA: fx.stateDir };
 
@@ -282,7 +247,7 @@ test('PreInvocation self-heals when SessionStart was missed or backend recovered
   assert.deepEqual(failedStart, {});
   assert.equal(existsSync(join(fx.stateDir, 'steno-hooks', convB + '.json')), false);
 
-  // Backend recovers: first PreInvocation(invocationNum=0) initializes context.
+  // Backend recovers: first PreInvocation(invocationNum=0) initializes context once.
   fx.setHealthy(true);
   const healed = await runHook({
     hookEventName: 'PreInvocation',
@@ -293,6 +258,21 @@ test('PreInvocation self-heals when SessionStart was missed or backend recovered
     workspacePaths: [fx.wsAlpha],
   }, { env, homeDir: fx.homeDir });
   assert.match(healed.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /R01/);
+  const callsAfterHeal = fx.requests.length;
+
+  // Once self-healed, all later PreInvocation turns stay silent with zero backend calls.
+  for (let turn = 2; turn <= 15; turn += 1) {
+    const later = await runHook({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      initialNumSteps: turn * 5,
+      conversationId: convB,
+      cwd: fx.wsAlpha,
+      workspacePaths: [fx.wsAlpha],
+    }, { env, homeDir: fx.homeDir });
+    assert.deepEqual(later, {});
+  }
+  assert.equal(fx.requests.length, callsAfterHeal);
 });
 
 test('subagent gating, workspace disambiguation, binding lock, and dry-run isolation', async t => {

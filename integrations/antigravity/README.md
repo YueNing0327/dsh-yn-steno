@@ -12,9 +12,9 @@ This plugin ships:
 
 - **`plugin.json`**: Native Antigravity plugin manifest.
 - **`mcp_config.json`**: Stdio MCP bridge exposing the six `steno_*` tools (`steno_search`, `steno_load`, `steno_write` eager; `steno_find`, `steno_list`, `steno_hot` on-demand).
-- **`hooks.json` + `hooks/inject.mjs`**:
-  - `SessionStart`: Injects the bound workspace's published hot layer once at conversation start via `injectSteps[{ systemMessage: { systemMessage } }]`.
-  - `PreInvocation`: Fast-paths immediately when `invocationNum !== 0`, initializes context if `SessionStart` was skipped or transiently unavailable, and refreshes once every 12 turns (`REFRESH_EVERY = 12`).
+- **`hooks.json` + `hooks/inject.mjs`** (inject-once per conversation):
+  - `SessionStart`: Injects the bound workspace's published hot layer once at conversation start via `injectSteps[{ systemMessage: { systemMessage } }]` and records `{ injected: true, binding }`.
+  - `PreInvocation`: Fast-paths immediately when `invocationNum !== 0`, acts as a one-time fallback only if `SessionStart` was skipped or transiently unavailable, and stays completely silent (zero network I/O) once injected.
 
 ## Build and install
 
@@ -38,7 +38,7 @@ Options:
 - Uses the same operator-owned `registry.json`, token verification, backend health check, and symlink/hardlink checks (`openRegistry` + `steno_hot`) as DSH and Codex.
 - Respects `rootAgentsOnly` (skips subagent events when `rootConversationId !== conversationId` or subagent markers are present), `hotEnabled`, `enableHotTool`, and `hotDryRun`.
 - Fails closed on unbound workspaces, ambiguous multi-space windows, redirected directories, or mid-conversation binding changes; fails open (returns `{}`) on local/network errors so user turns are never blocked.
-- Stores only a minimal per-conversation state file (`count`, `lastStep`, `binding` hash) under `PLUGIN_DATA/steno-hooks/<conversationId>.json`; never writes to untrusted stdin paths.
+- Stores only a minimal per-conversation state file (`injected`, `binding` hash) under `PLUGIN_DATA/steno-hooks/<conversationId>.json`; never writes to untrusted stdin paths.
 
 ## Test
 

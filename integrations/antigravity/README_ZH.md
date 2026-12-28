@@ -12,9 +12,9 @@
 
 - **`plugin.json`**：反重力原生插件清单。
 - **`mcp_config.json`**：Stdio MCP 配置，暴露六个 `steno_*` 工具（`steno_search`、`steno_load`、`steno_write` 设为 eager，`steno_find`、`steno_list`、`steno_hot` 按需加载）。
-- **`hooks.json` + `hooks/inject.mjs`**：
-  - `SessionStart`：开会话时按反重力严格 protojson 协议（`injectSteps[{ systemMessage: { systemMessage } }]`）自动首注当前绑定空间的已发布热层。
-  - `PreInvocation`：在 `invocationNum !== 0` 时零 I/O 快路径跳过；在 `invocationNum === 0` 时防抖计数，若 `SessionStart` 未触发则首次补注，此后每 12 轮刷新一次。
+- **`hooks.json` + `hooks/inject.mjs`**（单会话仅注入一次）：
+  - `SessionStart`：开会话时按反重力严格 protojson 协议（`injectSteps[{ systemMessage: { systemMessage } }]`）自动注入一次当前绑定空间的已发布热层，并记录 `{ injected: true, binding }`。
+  - `PreInvocation`：在 `invocationNum !== 0` 时零 I/O 快路径跳过；仅在 `SessionStart` 未触发或上次瞬时失败时于首次 `invocationNum === 0` 兜底补注一次，注入成功后本会话后续轮次永不复注（零网络 I/O）。
 
 ## 构建与安装
 
@@ -38,7 +38,7 @@ node integrations/antigravity/build.mjs /absolute/path/to/plugins/steno \
 - 复用 `steno-core` 的 `openRegistry` 与 `steno_hot`：同样校验 `registry.json`、实例令牌、后端健康状态与热层目录防符号链接/硬链接。
 - 遵循 `rootAgentsOnly`（子代理事件 `rootConversationId !== conversationId` 时跳过注入）、`hotEnabled`、`enableHotTool` 与 `hotDryRun`。
 - 未绑定工作区、多空间未消歧窗口、重定向路径或会话中途切换绑定均 fail-closed；本地或后端异常时静默返回 `{}`（fail-open），绝不阻塞用户对话、不回显提示词或泄露路径凭证。
-- 状态仅保存在 `PLUGIN_DATA/steno-hooks/<conversationId>.json`（仅记录 `binding` 哈希、`count`、`lastStep`），不信任 stdin 传入的文件路径。
+- 状态仅保存在 `PLUGIN_DATA/steno-hooks/<conversationId>.json`（仅记录 `injected` 与 `binding` 哈希），不信任 stdin 传入的文件路径。
 
 ## 运行测试
 
