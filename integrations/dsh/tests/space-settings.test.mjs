@@ -390,6 +390,8 @@ test("panel: browsing is read-only, never changes the main session or invokes a 
       { id: "default", label: "默认空间", root: "D:\\Projects\\A", endpoint: "http://127.0.0.1:52919" },
       { id: "private-b", label: "项目 B", root: "D:\\Projects\\B", endpoint: "" },
     ] }),
+    "remePanel/catalog": () => ({ ok: true, mode: "full", items: [], metaComplete: true }),
+    "stenoRebuild/capability": () => ({ ok: false, status: 403, error: { code: "FORBIDDEN" } }),
     "remePanel/list": () => ({ ok: true, files: [] }),
     "remePanel/hot": () => ({ ok: true, persona: [], rules: [], public: [], files: {}, modified: {} }),
   } });
@@ -401,7 +403,14 @@ test("panel: browsing is read-only, never changes the main session or invokes a 
     const start = ui.calls.length;
     const select = ui.root.findByProps({ className: "dmp-select dmp-space-select" });
     await act(async () => { select.props.onChange({ target: { value } }); });
-    assert.deepEqual(ui.requests().slice(start).sort(), [
+    const requests = ui.requests().slice(start);
+    const capability = requests.filter(([method]) => method === "stenoRebuild/capability");
+    assert.ok(capability.length > 0);
+    for (const [, input] of capability) {
+      assert.deepEqual(input, { sessionId: "chat-1", expectedSpaceId: value, ownerSelection: true });
+    }
+    assert.deepEqual(requests.filter(([method]) => method !== "stenoRebuild/capability").sort(), [
+      ["remePanel/catalog", { space: value, includeOverview: true }],
       ["remePanel/hot", { space: value }], ["remePanel/list", { space: value }],
     ]);
     assert.match(textOf(ui.one("steno-session-space")), /本会话使用：项目 B/);

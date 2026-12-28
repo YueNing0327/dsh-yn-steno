@@ -72,15 +72,7 @@ jobs:
     backend: cron
     cron: "0 23 * * *"
     steps: &dream_steps
-      - backend: dream_extract_step
-        file_catalog: dream
-        scan_days: 2
-        max_units: 5
-        max_chars_per_batch: 40000
-      - backend: dream_integrate_step
-      - backend: dream_finish_step
-        file_catalog: dream
-      - backend: auto_tag_step
+      - backend: direct_dream_step
 
   optimize_index_cron:
     backend: cron
@@ -125,41 +117,29 @@ jobs:
 
   auto_dream:
     backend: base
-    description: "Auto-dream: scan today's day-index and daily notes, globally extract merged units, integrate digest units, and persist the dream catalog."
+    description: "Direct dream maintenance: legacy secondary distillation from session summaries is disabled; verifies direct long-term summaries, revocations, and optional long-term-only daily pointers."
     parameters:
       type: object
       properties:
         date:
           type: string
-          description: "YYYY-MM-DD to scan; defaults to today in the dreamer's timezone"
+          description: "YYYY-MM-DD to refresh; empty refreshes days with direct summaries"
           default: ""
-        hint:
-          type: string
-          description: "caller guidance passed through to dream extract/integrate"
-          default: ""
-        scan_days:
-          type: integer
-          description: "number of recent daily directories to scan, ending at date"
-          default: 2
-        max_units:
-          type: integer
-          description: "maximum number of extracted memory units"
-          default: 5
-        max_chars_per_batch:
-          type: integer
-          description: "estimated bytes of changed file content per extraction call, taken from file size; it excludes prompt overhead and a single oversized file still gets its own call, so it is a batching budget rather than a hard request limit"
-          default: 40000
+        update_daily_index:
+          type: boolean
+          description: "refresh daily/<YYYY-MM-DD>.md pointing only to long-term summaries"
+          default: true
     steps: *dream_steps
 
   auto_memory:
     backend: base
-    description: "Auto-memory: record conversation facts into a daily note"
+    description: "Direct auto-memory: persist verbatim conversation transcripts and extract/commit five-field long-term summaries without creating standalone session summaries."
     parameters:
       type: object
       properties:
         request_id:
           type: string
-          description: "Optional stable batch ID (1-128 characters); replay completed requests without rerunning the memory agent"
+          description: "Optional stable batch ID (1-128 characters) for idempotent order tracking"
         messages:
           type: array
           description: "messages"
@@ -174,17 +154,164 @@ jobs:
           description: "optional hint"
         include_images:
           type: boolean
-          description: "Use session images with a vision-capable AgentScope model; save Base64 originals and cite sources"
+          description: "accepted for request compatibility"
           default: false
         date:
           type: string
-          description: "YYYY-MM-DD daily note date; empty = infer from message timestamps or today"
+          description: "optional YYYY-MM-DD date"
           default: ""
+        mode:
+          type: string
+          enum: [auto, model, llm, queue_only]
+          description: "execution mode (auto | model | llm | queue_only); untrusted synthetic/extractor modes are forbidden"
+          default: "auto"
+        update_daily_index:
+          type: boolean
+          description: "refresh daily/<YYYY-MM-DD>.md pointing only to long-term summaries"
+          default: true
+        domain:
+          type: string
+          description: "logical memory domain"
+          default: "default"
+        revoked_ids:
+          type: array
+          items:
+            type: string
+          description: "optional message or turn keys to revoke before scanning"
+        cutoff_time:
+          type: string
+          description: "optional ISO-8601 cutoff timestamp (must not be in the future)"
       required:
         - messages
     steps:
-      - backend: auto_memory_step
-      - backend: auto_tag_step
+      - backend: direct_auto_memory_step
+
+  direct_auto_memory:
+    backend: base
+    description: "Alias for direct five-field auto_memory."
+    parameters:
+      type: object
+      properties:
+        request_id:
+          type: string
+        messages:
+          type: array
+          items:
+            type: object
+        session_id:
+          type: string
+          default: ""
+        mode:
+          type: string
+          enum: [auto, model, llm, queue_only]
+          default: "auto"
+        update_daily_index:
+          type: boolean
+          default: true
+        domain:
+          type: string
+          default: "default"
+        revoked_ids:
+          type: array
+          items:
+            type: string
+        cutoff_time:
+          type: string
+      required:
+        - session_id
+        - messages
+    steps:
+      - backend: direct_auto_memory_step
+
+  direct_reextract:
+    backend: base
+    description: "One-click full-space authorized-source re-extraction for the current space (preview | start | status | rollback)."
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: [preview, start, status, rollback]
+        spaceId:
+          type: string
+        previewId:
+          type: string
+        jobId:
+          type: string
+        backupId:
+          type: string
+        mode:
+          type: string
+          enum: [model, llm, queue_only]
+          default: "model"
+        updateDailyIndex:
+          type: boolean
+          default: true
+        idempotencyKey:
+          type: string
+        confirmRealModel:
+          type: boolean
+          description: "Explicit boolean true required on start when using a server-authorized remote model (both mode=model and mode=llm)"
+          default: false
+        wait:
+          type: boolean
+          default: false
+        retainPendingOnMissingModel:
+          type: boolean
+          default: true
+      required:
+        - action
+    steps:
+      - backend: direct_reextract_step
+
+  direct_queue:
+    backend: base
+    description: "Inspect the five-field work queue, recover pending orders with an authorized model, check model capability, and manage revocations."
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: [stats, list, inspect, revoke, retry_pending, process_pending, capability]
+        spaceId:
+          type: string
+        sessionId:
+          type: string
+        orderId:
+          type: string
+        status:
+          type: string
+          default: "all"
+        limit:
+          type: integer
+          default: 50
+        updateDailyIndex:
+          type: boolean
+          default: true
+        confirmRealModel:
+          type: boolean
+          description: "Explicit boolean true required on retry_pending when recovering with a server-authorized remote model"
+          default: false
+        sessionIds:
+          type: array
+          items:
+            type: string
+        msgIds:
+          type: array
+          items:
+            type: string
+        turnKeys:
+          type: array
+          items:
+            type: string
+        recordIds:
+          type: array
+          items:
+            type: string
+      required:
+        - action
+    steps:
+      - backend: direct_queue_step
 
   auto_memory_cc:
     backend: base
@@ -633,7 +760,7 @@ jobs:
 
   daily_reindex:
     backend: base
-    description: "Rebuild the day-index page daily/<date>.md."
+    description: "Rebuild the day-index page daily/<date>.md pointing only to long-term summaries."
     parameters:
       type: object
       properties:
@@ -642,7 +769,7 @@ jobs:
           description: "YYYY-MM-DD; empty = today"
           default: ""
     steps:
-      - backend: daily_reindex_step
+      - backend: direct_daily_reindex_step
 
   frontmatter_delete:
     backend: base

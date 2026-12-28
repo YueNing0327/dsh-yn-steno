@@ -142,7 +142,7 @@ function pass(label, detail = '') {
   }
 
   assert.deepEqual([...READ_JOBS].sort(), ['health_check', 'list', 'load', 'search', 'status'])
-  assert.deepEqual([...REMOTE_METHODS], ['spaces', 'list', 'load', 'search', 'diagnostics', 'hot'])
+  assert.deepEqual([...REMOTE_METHODS], ['spaces', 'list', 'load', 'search', 'diagnostics', 'hot', 'catalog', 'overview'])
 
   const hostSrc = readFileSync(join(PKG, 'lib/index.js'), 'utf8')
   for (const forbidden of ['writeFileSync', 'writeFile(', 'appendFile', 'unlinkSync', 'rmSync', 'ctx.tools', 'auto_memory', 'auto_dream']) {

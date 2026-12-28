@@ -19,6 +19,87 @@ function sameBackend(a, b) {
     .every(key => a[key] === b[key]);
 }
 
+function collectRawSpaceRows(raw) {
+  const map = new Map();
+  if (!Array.isArray(raw?.spaces)) return map;
+  for (const row of raw.spaces) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.id !== 'string') continue;
+    const key = row.id.toLowerCase();
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, row);
+      continue;
+    }
+    // Fail-closed: a duplicate row can never weaken a restrictive permission flag.
+    map.set(key, {
+      ...existing,
+      readOnly:
+        existing.readOnly === true || row.readOnly === true
+          ? true
+          : existing.readOnly !== undefined && typeof existing.readOnly !== 'boolean'
+            ? existing.readOnly
+            : row.readOnly !== undefined && typeof row.readOnly !== 'boolean'
+              ? row.readOnly
+              : existing.readOnly ?? row.readOnly,
+      enableWriteTools:
+        existing.enableWriteTools === false || row.enableWriteTools === false
+          ? false
+          : existing.enableWriteTools !== undefined && typeof existing.enableWriteTools !== 'boolean'
+            ? existing.enableWriteTools
+            : row.enableWriteTools !== undefined && typeof row.enableWriteTools !== 'boolean'
+              ? row.enableWriteTools
+              : existing.enableWriteTools ?? row.enableWriteTools,
+      rebuildEnabled:
+        existing.rebuildEnabled === false || row.rebuildEnabled === false
+          ? false
+          : existing.rebuildEnabled !== undefined && typeof existing.rebuildEnabled !== 'boolean'
+            ? existing.rebuildEnabled
+            : row.rebuildEnabled !== undefined && typeof row.rebuildEnabled !== 'boolean'
+              ? row.rebuildEnabled
+              : existing.rebuildEnabled ?? row.rebuildEnabled,
+    });
+  }
+  return map;
+}
+
+function applySpacePermissions(spec, rawRow) {
+  if (!spec || spec.invalidConfig) return;
+  // Never let a per-space row weaken a global enableWriteTools=false setting.
+  let enableWriteTools = spec.enableWriteTools !== false;
+  let readOnly = spec.readOnly === true;
+  let rebuildEnabled = spec.rebuildEnabled !== false;
+
+  if (rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)) {
+    if (rawRow.readOnly !== undefined) {
+      if (typeof rawRow.readOnly !== 'boolean' || rawRow.readOnly === true) {
+        readOnly = true;
+      }
+    }
+    if (rawRow.enableWriteTools !== undefined) {
+      if (typeof rawRow.enableWriteTools !== 'boolean' || rawRow.enableWriteTools === false) {
+        enableWriteTools = false;
+      }
+    }
+    if (rawRow.rebuildEnabled !== undefined) {
+      if (typeof rawRow.rebuildEnabled !== 'boolean' || rawRow.rebuildEnabled === false) {
+        rebuildEnabled = false;
+      }
+    }
+  }
+
+  if (readOnly) {
+    enableWriteTools = false;
+    rebuildEnabled = false;
+    spec.autoMemoryEnabled = false;
+  } else if (!enableWriteTools) {
+    rebuildEnabled = false;
+  }
+
+  spec.readOnly = readOnly;
+  spec.enableWriteTools = enableWriteTools;
+  spec.rebuildEnabled = rebuildEnabled;
+}
+
 async function stop(spaces, logger, preserve = new Set()) {
   const close = async handle => {
     try { await handle?.dispose(); }
@@ -221,6 +302,9 @@ export class SpaceRegistry {
       const space = this.#spaces.get(spaceId);
       if (!space) return failure('UNKNOWN_SPACE', '记忆库不存在，请刷新。', 'spaceId');
       if (space.invalidConfig) return { ok: false, error: space.validationError };
+      if (space.readOnly === true && enabled === true) {
+        return failure('FORBIDDEN', '当前空间为只读状态，禁止开启自动记忆。', 'spaceId');
+      }
       if (!space.writer) return failure('QUEUE_UNAVAILABLE', '本库的自动记忆队列不可用。', 'spaceId');
       if (enabled !== space.autoMemoryEnabled) {
         preferences.autoMemory[spaceId] = enabled;
@@ -275,10 +359,12 @@ export class SpaceRegistry {
       this.#save(preferences);
     }
     const host = new Map(discoverWorkspaces(this.#ctx).workspaces.map(row => [directoryKey(row.path), row]));
+    const rawById = collectRawSpaceRows(raw);
     const keep = new Set();
     const next = new Map();
     for (const spec of specs) {
       applyPreferences(spec, preferences, host);
+      applySpacePermissions(spec, rawById.get(spec.id.toLowerCase()));
       const previous = old.get(spec.id);
       const { name, workspaceDirs, paused, autoMemoryEnabled, ...fixed } = spec;
       const signature = createHash('sha256').update(JSON.stringify(fixed)).digest('hex');
@@ -349,7 +435,9 @@ export class SpaceRegistry {
         catch (error) { space.fault = error.message; }
         space.paused = paused;
         try {
-          if (!space.fault && space.managed && !space.backend) space.backend = await startBackend(space, this.#deps);
+          if (!space.fault && space.managed && !space.backend) {
+            space.backend = await startBackend(space, { ...this.#deps, registry: this });
+          }
         } catch (error) { space.fault = error.message; }
       }
       space.starting = false;

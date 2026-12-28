@@ -1,0 +1,81 @@
+{
+  "files": {
+    "steno_direct/ingest.py": {
+      "bytes": 46185,
+      "file": "ingest.py",
+      "package": "steno_direct",
+      "sha256": "f1b0c2c5a659950899d660594ea462b03ebfb76e92188a4f2cc95522aa2efed1"
+    },
+    "steno_direct/models.py": {
+      "bytes": 16692,
+      "file": "models.py",
+      "package": "steno_direct",
+      "sha256": "55b05e959077768ca510c0f148a439a449eb2b1021fc528a6014b93a8af2a182"
+    },
+    "steno_direct/queue.py": {
+      "bytes": 14113,
+      "file": "queue.py",
+      "package": "steno_direct",
+      "sha256": "118bab25eddfa20ed12d8e232ad898dfc64d0cd454618f943f8057852ac54abd"
+    },
+    "steno_direct/reextract.py": {
+      "bytes": 62223,
+      "file": "reextract.py",
+      "package": "steno_direct",
+      "sha256": "cbda96b146688712ec1f81f348d4e4aefd151d902ec157693f6405ad10ff02ca"
+    },
+    "steno_model_adapter/__init__.py": {
+      "bytes": 2022,
+      "file": "__init__.py",
+      "package": "steno_model_adapter",
+      "sha256": "dcb1ed0120708028519ce14c5b757ffbbca6f1f20da951290497ef2edf34534d"
+    },
+    "steno_model_adapter/errors.py": {
+      "bytes": 6445,
+      "file": "errors.py",
+      "package": "steno_model_adapter",
+      "sha256": "61ea8fc8af9bacd0121068b7e45ac70cc5da165ceef8b3c25a54eea569c9189c"
+    },
+    "steno_model_adapter/extractor.py": {
+      "bytes": 35166,
+      "file": "extractor.py",
+      "package": "steno_model_adapter",
+      "sha256": "cbf9cd8f0deed381902a14a3140b2f2cf3f1d1f526c7cb91b95b859dd7cacc14"
+    },
+    "steno_model_adapter/integration.py": {
+      "bytes": 8114,
+      "file": "integration.py",
+      "package": "steno_model_adapter",
+      "sha256": "52553c92efbb6b32c12d1bac4c737e85b2d53019fb00c54d0f3337b123218e6c"
+    },
+    "steno_model_adapter/prompt.py": {
+      "bytes": 12476,
+      "file": "prompt.py",
+      "package": "steno_model_adapter",
+      "sha256": "01597801c22dc7265dfd95cd1377c566e1e016a02375d2d41b6f82f7d13d00a0"
+    },
+    "steno_model_adapter/resolver.py": {
+      "bytes": 29038,
+      "file": "resolver.py",
+      "package": "steno_model_adapter",
+      "sha256": "b8d0a26f0b04ef27754680f6376b98f9ad1ddcd4d020ee0d1620aea581f58488"
+    }
+  },
+  "packages": {
+    "steno_direct": [
+      "models.py",
+      "ingest.py",
+      "queue.py",
+      "reextract.py"
+    ],
+    "steno_model_adapter": [
+      "__init__.py",
+      "errors.py",
+      "resolver.py",
+      "prompt.py",
+      "extractor.py",
+      "integration.py"
+    ]
+  },
+  "schema": "steno-direct-vendor-manifest-v1"
+}

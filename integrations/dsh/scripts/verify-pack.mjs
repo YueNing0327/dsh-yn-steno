@@ -70,6 +70,7 @@ try {
     'docs/spaces-migration.md',
     ...['space-registry.mjs', 'space-plan.mjs', 'lease.mjs', 'schema.mjs', 'config.mjs', 'client.mjs',
       'workspace-host.mjs', 'workspace-state.mjs', 'workspace-view.mjs', 'workspace-gateway.mjs',
+      'direct-rebuild-connector.mjs', 'rebuild-gateway.mjs',
       'host-model.mjs', 'host-model-bridge.mjs', 'backend.mjs', 'managed_backend.py', 'managed_runtime.py', 'auto-memory.mjs', 'auto-memory-queue.mjs']
       .map(name => 'plugins/dsh-steno-plugin/package/lib/' + name),
     'plugins/dsh-steno-plugin/package/index.mjs',

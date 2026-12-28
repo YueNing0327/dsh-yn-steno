@@ -22,7 +22,13 @@ from stat import S_ISREG
 from typing import Iterable
 
 from ._base import _FileIOStep
-from ._path import resolve_path
+from ._path import (
+    check_path_permission,
+    is_private_workspace_path,
+    is_temp_artifact_name,
+    resolve_path,
+    resolve_private_workspace_dirs,
+)
 from ...core.registry import R
 
 # Default cap on returned items so huge workspaces don't blow up the response.
@@ -54,13 +60,40 @@ class ListStep(_FileIOStep):
         return path, recursive, limit if limit > 0 else DEFAULT_LIMIT, sort_by, extensions
 
     @staticmethod
-    def _visible_entries(directory: Path, recursive: bool) -> Iterable[Path]:
-        """Prune the same dot-prefixed entries that the Studio document tree hides."""
+    def _visible_entries(
+        directory: Path,
+        recursive: bool,
+        *,
+        include_hidden: bool = False,
+        exclude_dirs: tuple[Path, ...] = (),
+        exclude_temp: bool = False,
+    ) -> Iterable[Path]:
+        """Prune hidden, private internal, and temporary directories before descending."""
         for root, directories, names in os.walk(directory):
-            directories[:] = [name for name in directories if not name.startswith(".")] if recursive else []
+            if recursive:
+                kept_dirs: list[str] = []
+                for name in directories:
+                    if not include_hidden and name.startswith("."):
+                        continue
+                    if exclude_temp and is_temp_artifact_name(name):
+                        continue
+                    if exclude_dirs:
+                        try:
+                            resolved_dir = Path(root, name).resolve()
+                        except OSError:
+                            continue
+                        if any(resolved_dir.is_relative_to(ex) for ex in exclude_dirs):
+                            continue
+                    kept_dirs.append(name)
+                directories[:] = kept_dirs
+            else:
+                directories[:] = []
             for name in names:
-                if not name.startswith("."):
-                    yield Path(root, name)
+                if not include_hidden and name.startswith("."):
+                    continue
+                if exclude_temp and is_temp_artifact_name(name):
+                    continue
+                yield Path(root, name)
 
     @staticmethod
     def _walk_files(
@@ -70,17 +103,41 @@ class ListStep(_FileIOStep):
         sort_by: str = "",
         extensions: frozenset[str] = frozenset(),
         include_hidden: bool = True,
+        exclude_dirs: tuple[Path, ...] = (),
+        exclude_temp: bool = False,
+        workspace_dir: Path | None = None,
+        allowed_paths: object = None,
     ) -> list[Path]:
         """Return up to ``limit`` regular files, scanning all entries only when sorting."""
-        if include_hidden:
+        if include_hidden and not exclude_dirs and not exclude_temp:
             entries = target_dir.rglob("*") if recursive else target_dir.iterdir()
         else:
-            entries = ListStep._visible_entries(target_dir, recursive)
+            entries = ListStep._visible_entries(
+                target_dir,
+                recursive,
+                include_hidden=include_hidden,
+                exclude_dirs=exclude_dirs,
+                exclude_temp=exclude_temp,
+            )
         files: list[Path] = []
         mtimes: dict[Path, int] = {}
         for entry in entries:
             if extensions and entry.suffix.lower().lstrip(".") not in extensions:
                 continue
+            if workspace_dir is not None and (exclude_dirs or exclude_temp):
+                try:
+                    if is_private_workspace_path(
+                        workspace_dir,
+                        entry,
+                        private_dirs=exclude_dirs,
+                        exclude_temp=exclude_temp,
+                    ):
+                        continue
+                except OSError:
+                    continue
+            if allowed_paths is not None and workspace_dir is not None:
+                if not check_path_permission(workspace_dir, entry, allowed_paths):
+                    continue
             if sort_by == "mtime":
                 try:
                     entry_stat = entry.stat()
@@ -126,7 +183,28 @@ class ListStep(_FileIOStep):
             self._fail(f"path {target_dir} is not a directory", path=str(target_dir))
             return None
 
+        allow_private = bool(self.kwargs.get("allow_private", False))
+        private_dirs = (
+            ()
+            if allow_private
+            else resolve_private_workspace_dirs(
+                workspace_dir,
+                metadata_dir=str(self.config_value("metadata_dir")),
+                mem_session_dir=str(self.config_value("mem_session_dir")),
+            )
+        )
+        exclude_temp = not allow_private
+        if not allow_private and is_private_workspace_path(
+            workspace_dir,
+            target_dir,
+            private_dirs=private_dirs,
+            exclude_temp=exclude_temp,
+        ):
+            self._fail("no permission to list private internal directory", path=path)
+            return None
+
         include_hidden = self.context.get("include_hidden", self.kwargs.get("include_hidden", True))
+        allowed_paths = self.context.get("_allowed_paths")
         files = await asyncio.to_thread(
             self._walk_files,
             target_dir,
@@ -135,6 +213,10 @@ class ListStep(_FileIOStep):
             sort_by,
             extensions,
             include_hidden,
+            private_dirs,
+            exclude_temp,
+            workspace_dir,
+            allowed_paths,
         )
         items = self._format_relative(files, workspace_dir)
 

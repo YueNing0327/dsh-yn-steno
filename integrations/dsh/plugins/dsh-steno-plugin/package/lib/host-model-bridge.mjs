@@ -131,7 +131,10 @@ export function createHostModel(ctx, space) {
       // auto_memory job, never a renderer RPC or a second listening port.
       while (response?.ok && response.metadata?.stenoPrompt) {
         const prompt = response.metadata.stenoPrompt;
-        if (!prompt.resume || prompt.request_id !== payload.request_id) throw new Error('Invalid continuation');
+        if (!prompt.resume || prompt.request_id !== payload.request_id ||
+            (prompt.session_id !== undefined && prompt.session_id !== payload.session_id)) {
+          throw new Error('Invalid continuation');
+        }
         resume = prompt.resume;
         if (!await refresh() || !authorized()) throw new Error('Stale route');
         const completion = await callHostModel({ llm: ctx.get('llm'), model, body: prompt.body, signal: guard });

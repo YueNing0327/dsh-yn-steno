@@ -32,6 +32,9 @@ const spaceFields = {
   tokenFile: { type: 'string', description: '高级：独立 API Token 文件路径（非令牌值）' },
   hotDir: { type: 'string', description: '高级：本空间热层目录' },
   managed: { type: 'boolean', default: true, description: '由插件托管服务；接入已有服务请关闭并填写地址和 Token 文件' },
+  enableWriteTools: { type: 'boolean', description: '允许写入记忆与摘要重整（关闭即禁止写入与重整）' },
+  readOnly: { type: 'boolean', description: '只读模式（禁止写入、自动记忆与摘要重整）' },
+  rebuildEnabled: { type: 'boolean', description: '允许执行摘要重整' },
 };
 
 export const CONFIG_JSON_SCHEMA = Object.freeze({

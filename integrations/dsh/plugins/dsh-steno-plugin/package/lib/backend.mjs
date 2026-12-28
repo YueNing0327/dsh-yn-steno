@@ -13,6 +13,27 @@ const packageDir = fileURLToPath(new URL('../../../../', import.meta.url));
 const worker = fileURLToPath(new URL('managed_backend.py', import.meta.url));
 const windows = process.platform === 'win32';
 const preparing = new Map();
+const SAFE_SPACE_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const RESERVED_SPACE_ID_PATTERN = /^(?:con|prn|aux|nul|com\d|lpt\d)$/i;
+
+function resolveTrustedSpaceId(space, registry) {
+  const rawId = typeof space?.id === 'string' ? space.id : '';
+  if (!SAFE_SPACE_ID_PATTERN.test(rawId) || RESERVED_SPACE_ID_PATTERN.test(rawId)) {
+    throw new Error('Managed backend requires a valid trusted spaceId');
+  }
+  if (registry && typeof registry.get === 'function') {
+    let registered;
+    try {
+      registered = registry.get(rawId);
+    } catch {
+      registered = null;
+    }
+    if (registered !== space || registered?.id !== rawId) {
+      throw new Error('Managed backend spaceId must match the live SpaceRegistry binding');
+    }
+  }
+  return rawId;
+}
 
 function privatePath(file, directory = false) {
   const info = lstatSync(file, { throwIfNoEntry: false });
@@ -192,13 +213,14 @@ function recordPid(file, pid) {
 
 /** Only an explicitly managed space can own this handle. External endpoints are never adopted. */
 export async function startBackend(space, {
-  rootDir, homeDir, env = process.env, logger, signal, ctx, spawnImpl = spawn, fetchImpl = globalThis.fetch,
+  rootDir, homeDir, env = process.env, logger, signal, ctx, registry, spawnImpl = spawn, fetchImpl = globalThis.fetch,
 }) {
   const endpoint = new URL(space.endpoint);
   if (!space.managed || endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1'
       || endpoint.origin !== space.endpoint || !endpoint.port) {
     throw new Error('Managed backend requires a loopback HTTP endpoint with a port');
   }
+  const spaceId = resolveTrustedSpaceId(space, registry);
   signal?.throwIfAborted();
   const shared = {
     ...env,
@@ -210,6 +232,7 @@ export async function startBackend(space, {
   const token = space.tokenDigest ? verifyToken(space) : readFileSync(privatePath(space.tokenFile), 'utf8').trim();
   if (token.length < 32 || /[\r\n]/.test(token)) throw new Error('Managed backend requires a valid instance token');
   const settings = {
+    spaceId,
     workspace: space.legacy ? space.dataDir : join(space.dataDir, 'memory'),
     port: Number(endpoint.port),
     autoDreamEnabled: space.autoDreamEnabled === true,

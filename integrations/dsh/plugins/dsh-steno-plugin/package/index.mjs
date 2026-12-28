@@ -17,6 +17,7 @@ import { resolveDefineTool } from './lib/host.mjs';
 import { SpaceRegistry } from './lib/space-registry.mjs';
 
 import { mountWorkspaceGateway } from './lib/workspace-gateway.mjs';
+import { mountRebuildGateway } from './lib/rebuild-gateway.mjs';
 
 export const name = 'steno-memory';
 export const PLUGIN_VERSION = '3.4.1';
@@ -92,6 +93,21 @@ export async function mountSpaces(ctx, options, deps) {
     if (ctx.plugin) {
       try { await mountWorkspaceGateway(ctx, registry); }
       catch (error) { ctx.logger?.warn?.('Steno workspace settings unavailable: ' + error.message); }
+      const rebuildEnv = deps?.env ?? process.env;
+      const rawOpts = unwrapVolatile(options);
+      const rebuildFlag = typeof rawOpts?.enableRebuild === 'boolean'
+        ? rawOpts.enableRebuild
+        : (rebuildEnv?.STENO_ENABLE_REBUILD == null ? true : /^(1|true|yes)$/i.test(String(rebuildEnv.STENO_ENABLE_REBUILD).trim()));
+      if (rebuildFlag && deps?.enableRebuild !== false) {
+        try {
+          await mountRebuildGateway(ctx, registry, {
+            env: rebuildEnv,
+            ...(deps?.rebuild || {}),
+          });
+        } catch (error) {
+          ctx.logger?.warn?.('Steno summary rebuild unavailable: ' + error.message);
+        }
+      }
     }
     const memoryEvents = new Set(['turn/start', 'user/message', 'assistant/message', 'turn/end']);
     ctx.on?.('session/event', (session, event) => {
