@@ -1,10 +1,9 @@
 """Proactive finish step: checkpoint only the proactive catalog (F3)."""
 
 from ...base_step import BaseStep
-from .._evolve import passthrough_response
+from .._evolve import passthrough_response, workspace_dir
 from ....core.registry import R
 from ....schema import FileNode, ProactiveState
-from ..dream.utils import workspace_dir
 
 
 @R.register("proactive_finish_step")

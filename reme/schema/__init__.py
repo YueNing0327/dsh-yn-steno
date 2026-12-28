@@ -29,12 +29,6 @@ from .agent_view import (
     ClientInfo,
 )
 from .compaction import CallDecision, CompactionOptions, CompactionRequest, CompactionResult
-from .dream import (
-    DreamExtractOutput,
-    DreamState,
-    DreamUnit,
-    IntegrateOutcome,
-)
 from .proactive import (
     ProactiveResult,
     ProactiveState,
@@ -124,9 +118,6 @@ __all__ = [
     "CompactionResult",
     "ApplicationConfig",
     "ComponentConfig",
-    "DreamExtractOutput",
-    "DreamState",
-    "DreamUnit",
     "EmbNode",
     "Event",
     "InboxReceipt",
@@ -161,7 +152,6 @@ __all__ = [
     "GraphSnapshotNode",
     "Idea",
     "IdeaRequest",
-    "IntegrateOutcome",
     "JobConfig",
     "JobExecution",
     "JobExecutionStatus",

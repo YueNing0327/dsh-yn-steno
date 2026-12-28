@@ -81,7 +81,6 @@ jobs:
           python reme_studio/client/scripts/client-contract.py --check
           pip install --no-deps -e plugins/auto-fin
           pip install -e plugins/daily_paper
-          pip install -e plugins/lme -e plugins/beam
 
       - name: Smoke test HoMe in Docker
         if: matrix.python-version == '3.11'
@@ -98,7 +97,7 @@ jobs:
           python -c "import tokenizers; print('tokenizers', tokenizers.__version__)"
           # Plugin-installation tests execute and remove copies outside the checkout.
           coverage run --include="$PWD/*" --omit='*/tests/*' \
-            -m pytest tests/unit plugins/auto-fin plugins/daily_paper plugins/lme plugins/beam plugins/home/tests \
+            -m pytest tests/unit plugins/auto-fin plugins/daily_paper plugins/home/tests \
             -v \
             --tb=long \
             -s \

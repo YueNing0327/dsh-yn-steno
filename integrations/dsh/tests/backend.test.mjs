@@ -244,3 +244,51 @@ test('native shared 0.6B service lifecycle, unified cache modelDir, token hygien
   assert.ok(spawned.every(call => call.stopped), 'Dispose must stop both space workers and shared 0.6B server');
   assert.equal(existsSync(join(rootDir, 'control', 'shared-embedding.pid')), false);
 });
+
+test('multi-space auto shared embedding falls back when local 0.6B weights are absent, while explicit mode fails closed', async t => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'steno-shared-fallback-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const spawnImpl = (exe, args, options) => {
+    const child = new EventEmitter();
+    const call = { exe, args, options, child, settings: JSON.parse(args.at(-1)) };
+    spawned.push(call);
+    child.pid = 9200000 + spawned.length;
+    child.stdout = new EventEmitter();
+    child.stdin = { end: () => child.emit('exit', 0) };
+    setImmediate(() => child.stdout.emit('data', Buffer.from('STENO_LISTENING\r\n')));
+    return child;
+  };
+  const fetchImpl = async () => Response.json({ success: true, metadata: { health: { healthy: true } } });
+
+  // Auto mode (2 managed spaces, no weights cached): falls back cleanly to per-space workers
+  const autoRegistry = new SpaceRegistry(
+    { logger: { info() {}, warn() {}, error() {} } },
+    { workspaceDir: join(rootDir, 'auto'), spaces: [{ id: 'default' }, { id: 'science' }] },
+    { homeDir: rootDir, env: { STENO_PYTHON: process.execPath }, spawnImpl, fetchImpl },
+  );
+  t.after(() => autoRegistry.dispose());
+  await autoRegistry.update();
+  assert.deepEqual(spawned.map(call => call.settings.spaceId).sort(), ['default', 'science']);
+  assert.equal(autoRegistry.get('default').fault, undefined);
+  assert.equal(autoRegistry.get('science').fault, undefined);
+
+  // Explicit mode (STENO_SHARED_EMBEDDING_MANAGED=1, no weights cached): fails closed without spawning workers
+  const explicitSpawned = [];
+  const explicitRegistry = new SpaceRegistry(
+    { logger: { info() {}, warn() {}, error() {} } },
+    { workspaceDir: join(rootDir, 'explicit'), spaces: [{ id: 'default' }, { id: 'science' }] },
+    {
+      homeDir: rootDir,
+      env: { STENO_PYTHON: process.execPath, STENO_SHARED_EMBEDDING_MANAGED: '1' },
+      spawnImpl: (...args) => { explicitSpawned.push(args); return spawnImpl(...args); },
+      fetchImpl,
+    },
+  );
+  t.after(() => explicitRegistry.dispose());
+  await explicitRegistry.update();
+  assert.equal(explicitSpawned.length, 0);
+  assert.match(explicitRegistry.get('default').fault, /Shared embedding unavailable/i);
+  assert.match(explicitRegistry.get('science').fault, /Shared embedding unavailable/i);
+});

@@ -2,7 +2,6 @@
 
 # pylint: disable=protected-access
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -13,7 +12,6 @@ from pydantic import ValidationError
 from reme import Application
 from reme.core.context import ApplicationContext
 from reme.schema import ApplicationConfig, FileChunk
-from reme.steps.evolve.auto_memory import AutoMemoryStep
 from reme.steps.file_io.daily_write import DailyWriteStep
 from reme.steps.index._source_format import is_session_path, render_chunk_body
 from reme.utils.files.file_watch import build_watch_rules
@@ -195,11 +193,12 @@ def test_dialog_watch_rule_follows_custom_session_dir(tmp_path):
 
 
 def test_dialog_watch_rule_matches_writer_for_normalized_session_dirs(tmp_path):
-    """Nested watch rules use the same defaults and normalization as transcript writers."""
-    for configured in ("", "parent//../sessions"):
+    """Nested watch rules use normalized session_dir paths consistently."""
+    for configured, expected in (
+        ("", tmp_path / "session" / "dialog"),
+        ("parent//../sessions", tmp_path / "sessions" / "dialog"),
+    ):
         app_context = ApplicationContext(session_dir=configured)
-        auto_memory = AutoMemoryStep(app_context=app_context)
-        auto_memory.file_store = SimpleNamespace(workspace_path=tmp_path)
 
         rules = build_watch_rules(
             app_context.app_config,
@@ -208,7 +207,7 @@ def test_dialog_watch_rule_matches_writer_for_normalized_session_dirs(tmp_path):
             watch_suffixes=["jsonl"],
         )
 
-        assert rules[0].path == auto_memory._session_path("s1").parent
+        assert rules[0].path == expected
 
 
 def test_absolute_watch_rule_stays_outside_workspace(tmp_path):
@@ -226,20 +225,15 @@ def test_absolute_watch_rule_stays_outside_workspace(tmp_path):
     assert rules[0].path == absolute_dir
 
 
-def test_standard_session_paths_and_links_follow_custom_session_dir(tmp_path):
-    """Writers derive transcript paths and links from session_dir."""
+def test_standard_session_paths_and_links_follow_custom_session_dir():
+    """Writers derive transcript links from session_dir."""
     app_context = ApplicationContext(session_dir="sessions")
-    auto_memory = AutoMemoryStep(app_context=app_context)
-    auto_memory.file_store = SimpleNamespace(workspace_path=tmp_path)
     daily_write = DailyWriteStep(app_context=app_context)
 
-    assert auto_memory._session_path("s1") == tmp_path / "sessions" / "dialog" / "s1.jsonl"
-    assert auto_memory._session_source_path("s1") == "sessions/dialog/s1.jsonl"
-    assert auto_memory._session_link("s1") == "[[sessions/dialog/s1.jsonl]]"
     assert daily_write._session_link("s1") == "[[sessions/dialog/s1.jsonl]]"
 
 
-def test_session_paths_and_links_normalize_custom_session_dir(tmp_path):
+def test_session_paths_and_links_normalize_custom_session_dir():
     """Writers and source links use the same normalized POSIX session root."""
     for configured, expected in (
         ("./sessions", "sessions"),
@@ -247,14 +241,9 @@ def test_session_paths_and_links_normalize_custom_session_dir(tmp_path):
         ("parent//../sessions", "sessions"),
     ):
         app_context = ApplicationContext(session_dir=configured)
-        auto_memory = AutoMemoryStep(app_context=app_context)
-        auto_memory.file_store = SimpleNamespace(workspace_path=tmp_path)
         daily_write = DailyWriteStep(app_context=app_context)
         source_path = f"{expected + '/' if expected else ''}dialog/s1.jsonl"
 
-        assert auto_memory._session_path("s1") == tmp_path / source_path
-        assert auto_memory._session_source_path("s1") == source_path
-        assert auto_memory._session_link("s1") == f"[[{source_path}]]"
         assert daily_write._session_link("s1") == f"[[{source_path}]]"
 
 

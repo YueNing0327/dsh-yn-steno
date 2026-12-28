@@ -161,8 +161,8 @@ function createMiniReact() {
     function flushEffects(liveKeys) {
       for (const [k, comp] of Array.from(instances.entries())) {
         if (!liveKeys.has(k)) {
-          for (const h of comp.hooks) if (h && typeof h.cleanup === 'function') try { h.cleanup(); } catch {}
-          for (const clean of comp.syncCleanups) try { clean(); } catch {}
+          for (const h of comp.hooks) if (h && typeof h.cleanup === 'function') try { h.cleanup(); } catch { /* ignore */ }
+          for (const clean of comp.syncCleanups) try { clean(); } catch { /* ignore */ }
           instances.delete(k);
         }
       }
@@ -171,7 +171,7 @@ function createMiniReact() {
         if (!comp || !comp.pendingEffects.length) continue;
         const queue = comp.pendingEffects.slice(); comp.pendingEffects = [];
         for (const item of queue) {
-          if (typeof item.hook.cleanup === 'function') try { item.hook.cleanup(); } catch {}
+          if (typeof item.hook.cleanup === 'function') try { item.hook.cleanup(); } catch { /* ignore */ }
           item.hook.deps = item.deps; item.hook.hasRun = true;
           const res = item.fn(); item.hook.cleanup = typeof res === 'function' ? res : null;
         }
@@ -288,7 +288,7 @@ async function main() {
     const dirSlow = join(temp, 'sp-slow');
     const hotA = join(temp, 'hot-a');
     const hotB = join(temp, 'hot-b');
-    const [pathsA, pathsB] = await Promise.all([
+    const [pathsA] = await Promise.all([
       generateNotesWorkspace(join(dirA, 'memory'), NOTE_COUNT, 'benchA'),
       generateNotesWorkspace(join(dirB, 'memory'), NOTE_COUNT, 'benchB'),
       generateNotesWorkspace(join(dirSlow, 'memory'), NOTE_COUNT, 'benchSlow'),

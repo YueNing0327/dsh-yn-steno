@@ -2868,7 +2868,7 @@ window.__ModuleLoader__.load({
 
       function emit() {
         const snap = { ...state, items: state.items.map((x) => ({ ...x })) };
-        listeners.forEach((fn) => { try { fn(snap); } catch {} });
+        listeners.forEach((fn) => { try { fn(snap); } catch { /* ignore */ } });
       }
       function getSnapshot() {
         return { ...state, items: state.items.map((x) => ({ ...x })) };

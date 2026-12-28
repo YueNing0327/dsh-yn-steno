@@ -1,6 +1,6 @@
 """Tests for the request-scoped ``_allowed_paths`` permission mechanism.
 
-The constraint is server-owned: AutoMemoryStep passes it to the agent wrapper
+The constraint is server-owned: callers pass it to the agent wrapper
 via ``injected_job_kwargs``; the wrapper merges it into every job tool call
 (rejecting model-supplied conflicts) and BaseJob places it into the
 per-invocation RuntimeContext, where the file I/O steps read it.
@@ -13,8 +13,6 @@ Covers:
 - Fail-closed behavior for invalid injected constraints.
 - Wrapper-level injection: merge, conflict rejection, schema hiding
   (AgentScope, Claude Code, Codex serialization).
-- AutoMemoryStep injecting ``date`` (create) / ``_allowed_paths`` (update)
-  while keeping the original read/edit/write/frontmatter_update tool names.
 """
 
 # pylint: disable=protected-access

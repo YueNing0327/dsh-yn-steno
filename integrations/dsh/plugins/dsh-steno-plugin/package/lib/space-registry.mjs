@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createAutoMemory } from './auto-memory.mjs';
-import { shouldManageSharedEmbedding, startBackend, startSharedEmbedding } from './backend.mjs';
+import {
+  isSharedEmbeddingExplicit, shouldManageSharedEmbedding, startBackend, startSharedEmbedding,
+} from './backend.mjs';
 import core from './core.mjs';
 import { StenoClient } from './client.mjs';
 import { resolveConfig, unwrapVolatile } from './config.mjs';
@@ -398,6 +400,7 @@ export class SpaceRegistry {
     // Start or maintain one host-owned shared 0.6B embedding server for multi-space managed runs.
     const managedSpaces = [...next.values()].filter(space => !space.fault && space.managed);
     const wantShared = shouldManageSharedEmbedding(managedSpaces, this.#env);
+    const explicitShared = isSharedEmbeddingExplicit(this.#env);
     const desiredSpaces = managedSpaces.map(space => space.id).sort();
     let sharedEmbedding = null;
     let sharedEmbeddingError = null;
@@ -424,7 +427,11 @@ export class SpaceRegistry {
           });
         } catch (error) {
           sharedEmbeddingError = error.message;
-          this.#ctx.logger?.error?.('Steno shared embedding: ' + error.message);
+          if (explicitShared) {
+            this.#ctx.logger?.error?.('Steno shared embedding: ' + error.message);
+          } else {
+            this.#ctx.logger?.warn?.('Steno shared embedding unavailable, falling back to per-space embedding: ' + error.message);
+          }
         }
       }
       sharedEmbedding = this.#sharedEmbedding;
@@ -475,7 +482,7 @@ export class SpaceRegistry {
         space.paused = paused;
         try {
           if (!space.fault && space.managed && !space.backend) {
-            if (wantShared && sharedEmbeddingError) {
+            if (wantShared && explicitShared && sharedEmbeddingError) {
               throw new Error('Shared embedding unavailable: ' + sharedEmbeddingError);
             }
             space.backend = await startBackend(space, { ...this.#deps, registry: this, sharedEmbedding });

@@ -18,12 +18,11 @@ import datetime as dt
 import re
 
 from ...base_step import BaseStep
-from .._evolve import passthrough_response
+from .._evolve import daily_dir, passthrough_response, previous_dates, today, workspace_dir
 from ....core.registry import R
 from ....enumeration import ComponentEnum
 from ....schema import ProactiveState, ProactiveStateFile, ProactiveTopic
 from ....schema.proactive import clamp_confidence
-from ..dream.utils import daily_dir, previous_dates, today, workspace_dir
 from .utils import (
     current_now,
     dump_topic,

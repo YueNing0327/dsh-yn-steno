@@ -846,7 +846,7 @@ export function createConnectedRebuildGateway({
     const sourceSpace = space;
     if (ownerSelection && expectedSpaceId && expectedSpaceId !== space.id && !space.revoked) {
       let target;
-      try { target = registry.get(expectedSpaceId); } catch {}
+      try { target = registry.get(expectedSpaceId); } catch { target = null; }
       if (target?.managed === true && target.id === expectedSpaceId && !space.revoked) space = target;
     }
     if (expectedSpaceId && expectedSpaceId !== space.id) {

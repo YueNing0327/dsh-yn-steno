@@ -23,8 +23,7 @@ from reme.core.context import ApplicationContext, RuntimeContext
 from reme.components.file_catalog import BaseFileCatalog
 from reme.components.file_store import BaseFileStore
 from reme.schema import FileNode, ProactiveTopic
-from reme.steps.evolve.dream.extract import DreamExtractStep
-from reme.steps.evolve.dream.utils import pack_paths
+from reme.steps.evolve._evolve import pack_paths
 from reme.steps.evolve.proactive.agenda import ProactiveAgendaStep
 from reme.steps.evolve.proactive.extract import ProactiveExtractStep
 from reme.steps.evolve.proactive.finish import ProactiveFinishStep
@@ -969,55 +968,6 @@ async def test_refresh_nightly_interleave(tmp_path):
     assert data["push"] is True
     assert [t["title"] for t in data["topics"]] == ["连续主题"]
     assert [t["title"] for t in _read_state(ws)["open_topics"]] == ["连续主题"]
-
-
-def test_nightly_unit_set_invariant():
-    """Dream extract sees identical units whether or not refresh ran first (INV-9)."""
-
-    dream_reply = (
-        "```yaml\n"
-        "units:\n"
-        "  - name: eval-plan-gap\n"
-        "    bucket: wiki\n"
-        "    summary: The evaluation plan is discussed but never lands.\n"
-        f"    paths: [daily/{DAY}/session.md]\n"
-        "topics: []\n"
-        "```"
-    )
-
-    async def dream_units(ws) -> list[dict]:
-        catalog = _Catalog()
-        wrapper = _AgentWrapper([dream_reply])
-        step = DreamExtractStep(scan_days=1, app_context=ApplicationContext(workspace_dir=str(ws)))
-        with patch("reme.steps.evolve.dream.extract.refresh_day_index", return_value={}):
-            response = await step(
-                RuntimeContext(
-                    date=DAY,
-                    file_catalog=catalog,
-                    file_store=_FileStore(ws),
-                    agent_wrapper=wrapper,
-                    as_llm=_DummyModel(),
-                ),
-            )
-        assert response.success is True
-        return response.metadata["dream"]["units"]
-
-    async def run():
-        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
-            ws_a, ws_b = Path(tmp_a), Path(tmp_b)
-            for ws in (ws_a, ws_b):
-                _touch(ws / "daily" / DAY / "session.md", "same discussion content")
-
-            # Run the full proactive chain on ws_a only.
-            reply = _reply(follow_ups=[_topic("主动主题", confidence=0.9, paths=[f"daily/{DAY}/session.md"])])
-            await _run_chain(ws_a, [reply])
-
-            units_a = await dream_units(ws_a)
-            units_b = await dream_units(ws_b)
-            assert units_a == units_b
-            assert len(units_a) == 1
-
-    asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------

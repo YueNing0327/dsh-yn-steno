@@ -11,9 +11,7 @@ the injected keys from the tool schema exposed to the model.
 import pytest
 
 from reme.components.agent_wrapper import AsAgentWrapper, BaseAgentWrapper, CcAgentWrapper
-from reme.components.file_store import LocalFileStore
 from reme.schema import Response
-from reme.steps.evolve.auto_memory import AutoMemoryStep
 
 
 class _Job:
@@ -152,78 +150,3 @@ async def test_cc_tool_injects_kwargs_and_rejects_conflicts():
     with pytest.raises(ValueError, match="cannot be provided by the model"):
         await tool.handler({"path": "daily/a.md", "content": "hi", "_allowed_paths": ["everything"]})
     assert len(job.calls) == 1
-
-
-# -- AutoMemoryStep ---------------------------------------------------------------
-
-
-class _RecordingWrapper(BaseAgentWrapper):
-    """Agent wrapper double capturing reply() kwargs."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.calls: list[dict] = []
-
-    async def reply(self, _inputs, **kwargs) -> dict:
-        self.calls.append(kwargs)
-        return {"session_id": "s-1", "status": "completed", "result": "ok"}
-
-
-async def _auto_memory_step(wrapper) -> AutoMemoryStep:
-    store = LocalFileStore(name="t_inject", embedding_store="")  # workspace rooted at cwd
-    await store.start()
-    return AutoMemoryStep(name="auto_memory", agent_wrapper=wrapper, file_store=store)
-
-
-@pytest.mark.asyncio
-async def test_auto_memory_create_uses_model_supplied_date_and_daily_write(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    wrapper = _RecordingWrapper(name="fake")
-    step = await _auto_memory_step(wrapper)
-
-    async def no_note(_day, _session_id):
-        return None
-
-    monkeypatch.setattr(step, "_list_session_note", no_note)
-
-    await step(
-        session_id="sess-1",
-        messages=[{"name": "user", "role": "user", "content": "hi", "created_at": "2025-06-01T10:00:00"}],
-    )
-
-    assert step.context.response.success is True
-    assert wrapper.calls[0]["job_tools"] == ["daily_write"]
-    assert "injected_job_kwargs" not in wrapper.calls[0]
-
-
-@pytest.mark.asyncio
-async def test_auto_memory_update_scopes_tools_to_exact_note_path(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    wrapper = _RecordingWrapper(name="fake")
-    step = await _auto_memory_step(wrapper)
-    session_id = "sess-1"
-    note_path = "daily/2025-06-01/existing-note.md"
-    note_file = tmp_path / note_path
-    note_file.parent.mkdir(parents=True)
-    note_file.write_text(
-        f"---\nsession_id: {session_id}\nsource_conversation: '{step._session_link(session_id)}'\n---\nbody\n",
-        encoding="utf-8",
-    )
-
-    async def existing_note(_day, _session_id):
-        return {"path": note_path, "session_id": session_id}
-
-    async def no_index(_store, _day, _daily_dir):
-        return {}
-
-    monkeypatch.setattr(step, "_list_session_note", existing_note)
-    monkeypatch.setattr("reme.steps.evolve.auto_memory.refresh_day_index", no_index)
-
-    await step(
-        session_id=session_id,
-        messages=[{"name": "user", "role": "user", "content": "hi again", "created_at": "2025-06-01T11:00:00"}],
-    )
-
-    assert step.context.response.success is True
-    assert wrapper.calls[0]["job_tools"] == ["read", "edit", "frontmatter_update", "write"]
-    assert wrapper.calls[0]["injected_job_kwargs"] == {"_allowed_paths": [note_path]}

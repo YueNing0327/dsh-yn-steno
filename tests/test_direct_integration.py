@@ -1,7 +1,7 @@
 """Isolated integration tests for ReMe 3.4.1 direct long-term memory default chain.
 
 Covers:
-1. Built-in step registration & ReMe 3.4.1 default.yaml startup chain + REME_STENO_DIRECT rollback switch.
+1. Built-in step registration & ReMe 3.4.1 default.yaml startup chain (legacy rollback removed).
 2. Updatable source-sync verification (sync_sources --check).
 3. Missing model -> fail-closed error, verbatim transcript preserved, pending queue recoverable once model is added.
 4. Real reading engine (twinwake.steno_v3.five4_engine + reme_adapter) target resolution via relative path,
@@ -36,6 +36,7 @@ from reme.direct import (
     ENV_STENO_DIRECT,
     META_SPACE_ID_KEY,
     RemeDirectMemoryStore,
+    is_steno_direct_enabled,
 )
 from reme.direct.sync_sources import sync_sources
 from reme.enumeration import ComponentEnum
@@ -148,18 +149,29 @@ class TestDirectDefaultIntegration(unittest.TestCase):
         self.assertEqual([s["backend"] for s in cfg_default["jobs"]["direct_reextract"]["steps"]], ["direct_reextract_step"])
         self.assertEqual([s["backend"] for s in cfg_default["jobs"]["direct_queue"]["steps"]], ["direct_queue_step"])
 
-        # Explicit rollback switch restores legacy steps cleanly.
-        cfg_legacy = resolve_app_config(
+        # Legacy ReMe memory/dream steps are retired and no longer registered.
+        for retired_step in (
+            "auto_memory_step",
+            "auto_memory_cc_step",
+            "dream_extract_step",
+            "dream_integrate_step",
+            "dream_finish_step",
+        ):
+            self.assertIsNone(R.get(ComponentEnum.STEP, retired_step), f"retired step still registered: {retired_step}")
+
+        # REME_STENO_DIRECT=0 is a safe no-op now that direct long-term memory is the sole pipeline.
+        self.assertTrue(is_steno_direct_enabled({ENV_STENO_DIRECT: "0"}))
+        cfg_env_zero = resolve_app_config(
             log_config=False,
             workspace_dir=str(self.ws),
             _environment={ENV_STENO_DIRECT: "0"},
         )
-        self.assertEqual(
-            [s["backend"] for s in cfg_legacy["jobs"]["auto_memory"]["steps"]],
-            ["auto_memory_step", "auto_tag_step"],
-        )
-        self.assertEqual(cfg_legacy["jobs"]["auto_dream"]["steps"][0]["backend"], "dream_extract_step")
-        self.assertEqual([s["backend"] for s in cfg_legacy["jobs"]["daily_reindex"]["steps"]], ["daily_reindex_step"])
+        self.assertEqual([s["backend"] for s in cfg_env_zero["jobs"]["auto_memory"]["steps"]], ["direct_auto_memory_step"])
+        self.assertEqual([s["backend"] for s in cfg_env_zero["jobs"]["auto_dream"]["steps"]], ["direct_dream_step"])
+        self.assertEqual([s["backend"] for s in cfg_env_zero["jobs"]["dream_cron"]["steps"]], ["direct_dream_step"])
+        self.assertEqual([s["backend"] for s in cfg_env_zero["jobs"]["daily_reindex"]["steps"]], ["direct_daily_reindex_step"])
+        self.assertNotIn("auto_memory_cc", cfg_default["jobs"])
+        self.assertNotIn("dream", cfg_default["components"]["file_catalog"])
 
         # Verify vendored manifest integrity and sync_sources --check on an isolated copy
         # (hermetic against concurrent upstream edits outside repo/).

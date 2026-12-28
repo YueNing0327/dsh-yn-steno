@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -482,14 +482,17 @@ test('M1: hygiene, version freeze, embed-space-settings & read-only boundary acr
   assert.equal(rootPlugin.PLUGIN_VERSION, '3.5.1');
   assert.equal(panelVersion, '0.3.2', 'Do not bump memory panel version');
 
-  const standalonePkg = JSON.parse(readFileSync(join(STANDALONE_PANEL_ROOT, 'package.json'), 'utf8'));
-  assert.equal(standalonePkg.version, '0.2.0', 'Do not bump standalone panel version');
+  const hasStandalonePanel = existsSync(join(STANDALONE_PANEL_ROOT, 'package.json'));
+  if (hasStandalonePanel) {
+    const standalonePkg = JSON.parse(readFileSync(join(STANDALONE_PANEL_ROOT, 'package.json'), 'utf8'));
+    assert.equal(standalonePkg.version, '0.2.0', 'Do not bump standalone panel version');
+  }
 
   const checkFiles = [
     join(DSH_ROOT, 'index.mjs'),
     UNIFIED_CLIENT_PATH,
     NESTED_CLIENT_PATH,
-    STANDALONE_CLIENT_PATH,
+    ...(hasStandalonePanel ? [STANDALONE_CLIENT_PATH] : []),
     join(DSH_ROOT, 'plugins/dsh-memory-panel/package/lib/index.js'),
     join(DSH_ROOT, 'plugins/dsh-steno-plugin/package/index.mjs'),
     join(DSH_ROOT, 'plugins/dsh-steno-plugin/package/lib/rebuild-gateway.mjs'),
@@ -504,14 +507,19 @@ test('M1: hygiene, version freeze, embed-space-settings & read-only boundary acr
     assert.equal(hostPathRe.test(text), false, `Machine-local path in ${file}`);
   }
 
-  // Nested and standalone panel client bundles stay synchronized
-  assert.equal(readFileSync(NESTED_CLIENT_PATH, 'utf8'), readFileSync(STANDALONE_CLIENT_PATH, 'utf8'));
+  // Nested and standalone panel client bundles stay synchronized (in monorepo checkouts)
+  if (hasStandalonePanel) {
+    assert.equal(readFileSync(NESTED_CLIENT_PATH, 'utf8'), readFileSync(STANDALONE_CLIENT_PATH, 'utf8'));
+  }
 
-  // embed-space-settings check must pass with exit 0
-  execFileSync(process.execPath, [join(DSH_ROOT, 'scripts/embed-space-settings.mjs')], {
-    cwd: DSH_ROOT,
-    stdio: 'pipe',
-  });
+  // embed-space-settings check must pass with exit 0 (when running from source repo)
+  const embedScript = join(DSH_ROOT, 'scripts/embed-space-settings.mjs');
+  if (existsSync(embedScript)) {
+    execFileSync(process.execPath, [embedScript], {
+      cwd: DSH_ROOT,
+      stdio: 'pipe',
+    });
+  }
 
   // Read-only panel surface unchanged (only read jobs; catalog/overview added, zero write jobs)
   assert.deepEqual([...READ_JOBS].sort(), ['health_check', 'list', 'load', 'search', 'status']);
@@ -635,7 +643,7 @@ test('M3: cold open displays visible virtualized items immediately via fast list
     const dataDir = join(tempDir, 'slow-space');
     const memDir = join(dataDir, 'memory');
     const hotDir = join(dataDir, 'hot');
-    const paths = await generateNotes(memDir, 200, 'cold');
+    await generateNotes(memDir, 200, 'cold');
     await createHotFixture(hotDir);
 
     const space = createDiskBackedSpace({ id: 'slow', name: 'Slow Cold Space', dataDir, diskRoot: memDir, hotDir });
@@ -729,7 +737,7 @@ test('M4: unified client suppresses private URLs/paths/IDs/errors across Status,
     workspaces,
     connection: {
       rpc: {
-        async call(_route, method, { args }) {
+        async call(_route, method) {
           if (method === 'stenoWorkspaces/activeSession') {
             return { ok: true, value: { ok: true, sessionError: { message: privateText } } };
           }

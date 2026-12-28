@@ -235,6 +235,14 @@ export function resolveSharedModelDir(sharedEnv, homeDir) {
   return join(cacheDir, SHARED_MODEL_SUBDIR);
 }
 
+export function isSharedEmbeddingExplicit(env = process.env) {
+  if (/^(0|no|false|off)$/i.test(String(env.STENO_EMBEDDING_ENABLED ?? '').trim())) return false;
+  if (/^(0|no|false|off)$/i.test(String(env.STENO_SHARED_EMBEDDING_MANAGED ?? '').trim())) return false;
+  if (env.STENO_SHARED_EMBEDDING_URL?.trim()) return false;
+  if (/^(1|yes|true|on)$/i.test(String(env.STENO_SHARED_EMBEDDING_MANAGED ?? '').trim())) return true;
+  return String(env.EMBEDDING_BACKEND ?? '').trim() === 'shared_embedding';
+}
+
 export function shouldManageSharedEmbedding(managedSpaces, env = process.env) {
   if (!Array.isArray(managedSpaces) || managedSpaces.length === 0) return false;
   if (/^(0|no|false|off)$/i.test(String(env.STENO_EMBEDDING_ENABLED ?? '').trim())) return false;
@@ -242,8 +250,7 @@ export function shouldManageSharedEmbedding(managedSpaces, env = process.env) {
   if (env.STENO_SHARED_EMBEDDING_URL?.trim()) return false;
   const backend = String(env.EMBEDDING_BACKEND ?? '').trim();
   if (backend && backend !== 'local_hf' && backend !== 'shared_embedding') return false;
-  if (/^(1|yes|true|on)$/i.test(String(env.STENO_SHARED_EMBEDDING_MANAGED ?? '').trim())) return true;
-  if (backend === 'shared_embedding') return true;
+  if (isSharedEmbeddingExplicit(env)) return true;
   return managedSpaces.length >= 2;
 }
 
@@ -354,11 +361,14 @@ export async function startSharedEmbedding({
   };
   const python = await resolvePython(rootDir, shared, spawnImpl, signal);
   signal?.throwIfAborted();
+  const requestedPort = await pickSharedEmbeddingPort(env);
+  const modelDir = resolveSharedModelDir(shared, homeDir);
+  if (!hasModelWeights(modelDir)) {
+    throw new Error(`Missing local shared embedding model weights in ${modelDir}`);
+  }
   const control = privatePath(join(rootDir, 'control'), true);
   mkdirSync(control, { recursive: true });
   const { tokenFile, token } = ensureSharedEmbeddingToken(control);
-  const modelDir = resolveSharedModelDir(shared, homeDir);
-  const requestedPort = await pickSharedEmbeddingPort(env);
   const log = join(control, 'shared-embedding.log');
   const childEnv = {
     ...shared,

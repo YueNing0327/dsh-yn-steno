@@ -20,10 +20,9 @@ import asyncio
 import json
 
 from ...base_step import BaseStep
-from .._evolve import agent_reply_result_text, passthrough_response
+from .._evolve import agent_reply_result_text, passthrough_response, workspace_dir
 from ....core.registry import R
 from ....schema import ProactiveState
-from ..dream.utils import workspace_dir
 from .utils import load_personal_profile_block, parse_plan_reply, resolve_agent_wrapper
 
 SCENARIO_TYPES = ("resume_task", "answer_pending", "explore_interest", "prepare_upcoming")

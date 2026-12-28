@@ -1461,27 +1461,6 @@ class TestHostDirectManagedBackend(unittest.TestCase):
         self.assertTrue(created_args[0]["has_ctx"])
         self.assertIsInstance(app_mod.context.metadata.get(META_REEXTRACT_LIFECYCLE_HOOK_KEY), _RecordingHook)
 
-    def test_legacy_rollback_switch_remains_compatible(self) -> None:
-        """REME_STENO_DIRECT=0 continues to wire legacy auto_memory_step under managed_backend."""
-        ws = self.root / "legacy-mode"
-        ws.mkdir()
-        app, _, ht = _build_app(
-            ws,
-            settings={"hostModel": True, "llmConfigured": False},
-            env_overrides={
-                "REME_STENO_DIRECT": "0",
-                "LLM_BACKEND": "openai",
-                "LLM_MODEL_NAME": "steno-host",
-                "LLM_API_KEY": "in-process",
-                "LLM_BASE_URL": "http://steno.invalid/v1",
-                "STENO_LLM_STREAM": "0",
-            },
-            api_token=self.token,
-        )
-        self.assertIsNotNone(ht)
-        step_backends = [s.backend for s in app.config.jobs["auto_memory"].steps]
-        self.assertEqual(step_backends, ["auto_memory_step", "auto_tag_step"])
-
     def test_managed_backend_native_shared_embedding_binding(self) -> None:
         """EMBEDDING_BACKEND=shared_embedding binds SharedEmbeddingAsEmbedding before app.start() and fails closed."""
         from reme.direct.shared_embedding import (

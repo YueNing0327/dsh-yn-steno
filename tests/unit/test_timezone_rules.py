@@ -14,13 +14,12 @@ from reme.components.job import cron_job
 from reme.components.proactive import ChatAgentRuntime
 from reme.core.context import ApplicationContext, RuntimeContext
 from reme.steps.evolve import _evolve
-from reme.steps.evolve.auto_memory import AutoMemoryStep
 from reme.steps.proactive.connector import CodexDialogueStep, ScreenCaptureStep
 from reme.utils import timezone_utils
 
 
 @pytest.mark.parametrize("configured_timezone", [None, "America/Winnipeg"])
-@pytest.mark.parametrize("consumer", ["dialogue", "resource", "runtime", "daily", "retention", "message"])
+@pytest.mark.parametrize("consumer", ["dialogue", "resource", "runtime", "daily", "retention"])
 def test_midnight_schedule_and_calendar_dates_share_rules(tmp_path, monkeypatch, configured_timezone, consumer):
     monkeypatch.setenv("TZ", "America/Winnipeg")
     rules = ZoneInfo("America/Winnipeg")
@@ -45,7 +44,6 @@ def test_midnight_schedule_and_calendar_dates_share_rules(tmp_path, monkeypatch,
     ):
         monkeypatch.setattr(f"{module}.datetime", FixedDatetime)
     monkeypatch.setattr(_evolve, "datetime", SimpleNamespace(datetime=FixedDatetime))
-    monkeypatch.setattr("reme.steps.evolve.auto_memory.datetime", SimpleNamespace(datetime=FixedDatetime))
     context = ApplicationContext(workspace_dir=str(tmp_path), timezone=configured_timezone)
     job = cron_job.CronJob(cron="0 0 * * *", app_context=context)
     instant[0] += timedelta(seconds=job._next_fire_delay())
@@ -65,10 +63,8 @@ def test_midnight_schedule_and_calendar_dates_share_rules(tmp_path, monkeypatch,
         day = ChatAgentRuntime(name="Remy", app_context=context).now().date()
     elif consumer == "daily":
         day = _evolve.now(configured_timezone).date()
-    elif consumer == "retention":
-        day = LocalFileCatalog(app_context=context)._today()
     else:
-        day = datetime.fromisoformat(AutoMemoryStep._message_day(instant[0].isoformat(), configured_timezone)).date()
+        day = LocalFileCatalog(app_context=context)._today()
     assert day == midnight.date()
 
 

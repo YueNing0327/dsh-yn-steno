@@ -13,9 +13,9 @@ import datetime as dt
 import yaml
 
 from ...base_step import BaseStep
+from .._evolve import today, workspace_dir
 from ....core.registry import R
 from ....schema import ProactiveResult
-from ..dream.utils import today, workspace_dir
 from .utils import (
     dump_topic,
     load_yaml_topics,
