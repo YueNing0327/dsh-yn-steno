@@ -402,17 +402,18 @@ class StenoV3Pipeline:
             head=view.profile.max_primary,
         )
         refilled = refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
-        if downstream_v2:
-            refilled = apply_s1_v2_post_refill(view, refilled, adj)
         from .rc1_postpack import apply_rc1_postpack
 
-        return apply_rc1_postpack(
+        postpacked = apply_rc1_postpack(
             view,
             refilled,
             vec_scores=vec_scores_map or {},
             native_r4=external_rank_scores,
             refill_vectors=refill_vectors,
         )
+        if downstream_v2:
+            postpacked = apply_s1_v2_post_refill(view, postpacked, adj)
+        return postpacked
 
     def run_view(
         self,

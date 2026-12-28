@@ -1797,3 +1797,205 @@ def test_universal_pack_priority_no_neighbors_expands_to_cap48_and_respects_4500
     # Dynamic-K expanded to full cap=48 (plus S1_v2 slack-appended s54 -> 49 total)
     assert len(receipt.plan.p1_primary) >= 48
     assert "s54" in {it.span.root_id for it in receipt.plan.p1_primary}
+
+
+def test_step_a_rc1_postpack_runs_before_s1_v2_and_reverts_cross_day_ts_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step A ordering & L1B safety invariants:
+      1) `apply_rc1_postpack` runs strictly BEFORE `apply_s1_v2_post_refill`, so `S1_v2`'s
+         `last-1` does NOT prematurely advance `rc1_postpack`'s frontier `cutoff` and block
+         strictly-later updates outside `native_r4`;
+      2) When `rc1_postpack` leaves non-empty same-day `ts_overrides` and `S1_v2` then inserts
+         a cross-day `last-1`, `apply_s1_v2_post_refill` clears unsafe `ts_overrides` so L1B
+         bijective decoding can never be corrupted."""
+    from dataclasses import replace as dc_replace
+    import reme.twinwake.steno_v3.balanced_refill as br_mod
+    import reme.twinwake.steno_v3.rc1_postpack as rc1_mod
+    from reme.twinwake.steno_v3.l4_renderer import DisplayOverrides, commit_and_render
+
+    _clear_ga_env(monkeypatch)
+    monkeypatch.setenv(ENV_DOWNSTREAM_V2, "1")
+    monkeypatch.setenv("STENO_34_ENABLED", "1")
+    monkeypatch.setenv("STENO_34_L1_MODE", "bijective")
+
+    call_order: list[str] = []
+    orig_rc1 = rc1_mod.apply_rc1_postpack
+    orig_s1_v2 = br_mod.apply_s1_v2_post_refill
+
+    def _wrapped_rc1(*args, **kwargs):
+        call_order.append("rc1_postpack")
+        return orig_rc1(*args, **kwargs)
+
+    def _wrapped_s1_v2(*args, **kwargs):
+        call_order.append("s1_v2")
+        return orig_s1_v2(*args, **kwargs)
+
+    monkeypatch.setattr(rc1_mod, "apply_rc1_postpack", _wrapped_rc1)
+    monkeypatch.setattr(br_mod, "apply_s1_v2_post_refill", _wrapped_s1_v2)
+
+    now = datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc)
+    raw_records: list[dict] = []
+    ext_scores: dict[str, float] = {}
+    vec_scores: dict[str, float] = {}
+
+    # 16 same-day records (2026-04-10 09:00..11:30 +08:00), ranked in native_r4
+    for i in range(1, 17):
+        hh = 9 + (i * 10) // 60
+        mm = (i * 10) % 60
+        ts = f"2026-04-10T{hh:02d}:{mm:02d}:00+08:00"
+        u_txt = f"Project breeze sync {i}: module interface spec and checklist item {i}."
+        a_txt = f"Noted breeze item {i}."
+        raw_records.append(
+            {
+                "id": f"d{i}",
+                "path": "session/s1.jsonl",
+                "start_line": i,
+                "end_line": i,
+                "session": "s1",
+                "turn": i,
+                "timestamp": ts,
+                "known_at": ts,
+                "user": u_txt,
+                "assistant": a_txt,
+                "text": u_txt,
+            }
+        )
+        ext_scores[f"d{i}"] = 100.0 - i
+        vec_scores[f"d{i}"] = 0.65
+
+    # Strictly-later same-day record OUTSIDE native_r4 (2026-04-10 15:00 +08:00):
+    # No event-channel date/action cues, so rc1_postpack's strictly-later frontier is the sole
+    # path that admits d_update into p1_primary. If S1_v2 ran before rc1_postpack, d_last
+    # (2026-04-15) would pin cutoff to 2026-04-15 and block d_update!
+    ts_upd = "2026-04-10T15:00:00+08:00"
+    u_upd = "Project breeze sync summary: module interface spec and checklist addendum."
+    raw_records.append(
+        {
+            "id": "d_update",
+            "path": "session/s1.jsonl",
+            "start_line": 17,
+            "end_line": 17,
+            "session": "s1",
+            "turn": 17,
+            "timestamp": ts_upd,
+            "known_at": ts_upd,
+            "user": u_upd,
+            "assistant": "Recorded breeze addendum.",
+            "text": u_upd,
+        }
+    )
+    vec_scores["d_update"] = 0.85
+
+    # Cross-day latest turn IN native_r4 with very low rank so L2 drops it past max_primary_cap
+    # (cap=14 < 16 same-day items) and S1_v2 must recover it after rc1_postpack.
+    ts_last = "2026-04-15T10:30:00+08:00"
+    u_last = "Cross-day unrelated note: restock pantry coffee beans."
+    raw_records.append(
+        {
+            "id": "d_last",
+            "path": "session/s1.jsonl",
+            "start_line": 18,
+            "end_line": 18,
+            "session": "s1",
+            "turn": 18,
+            "timestamp": ts_last,
+            "known_at": ts_last,
+            "user": u_last,
+            "assistant": "Okay.",
+            "text": u_last,
+        }
+    )
+    ext_scores["d_last"] = -50.0
+    vec_scores["d_last"] = 0.10
+
+    profile = PipelineProfile(
+        total_budget=4500,
+        max_primary=10,
+        max_primary_cap=14,
+        dynamic_primary_k=True,
+        dedup_alpha=0.0,
+    )
+    pipe = StenoV3Pipeline(profile=profile)
+    receipt = pipe.run(
+        query="Project breeze module interface spec checklist",
+        raw_records=raw_records,
+        now=now,
+        precomputed_vec_scores=vec_scores,
+        external_rank_scores=ext_scores,
+        r4_ids=ext_scores.keys(),
+    )
+    assert receipt.commit_ok and not receipt.commit_reject_reason
+    assert receipt.final_tokens <= 4500
+    assert call_order == ["rc1_postpack", "s1_v2"]
+    assert not any(it.span.root_id == "d_update" for it in receipt.plan.p2_events)
+    packed_roots = {it.span.root_id for it in receipt.plan.p1_primary}
+    # Both rc1_postpack's strictly-later update AND S1_v2's cross-day last-1 are delivered!
+    assert "d_update" in packed_roots
+    assert "d_last" in packed_roots
+
+    # Counterfactual check: if d_last (2026-04-15) had already been inserted before rc1_postpack,
+    # cutoff would be pinned at 2026-04-15 and rc1_postpack could NOT admit d_update (2026-04-10).
+    from reme.twinwake.steno_v3.contracts import AdjudicationPlan
+    from reme.twinwake.steno_v3.l0_auth import build_authorized_view
+
+    view = build_authorized_view(
+        raw_records=raw_records,
+        query="Project breeze module interface spec checklist",
+        now=now,
+        profile=profile,
+    )
+    p1_without_update = tuple(it for it in receipt.plan.p1_primary if it.span.root_id != "d_update")
+    premature_last_rec = commit_and_render(
+        view,
+        dc_replace(receipt.plan, p1_primary=p1_without_update),
+        l1_counts=receipt.trace.l1_channel_counts,
+        l2_primary_ids=receipt.trace.l2_primary_ids,
+        l2_dropped=receipt.trace.l2_dropped,
+        elapsed_ms=0.0,
+    )
+    blocked_rc1 = orig_rc1(view, premature_last_rec, vec_scores=vec_scores, native_r4=ext_scores)
+    assert "d_update" not in {it.span.root_id for it in blocked_rc1.plan.p1_primary}
+
+    # 2) Direct L1B cross-day ts_overrides safety check on apply_s1_v2_post_refill:
+    # Build a same-day receipt carrying non-empty L1B ts_overrides, then insert cross-day d_last.
+    same_day_p1 = tuple(it for it in receipt.plan.p1_primary if it.span.root_id != "d_last")
+    last_item = next(it for it in receipt.plan.p1_primary if it.span.root_id == "d_last")
+    ts_ovr = {
+        it.item_id: f"{it.timestamp[:10]} {it.timestamp[11:16]}"
+        for it in same_day_p1[1:]
+        if it.timestamp
+    }
+    assert ts_ovr
+    same_day_ovr = DisplayOverrides({}, frozenset(), ts_ovr)
+    same_day_plan = dc_replace(receipt.plan, p1_primary=same_day_p1, text_overrides=same_day_ovr)
+
+    base_same_day = commit_and_render(
+        view,
+        same_day_plan,
+        l1_counts=receipt.trace.l1_channel_counts,
+        l2_primary_ids=receipt.trace.l2_primary_ids,
+        l2_dropped=receipt.trace.l2_dropped,
+        elapsed_ms=0.0,
+    )
+    assert isinstance(base_same_day.plan.text_overrides, DisplayOverrides)
+    assert base_same_day.plan.text_overrides.ts_overrides
+
+    adj_cross = AdjudicationPlan(
+        primary_items=(*same_day_p1, last_item),
+        anchored_dependencies=(),
+        supplement_candidates=(),
+        refill_candidates=(),
+        broad_active=False,
+        event_suppressed_by_broad=False,
+        dropped_reasons={},
+        ranking_notes={"_s1_v2_last_item": last_item},
+    )
+    fixed = orig_s1_v2(view, base_same_day, adj_cross)
+    assert fixed.commit_ok and not fixed.commit_reject_reason
+    assert fixed.final_tokens <= profile.total_budget
+    assert any(it.span.root_id == "d_last" for it in fixed.plan.p1_primary)
+    # Cross-day last-1 insertion MUST clear unsafe same-day ts_overrides back to canonical ISO timestamps
+    assert isinstance(fixed.plan.text_overrides, DisplayOverrides)
+    assert fixed.plan.text_overrides.ts_overrides == {}
+    assert f"[user @ {same_day_p1[1].timestamp}]" in fixed.text

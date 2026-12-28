@@ -538,7 +538,11 @@ def _arbitrate_and_pack_once(
     total_budget = int(profile.total_budget)
     include_contract = bool(profile.include_contract)
 
-    # Determine P2 elastic floor: 0 when scoped filter active or no P2 candidates at all
+    # Determine P2 elastic floor: 0 when scoped filter active or no P2 candidates at all.
+    # NOTE(fuse-guard / p2Floor): Intentionally keep the fixed on-demand p2_floor reservation.
+    # Beyond protecting P2 supplements, reserving this margin up front prevents Phase 1 from
+    # deferring compression and starving downstream balanced_refill density recovery; offline
+    # ablations confirmed that shrinking p2_floor by estimated P2 size hurts long-turn fidelity.
     has_p2_work = len(adj.supplement_candidates) > 0
     if view.scoped_filter_active or not has_p2_work:
         p2_floor = 0

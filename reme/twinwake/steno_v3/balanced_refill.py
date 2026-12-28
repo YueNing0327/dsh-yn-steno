@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from itertools import islice
 from math import isfinite
 import os
-from typing import Literal, Mapping
+import re
+from typing import Literal, Mapping, Sequence
 
 from ..nextgen_v12._p0b1_tracks import is_downstream_v2_enabled
 from ..rb_v10_distill_bala.bala_packer import render_kept_spans, verify_substring_fidelity
@@ -578,15 +579,79 @@ def _drop_from_overrides(overrides: Mapping[str, str], victim_id: str) -> Mappin
     return new_dict
 
 
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[T ]|$)")
+_EXACT_MIDNIGHT_Z_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T00:00:00Z$")
+_EXACT_MIDNIGHT_PLUS00_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T00:00:00\+00:00$")
+_EXACT_MIN_TZ_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):00(Z|[+-]\d{2}:\d{2})$")
+
+
+def _extract_iso_date(ts: str | None) -> str | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    m = _ISO_DATE_PREFIX_RE.match(ts)
+    return m.group(1) if m else None
+
+
+def _sanitize_ts_overrides_for_s1_v2(
+    existing_dialogue: Sequence[EvidenceItem],
+    last_item: EvidenceItem,
+    overrides: Mapping[str, str],
+) -> Mapping[str, str]:
+    """Revert unsafe L1A/L1B timestamp shorthand overrides when S1_v2 inserts `last-1`.
+
+    When `rc1_postpack` applied timestamp compaction (`ts_overrides` non-empty) over a
+    same-day dialogue packet and `S1_v2` appends a cross-day `last-1`—or when `last-1`
+    breaks package-wide L1A/L1B bijective decoding invariants (format/timezone/anchor)—
+    drop `ts_overrides` back to canonical full timestamps while preserving `compact_ids`.
+    """
+    if not isinstance(overrides, DisplayOverrides) or not overrides.ts_overrides:
+        return overrides
+
+    existing_dates = {
+        d for it in existing_dialogue if (d := _extract_iso_date(it.timestamp)) is not None
+    }
+    last_date = _extract_iso_date(last_item.timestamp)
+    if len(existing_dates) == 1 and last_date not in existing_dates:
+        return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
+
+    all_dlg = (*existing_dialogue, last_item)
+    ts_list = [it.timestamp for it in all_dlg if isinstance(it.timestamp, str) and it.timestamp]
+    if len(ts_list) != len(all_dlg):
+        return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
+
+    if all(_EXACT_MIDNIGHT_Z_RE.match(t) for t in ts_list) or all(
+        _EXACT_MIDNIGHT_PLUS00_RE.match(t) for t in ts_list
+    ):
+        return overrides
+
+    tzs: set[str] = set()
+    for t in ts_list:
+        m = _EXACT_MIN_TZ_RE.match(t)
+        if not m:
+            return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
+        tzs.add(m.group(3))
+    if len(tzs) == 1 and all_dlg:
+        anchor = min(
+            all_dlg,
+            key=lambda x: (x.timestamp or "", x.turn if x.turn is not None else 0, x.item_id),
+        )
+        if anchor.item_id not in overrides.ts_overrides:
+            return overrides
+
+    return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
+
+
 def apply_s1_v2_post_refill(
     view: AuthorizedView,
     rec: RenderReceipt,
     adj: AdjudicationPlan,
 ) -> RenderReceipt:
-    """S1_v2 fail-safe post-balanced_refill floor for the latest L0-authorized turn (`last-1`).
+    """S1_v2 fail-safe post-postpack floor for the latest L0-authorized turn (`last-1`).
 
-    Runs strictly AFTER `balanced_refill.refill` (so `balanced_refill`'s frontier `cutoff`
-    is never perturbed by `last-1`) and BEFORE `rc1_postpack.apply_rc1_postpack`.
+    Runs strictly AFTER `balanced_refill.refill` and `rc1_postpack.apply_rc1_postpack`
+    (so neither `balanced_refill` nor `rc1_postpack`'s frontier `cutoff` is prematurely
+    pinned by `last-1`). Reverts unsafe `ts_overrides` when inserting a cross-day or
+    format-incompatible `last-1` to preserve L1A/L1B bijective decoding.
     Never evicts Top-`max_primary` (dedup18) or multi-query `_mq_head_tier` items; fails closed.
     """
     if not rec.commit_ok or rec.commit_reject_reason or not rec.text:
@@ -608,6 +673,18 @@ def apply_s1_v2_post_refill(
     if any(it.span.root_id == last_item.span.root_id for it in all_packed):
         return rec
 
+    other_dialogue = tuple(
+        it
+        for it in (
+            *plan.p1_anchored,
+            *plan.p2_verbatim,
+            *plan.p2_events,
+            *plan.p2_broad,
+            *plan.p3_neighbors,
+            *plan.p3_recent,
+        )
+        if it.channel in DIALOGUE_CHANNELS
+    )
     budget = int(view.profile.total_budget)
 
     def _try_commit(
@@ -629,13 +706,17 @@ def apply_s1_v2_post_refill(
             return out
         return None
 
+    def _safe_ovr(cur_p1: Sequence[EvidenceItem], cur_ovr: Mapping[str, str]) -> Mapping[str, str]:
+        existing_dlg = tuple(it for it in cur_p1 if it.channel in DIALOGUE_CHANNELS) + other_dialogue
+        return _sanitize_ts_overrides_for_s1_v2(existing_dlg, last_item, cur_ovr)
+
     cand_p1 = list(plan.p1_primary)
     cand_ovr: Mapping[str, str] = plan.text_overrides
     cand_drop = dict(plan.dropped_reasons)
     cand_drop.pop(last_item.item_id, None)
 
     # Attempt 0: append into spare post-refill slack (0 evictions)
-    out0 = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+    out0 = _try_commit((*cand_p1, last_item), _safe_ovr(cand_p1, cand_ovr), cand_drop)
     if out0 is not None:
         return out0
 
@@ -654,7 +735,7 @@ def apply_s1_v2_post_refill(
         cand_ovr = _drop_from_overrides(cand_ovr, victim.item_id)
         cand_drop[victim.item_id] = "s1_recency_floor_evicted"
         evicted += 1
-        out_k = _try_commit((*cand_p1, last_item), cand_ovr, cand_drop)
+        out_k = _try_commit((*cand_p1, last_item), _safe_ovr(cand_p1, cand_ovr), cand_drop)
         if out_k is not None:
             return out_k
 

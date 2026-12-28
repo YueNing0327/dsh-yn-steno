@@ -117,7 +117,13 @@ def _adagres_select(
         dropped = {it.item_id: "below_primary_top_k" for it in ordered[top_k:]}
         return kept, dropped
 
-    # Anchor top-30 min-max normalization matching production AdaGReS
+    # Anchor top-30 min-max normalization matching production AdaGReS.
+    # NOTE(fuse-guard / dedup2+dupRef30): Although top-30 min-max clamping and second-pass
+    # single-query deduplication create a cliff on mixed-note corpora, they currently serve
+    # as an empirical safety net that recovers orthogonal deep-tail or implicit secondary clues.
+    # Do NOT split into an unconditioned head-unaware two-tier dedup or replace with global
+    # zero-clamping until an explicit single-query multi-facet recall or head-conditioned
+    # tail-diversity replacement is introduced and validated.
     anchor_n = min(30, len(ordered))
     s_top = scores[ordered[0].item_id]
     s_bot = scores[ordered[anchor_n - 1].item_id]
@@ -307,6 +313,11 @@ def adjudicate(
         prim_dropped.update(head_drop)
         prim_dropped.update(tail_drop)
     else:
+        # NOTE(fuse-guard / dedup2+dupRef30): Single-query second-pass AdaGReS with top-30
+        # anchor normalization is intentionally preserved as a deep-tail clue safety net.
+        # Do NOT split into a head-unaware two-tier dedup or remove the top-30 normalization
+        # anchor until an explicit multi-facet recall or head-conditioned tail-diversity
+        # replacement is validated.
         primary_list, prim_dropped = _adagres_select(
             base_scored,
             adj_scores,
