@@ -1,5 +1,17 @@
 # Steno
 
+## [3.5.1](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.1) · 2026-12-28
+
+- DSH 托管后端默认启用新版检索，包含 D2_H2 重排权重，调整证据装入顺序与到期提示。
+- 自动记忆改用五字段直写，移除旧写入和二次蒸馏流程。升级现有库前请先备份。
+- DSH、Antigravity 与 Codex 客户端同步至 3.5.1。参见[安装说明](integrations/dsh/README_ZH.md)。
+
+### English
+
+- Enabled the new retrieval stack by default in the managed DSH backend, bundled D2_H2 weights and revised evidence packing and due-date hints.
+- Replaced legacy writes and distillation with direct five-field memory writes. Back up existing libraries before upgrading.
+- Updated DSH, Antigravity and Codex clients to 3.5.1. See the [installation guide](integrations/dsh/README.md).
+
 ## 3.4.1 · 2026-12-27
 
 ### 中文

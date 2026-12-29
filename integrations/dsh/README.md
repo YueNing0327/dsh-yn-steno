@@ -2,9 +2,9 @@
 
 [中文说明](./README_ZH.md)
 
-> **3.5 write-side development branch**, not a published release. Package metadata remains at 3.4.1. See the [direct-write contract](../../reme/direct/README.md). Browsing does not rebind sessions. The Status tab previews rebuilds before confirmation. Only the owner can explicitly target other managed spaces. Batch rebuilds and snapshot restores run per space, not as one transaction.
+> **3.5.1 is the current release.** See the [direct-write contract](../../reme/direct/README.md). Browsing does not rebind sessions. The Status tab previews rebuilds before confirmation. Only the owner can explicitly target other managed spaces. Batch rebuilds and snapshot restores run per space, not as one transaction.
 
-**Steno** (`@yuening0327/dsh-steno-plugin` v3.4.1) is an independent, local-first long-term memory suite for **DeepSeek Harness (DSH)**, developed in [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno) on top of [AgentScope ReMe](https://github.com/agentscope-ai/ReMe).
+**Steno** (`@yuening0327/dsh-steno-plugin` v3.5.1) is an independent, local-first long-term memory suite for **DeepSeek Harness (DSH)**, developed in [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno) on top of [AgentScope ReMe](https://github.com/agentscope-ai/ReMe).
 
 A single installation from `integrations/dsh` (source checkout or prebuilt `.tgz` release tarball) delivers:
 - **6 unified `steno_*` agent tools**: `steno_search`, `steno_find`, `steno_list`, `steno_load`, `steno_write` (atomic create-only), and `steno_hot`.
@@ -12,9 +12,9 @@ A single installation from `integrations/dsh` (source checkout or prebuilt `.tgz
 - **Merged read-only multi-space memory sidebar panel** (`remePanel/*` RPC gateway with strict read-only boundary — zero write, `auto_memory`, or `auto_dream` triggers from the panel).
 - **Zero-env out-of-the-box auto-discovery** and deterministic first-run bootstrap scripts (`scripts/bootstrap.ps1` and `scripts/bootstrap.sh`).
 
-### 3.4.1 Lossless expansion, supplementary recall & P0-A bugfixes
+### 3.5.1 retrieval, writes and upgrades
 
-With `STENO_34_ENABLED=1` (default), Steno adds bijective L1A/L1B lossless header compaction (`STENO_34_L1_MODE=bijective`), P2 strictly monotonic S3 soft-gating (`STENO_34_P2_MONOTONE=1`), and post-pack S1 supplementary recall (with ndarray-safe vector checks) while preserving `BaseDelivered`, revocations, frozen R4 feature parity, and the 4,500 hard token cap. It also fixes multipath session-key collapse, partial-embedding vector wipes, and Top-30 vector starvation. Set `STENO_34_ENABLED=0` in the reader process to revert to byte-identical 3.3.0 behavior on the next read.
+The managed backend defaults to `STENO_35_GA_ENABLED=1`. The plugin includes the D2_H2 reranker weights; the 0.6B embedding model is a separate download. Retrieval can fall back to R4 if required vectors or dependencies are unavailable. Automatic memory uses direct five-field writes instead of the legacy write and distillation pipeline. Back up existing libraries before upgrading and check externally managed backends separately.
 
 ### 3.3.0 Balanced refill
 
@@ -69,10 +69,10 @@ By default, Steno v3 prepares local indexes in the background after the HTTP lis
 
 Install a multi-space plugin tarball including the Python wheel into DSH. Earlier single-library builds do not include this feature. The plugin provisions one `default` space. No port, router script or manual bootstrap is required. First use needs Python 3.11+ with venv and pip and access to dependency and weight sources or suitable local caches.
 
-For a fresh install, download the [release tarball](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.4.1/yuening0327-dsh-steno-plugin-3.4.1.tgz), verify it against [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.4.1/SHA256SUMS.txt) and run the command below from the download directory. Before upgrading existing libraries, back them up and review [migration and rollback](docs/spaces-migration.md).
+For a fresh install, download the [release tarball](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/yuening0327-dsh-steno-plugin-3.5.1.tgz), verify it against [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/SHA256SUMS.txt) and run the command below from the download directory. Before upgrading existing libraries, back them up and review [migration and rollback](docs/spaces-migration.md).
 
 ```sh
-dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.4.1.tgz
+dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.1.tgz
 ```
 
 Open an existing workspace in DSH, then open the Steno component under Plugins. Turn on independent memory for that workspace; use its path to tell identical names apart. Rename workspaces in DSH. Automatic memory is a separate switch per library; dream status is read-only. The Steno sidebar panel shows the session's library separately from the one you are browsing.

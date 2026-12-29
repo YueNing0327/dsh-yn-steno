@@ -1,8 +1,8 @@
-# `reme.direct.shared_embedding` — 本机共享 0.6B 推理端与 ReMe 3.4.1 路由接入说明
+# `reme.direct.shared_embedding` — 本机共享 0.6B 推理端与 Steno 3.5.1 路由接入说明
 
-本模块提供**单进程共享、CPU fp32、1024 维强绑定指纹**的本机 0.6B 向量推理服务端与 ReMe 3.4.1 生产路由接入函数，供：
-1. **3.4.1 实时查询**（`search` / `vector_search` / `node_search` / `twinwake.search`）
-2. **3.4.1 后续增量写入与补齐**（`update_index_step` / `upsert` / `reindex` / `backfill` / `proactive_topics_step`）
+本模块提供**单进程共享、CPU fp32、1024 维强绑定指纹**的本机 0.6B 向量推理服务端与 Steno 3.5.1 生产路由接入函数，供：
+1. **3.5.1 实时查询**（`search` / `vector_search` / `node_search` / `twinwake.search`）
+2. **3.5.1 后续增量写入与补齐**（`update_index_step` / `upsert` / `reindex` / `backfill` / `proactive_topics_step`）
 3. **离线影子索引批量构建**（同伴 `reme.direct.vector_migration`）
 
 统一复用同一本机 0.6B 进程（五空间共享一进程、数据完全隔离），同时**保留旧 4B（端口 `18883`）不修改线上，断线严格 fail-closed 禁止静默回落 4B**。
@@ -70,7 +70,7 @@ python -m reme.direct.shared_embedding.server `
 
 ## 4. 生产接入示例
 
-### 4.1 ReMe 3.4.1 查询 + 增量写入（启动前绑定，零泄漏至 `18883`）
+### 4.1 Steno 3.5.1 查询 + 增量写入（启动前绑定，零泄漏至 `18883`）
 
 ```python
 from reme.direct.shared_embedding import (

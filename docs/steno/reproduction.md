@@ -2,7 +2,7 @@
 
 **第一次复现，先别跑整张卷子。** 给同一套检索代码五条虚构记录，问两次同一个问题，只把时间往后拨一天。周二应看不到周三的暂停通知；周三应能看到它；两次都不能读到已撤回的记录。如果这一步就不对，先查输入和准入，不必花钱请模型答题。
 
-本文配套 [Steno v3.4.1](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.4.1) 插件和检索核心。ReMe Python 包版本仍为 **0.4.3**，请使用发布页的 SHA-256 区分构建。文末历史实验的环境和成绩不代表本版重测。
+本文配套 [Steno v3.5.1](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.1) 插件和检索核心。ReMe Python 包版本仍为 **0.4.3**，请使用发布页的 SHA-256 区分构建。文末历史实验的环境和成绩不代表本版重测。
 
 [查实现：架构手册](architecture.md) · [查取舍：读取方法论](methodology.md) · [查实验解释：评价与复盘](evaluation.md) · [安装插件](../../integrations/dsh/README_ZH.md)
 
@@ -16,7 +16,7 @@
 | 怎样独立核查一张已发表的成绩单？ | [公开答卷复算](#archive) | 用标准库重新点数，核对题目、答案、分母，不调用裁判。 |
 | 怎样设计一次可比较的新评测？ | [构卷](#data) → [七组方案](#arms) → [判分与缓存](#ledger) → [验收报告](#report) | 能逐题解释分数、调用次数、例外和成本。 |
 
-**公开材料的边界。** 本仓提供检索实现、R4 权重、插件代码与针对性测试。配套向量模型另行发布。文中给出可执行的小实验、公开答卷复算程序，以及一次历史 LoCoMo 评测的关键配置。历史七组批处理运行器、原始向量缓存、完整请求账本和部分数据并未随本仓交付。读者可以检验实现、复算公开结果、按协议独立重做实验；不能从一次单元测试推导出整卷成绩，也不能承诺重跑与某个托管模型的历史回答逐字一致。
+**公开材料的边界。** 本仓提供检索实现、R4 和 D2_H2 权重、插件代码与针对性测试。配套向量模型另行发布。文中给出可执行的小实验、公开答卷复算程序，以及一次历史 LoCoMo 评测的关键配置。历史七组批处理运行器、原始向量缓存、完整请求账本和部分数据并未随本仓交付。读者可以检验实现、复算公开结果、按协议独立重做实验；不能从一次单元测试推导出整卷成绩，也不能承诺重跑与某个托管模型的历史回答逐字一致。
 
 <a id="env"></a>
 
@@ -29,7 +29,7 @@
 ~~~powershell
 git clone https://github.com/YueNing0327/dsh-yn-steno.git steno-repro
 Set-Location steno-repro
-git switch --detach v3.4.1
+git switch --detach v3.5.1
 git rev-parse HEAD
 $env:PYTHONUTF8 = "1"
 python --version
@@ -121,7 +121,7 @@ for day, expected in [(22, {"A", "B"}), (23, {"A", "B", "C"})]:
 
 这里排序的是输出给人核对的**来源集合**，不是检索器的原始顺序。要看顺序和实际交付文字，临时在循环内增加 `print(result.text)`。若想知道从哪里开始不同，依次看 `trace.l0_rejected`、`trace.l1_channel_counts`、`trace.l2_primary_ids`、`trace.l2_dropped`、`trace.l3_dropped` 和 `trace.delivered_spans`。最后核对正文里的「先别发」还在不在。
 
-**这个实验刻意没有做什么？** 输入是直接提供给 [StenoV3Pipeline](../../reme/twinwake/steno_v3/pipeline.py) 的记录，不读磁盘上的 Markdown，不经过桌面宿主、真实向量编码器或上游 R4 打分，也不生成最终回答。因此它能检验这组输入的准入和交付，不能证明模型会遵守暂停通知，或文件头的更正字段已被索引。
+**这个实验刻意没有做什么？** 输入是直接提供给 [StenoV3Pipeline](../../reme/twinwake/steno_v3/pipeline.py) 的记录，不读磁盘上的 Markdown，不经过桌面宿主、真实向量编码器或上游 R4 / D2_H2 打分，也不生成最终回答。因此它能检验这组输入的准入和交付，不能证明模型会遵守暂停通知，或文件头的更正字段已被索引。
 
 可以再做两个单变量练习：
 
@@ -197,13 +197,13 @@ if ((Get-FileHash -Algorithm SHA256 $weight).Hash -ne $expected) { throw 'Model 
 
 ### 5.2 单独验收用户实际安装的包
 
-在干净的测试桌面或隔离虚拟机中，按[安装说明](../../integrations/dsh/README_ZH.md)准备后端和桌面端。不要在日用配置里做卸载试验。源码目录、源码压缩包和 [v3.4.1 发布附件](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.4.1) 不是同一件东西。前两者不保证含构建好的 Python wheel。
+在干净的测试桌面或隔离虚拟机中，按[安装说明](../../integrations/dsh/README_ZH.md)准备后端和桌面端。不要在日用配置里做卸载试验。源码目录、源码压缩包和 [v3.5.1 发布附件](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.1) 不是同一件东西。前两者不保证含构建好的 Python wheel。
 
 下例只下载、验包，不安装。固定发布版本，用同一版校验清单核对插件包。
 
 ~~~powershell
-$release = 'https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.4.1'
-$name = 'yuening0327-dsh-steno-plugin-3.4.1.tgz'
+$release = 'https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1'
+$name = 'yuening0327-dsh-steno-plugin-3.5.1.tgz'
 $pkg = Join-Path $run $name
 Invoke-WebRequest "$release/$name" -OutFile $pkg
 $checksums = (Invoke-RestMethod "$release/SHA256SUMS.txt") -split '\r?\n'

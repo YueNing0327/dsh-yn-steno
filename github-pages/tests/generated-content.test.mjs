@@ -64,7 +64,7 @@ test("maps mirrored pages back to their canonical repository sources", async () 
   assert.equal(sourceMap["en/integrations/zcode.md"], "integrations/zcode/README.md");
   assert.equal(sourceMap["zh/integrations/zcode.md"], "integrations/zcode/README_ZH.md");
   assert.equal(sourceMap["en/integrations/hermes.md"], "integrations/hermes_agent/README.md");
-  assert.equal(sourceMap["zh/plugins/lme.md"], "plugins/lme/README_ZH.md");
+  assert.equal(sourceMap["zh/plugins/lme.md"], "github-pages/upstream/lme/README_ZH.md");
   assert.equal(sourceMap["en/reference/jobs.md"], "reme/config/default.yaml");
   for (const language of ["zh", "en"]) {
     for (const benchmark of ["memlens", "mobilemem"]) {
@@ -245,4 +245,27 @@ test("tracks every generated input in documentation CI and deployment", async ()
   assert.deepEqual(Object.keys(deploy.on), ["workflow_dispatch"]);
   assert.equal(deploy.jobs.build.uses, "./.github/workflows/_build-docs.yml");
   assert.equal(deploy.jobs.build.with.run_tests, true);
+});
+
+test("Steno installation and reproduction links match the DSH package version", async () => {
+  const read = (name) => readFile(path.join(repoDir, name), "utf8");
+  const { version } = JSON.parse(await read("integrations/dsh/package.json"));
+  const releases = "https://github.com/YueNing0327/dsh-yn-steno/releases";
+  const download = releases + "/download/v" + version;
+  const asset = "yuening0327-dsh-steno-plugin-" + version + ".tgz";
+  const install = "dsh plugin --profile desktop add ";
+  for (const name of ["README.md", "README_ZH.md"]) {
+    const home = await read(name);
+    assert.ok(home.includes(releases + "/tag/v" + version), name);
+    assert.ok(home.includes(install + download + "/" + asset), name);
+    const guide = await read("integrations/dsh/" + name);
+    assert.ok(guide.includes(download + "/" + asset), name);
+    assert.ok(guide.includes(download + "/SHA256SUMS.txt"), name);
+    assert.ok(guide.includes(install + "./" + asset), name);
+  }
+  const guide = await read("docs/steno/reproduction.md");
+  for (const expected of ["git switch --detach v" + version, download, asset]) {
+    assert.ok(guide.includes(expected), expected);
+  }
+  assert.ok((await read("CHANGELOG.md")).includes(releases + "/tag/v" + version));
 });

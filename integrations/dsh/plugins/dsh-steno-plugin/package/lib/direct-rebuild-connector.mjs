@@ -712,7 +712,7 @@ export function createDirectBackendAdapter(options = {}) {
       if (status === 404) {
         return rebuildFailure(
           'REEXTRACT_UNSUPPORTED',
-          '当前空间的 ReMe 服务尚未加载 direct_reextract 接口，请确认 3.4.1 直接提取后端已启用。',
+          '当前空间的 ReMe 服务尚未加载 direct_reextract 接口，请确认当前空间连接的是支持直接重整的 Steno 后端。',
           501,
         );
       }

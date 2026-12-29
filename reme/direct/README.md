@@ -1,6 +1,6 @@
-# `reme.direct` — 写端契约（面向 3.5 读端）
+# `reme.direct` — 写端契约（面向 Steno 3.5.1 读端）
 
-本包为 ReMe 3.4.1 内置的五字段长期摘要直写与受保护重整实现（代码见 [store.py](store.py)、[reextract.py](reextract.py)、[steps.py](steps.py)、[model_bridge.py](model_bridge.py)）。读端只消费已提交的受授权笔记与元数据，不改写原始对话或自建独立版本链。
+本包为 Steno 3.5.1 内置的五字段长期摘要直写与受保护重整实现（代码见 [store.py](store.py)、[reextract.py](reextract.py)、[steps.py](steps.py)、[model_bridge.py](model_bridge.py)）。读端只消费已提交的受授权笔记与元数据，不改写原始对话或自建独立版本链。
 
 ## 1. 工作区路径（Workspace-Relative POSIX）
 
