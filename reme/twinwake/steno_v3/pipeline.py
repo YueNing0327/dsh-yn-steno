@@ -4,6 +4,8 @@ Zero monkey-patching, zero global mutable state, zero LLMSelector calls.
 """
 from __future__ import annotations
 
+from .diagnostic_events import trace_scores
+
 from dataclasses import replace
 from datetime import datetime
 import math
@@ -338,6 +340,9 @@ class StenoV3Pipeline:
             "neighbor": len(neighbor_items),
             "recent": len(recent_items),
         }
+
+        if external_rank_scores:
+            trace_scores(external_rank_scores, external_rank_scores)
 
         # L2: Single deterministic 0-LLM adjudicator (with Head Resolution)
         adj = adjudicate(

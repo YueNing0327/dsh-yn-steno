@@ -10,6 +10,8 @@ Env-gated, fail-closed, strictly append-only, and byte-reversibly audited:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -561,6 +563,7 @@ def generate_rc1_candidates_from_view(
     return out
 
 
+@observed(Stage.POSTPACK)
 def apply_rc1_postpack(
     view: AuthorizedView,
     rec_base: RenderReceipt,

@@ -11,7 +11,10 @@ Design invariants:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 import math
+import os
 from typing import Callable, Mapping, Sequence
 
 try:
@@ -27,6 +30,264 @@ from .contracts import (
     EvidenceItem,
 )
 from .l1_channels import bilingual_tokens, cosine_sim
+
+_ENV_ISOLATE_UNRANKED_NOTES = "STENO_351_L2_ISOLATE_UNRANKED_NOTES"
+_ENV_TAIL_MODE = "STENO_351_L2_TAIL_MODE"
+_ENV_TAIL_MMR_LAMBDA = "STENO_351_TAIL_MMR_LAMBDA"
+_HEAD_CLIFF_GAP = 50.0
+
+
+def _is_env_truthy(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _get_l2_tail_mode() -> str:
+    mode = os.getenv(_ENV_TAIL_MODE, "").strip().lower()
+    return mode if mode == "hc_mmr" else ""
+
+
+def _parse_clamped_float_env(name: str, default: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(lo, min(hi, val))
+
+
+def _is_unsigned_note(item: EvidenceItem) -> bool:
+    """Return True if item is an unsigned `_note_body` note (no user/assistant dialogue speaker)."""
+    return (
+        bool(item.metadata.get("_note_body"))
+        and not (item.user_text and item.user_text.strip())
+        and not (item.assistant_text and item.assistant_text.strip())
+    )
+
+
+def _is_exempt_note(item: EvidenceItem) -> bool:
+    """Exempt due-clue and explicit correction-chain notes from unranked isolation / tail penalties."""
+    return bool(item.date_clue_text) or bool(item.supersedes_ids)
+
+
+def _detect_head_cliff(
+    ordered: Sequence[EvidenceItem],
+    scores: Mapping[str, float],
+    *,
+    search_limit: int,
+    cliff_gap: float = _HEAD_CLIFF_GAP,
+) -> int | None:
+    """Detect upstream head-vs-tail score cliff (`s[k-1] - s[k] > cliff_gap`).
+
+    Returns `k` (meaning `ordered[:k]` is the upstream head) or None if no cliff exists.
+    Synthetic small-score tests and flat pools return None and gracefully bypass.
+    """
+    n = len(ordered)
+    if n <= 1:
+        return None
+    upper = min(n, max(1, int(search_limit)) + 1)
+    for k in range(1, upper):
+        prev_s = float(scores.get(ordered[k - 1].item_id, ordered[k - 1].score))
+        curr_s = float(scores.get(ordered[k].item_id, ordered[k].score))
+        if (prev_s - curr_s) > cliff_gap:
+            return k
+    return None
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, q)) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _tail_smooth_relevance(
+    raw_scores: Sequence[float],
+    anchor_mask: Sequence[bool] | None = None,
+) -> list[float]:
+    """Scale-invariant P10..P90 smooth exponential tail relevance (monotone, affine-invariant)."""
+    n = len(raw_scores)
+    if n == 0:
+        return []
+    if anchor_mask is not None:
+        anchor_vals = [float(s) for s, keep in zip(raw_scores, anchor_mask) if keep]
+        if len(anchor_vals) < 2:
+            anchor_vals = [float(s) for s in raw_scores]
+    else:
+        anchor_vals = [float(s) for s in raw_scores]
+    sv = sorted(anchor_vals)
+    p10 = _percentile(sv, 0.10)
+    p90 = _percentile(sv, 0.90)
+    span = p90 - p10
+    if span <= 1e-9:
+        p10 = sv[0]
+        p90 = sv[-1]
+        span = p90 - p10
+    if span <= 1e-9:
+        denom = max(1.0, n / 3.0)
+        return [math.exp(-i / denom) for i in range(n)]
+
+    out: list[float] = []
+    for s in raw_scores:
+        t = (float(s) - p10) / span
+        if t < 0.10:
+            val = 0.10 * math.exp(max(-40.0, (t - 0.10) / 0.35))
+        elif t <= 1.0:
+            val = t
+        else:
+            val = 1.0 + 0.10 * (1.0 - math.exp(-min(40.0, t - 1.0)))
+        out.append(val)
+    return out
+
+
+def _build_sim_engine(items: Sequence[EvidenceItem]):
+    """Precompute unit float32 embedding matrix + cached token sets for O(K*N) similarity updates."""
+    n = len(items)
+    has_emb = [_has_embedding(it.embedding) for it in items]
+    unit_vecs = None
+    if _np is not None:
+        dims = {len(it.embedding) for it, ok in zip(items, has_emb) if ok and it.embedding is not None}
+        if len(dims) == 1:
+            vec_dim = next(iter(dims))
+            mat = _np.zeros((n, vec_dim), dtype=_np.float32)
+            valid_vec = [False] * n
+            for i, it in enumerate(items):
+                if has_emb[i] and it.embedding is not None:
+                    arr = _np.asarray(it.embedding, dtype=_np.float32)
+                    nrm = float(_np.linalg.norm(arr))
+                    if arr.ndim == 1 and math.isfinite(nrm) and nrm > 0.0:
+                        mat[i] = arr / nrm
+                        valid_vec[i] = True
+            unit_vecs = (mat, valid_vec)
+
+    tok_sets: list[set[str] | None] = [None] * n
+
+    def _get_tok(idx: int) -> set[str]:
+        ts = tok_sets[idx]
+        if ts is None:
+            it = items[idx]
+            ts = set(bilingual_tokens(it.user_text or it.text))
+            tok_sets[idx] = ts
+        return ts
+
+    def _pair_sim(i: int, j: int) -> float:
+        if has_emb[i] and has_emb[j]:
+            return cosine_sim(items[i].embedding, items[j].embedding)
+        ta = _get_tok(i)
+        tb = _get_tok(j)
+        if not ta or not tb:
+            return 0.0
+        inter = len(ta & tb)
+        union = len(ta | tb)
+        return inter / union if union > 0 else 0.0
+
+    def update_max_sim(
+        anchor_idx: int,
+        target_idxs: Sequence[int],
+        running_max_sim: list[float],
+        correction_exempt: bool,
+    ) -> None:
+        anchor_item = items[anchor_idx]
+        if unit_vecs is not None and unit_vecs[1][anchor_idx]:
+            mat, valid_vec = unit_vecs
+            dots = mat @ mat[anchor_idx]
+            for ci in target_idxs:
+                if correction_exempt and _is_correction_pair(items[ci], anchor_item):
+                    continue
+                if has_emb[ci]:
+                    if valid_vec[ci]:
+                        sim = float(dots[ci])
+                        if sim < 0.0:
+                            sim = 0.0
+                        elif sim > 1.0:
+                            sim = 1.0
+                    else:
+                        sim = 0.0
+                else:
+                    sim = _pair_sim(ci, anchor_idx)
+                if sim > running_max_sim[ci]:
+                    running_max_sim[ci] = sim
+        else:
+            for ci in target_idxs:
+                if correction_exempt and _is_correction_pair(items[ci], anchor_item):
+                    continue
+                sim = _pair_sim(ci, anchor_idx)
+                if sim > running_max_sim[ci]:
+                    running_max_sim[ci] = sim
+
+    return unit_vecs, update_max_sim
+
+
+def _hc_mmr_select(
+    ordered: Sequence[EvidenceItem],
+    scores: Mapping[str, float],
+    *,
+    head_n: int,
+    top_k: int,
+    correction_exempt: bool,
+    lam: float,
+) -> tuple[list[EvidenceItem], dict[str, str]]:
+    """Head-Conditioned Scale-Invariant Tail MMR.
+
+    - Head `ordered[:head_n]` passes through in exact upstream order.
+    - Tail uses affine-invariant P10..P90 smooth exponential relevance, conditioned on
+      Head as repulsion anchors, with cross-register median similarity floor for unsigned notes.
+    """
+    n = len(ordered)
+    head_items = list(ordered[:head_n])
+    rem = min(max(0, top_k - head_n), max(0, n - head_n))
+    if rem <= 0:
+        dropped = {it.item_id: "below_primary_top_k" for it in ordered[head_n:]}
+        return head_items, dropped
+
+    tail_idxs = list(range(head_n, n))
+    unsigned_flags = [_is_unsigned_note(ordered[i]) and not _is_exempt_note(ordered[i]) for i in range(n)]
+    tail_raw = [float(scores.get(ordered[i].item_id, ordered[i].score)) for i in tail_idxs]
+    tail_anchor_mask = [not unsigned_flags[i] for i in tail_idxs]
+    tail_rel_list = _tail_smooth_relevance(tail_raw, anchor_mask=tail_anchor_mask)
+    rel_by_idx = {idx: r for idx, r in zip(tail_idxs, tail_rel_list)}
+
+    _, update_max_sim = _build_sim_engine(ordered)
+    running_max_sim = [0.0] * n
+    for h_idx in range(head_n):
+        update_max_sim(h_idx, tail_idxs, running_max_sim, correction_exempt)
+
+    # Cross-register similarity median floor for deep-tail unsigned notes:
+    # prevents style/register mismatch from granting artificial novelty to notes.
+    dialogue_head_sims = sorted(running_max_sim[i] for i in tail_idxs if not unsigned_flags[i])
+    note_sim_floor = _percentile(dialogue_head_sims, 0.50) if dialogue_head_sims else 0.0
+    for i in tail_idxs:
+        if unsigned_flags[i] and running_max_sim[i] < note_sim_floor:
+            running_max_sim[i] = note_sim_floor
+
+    active = list(tail_idxs)
+    picked_tail: list[int] = []
+    while len(picked_tail) < rem and active:
+        best_pos = 0
+        best_val = -1e18
+        for pos, ci in enumerate(active):
+            val = lam * rel_by_idx[ci] - (1.0 - lam) * running_max_sim[ci]
+            if val > best_val:
+                best_val = val
+                best_pos = pos
+        chosen = active.pop(best_pos)
+        picked_tail.append(chosen)
+        if len(picked_tail) < rem and active:
+            update_max_sim(chosen, active, running_max_sim, correction_exempt)
+
+    primary_list = head_items + [ordered[i] for i in picked_tail]
+    dropped = {ordered[i].item_id: "below_primary_top_k" for i in active}
+    return primary_list, dropped
 
 
 def latest_authorized_dialogue_id(records: Sequence[object]) -> str | None:
@@ -231,6 +492,7 @@ def _adagres_select(
     return selected, dropped
 
 
+@observed(Stage.L2)
 def adjudicate(
     view: AuthorizedView,
     *,
@@ -249,20 +511,26 @@ def adjudicate(
     dropped: dict[str, str] = {}
 
     # 1. Score & select Primary DialogueUnits (optional debiased GBDT + supersedes-monotonic + correction-exempt dedup)
+    isolate_unranked_notes = _is_env_truthy(_ENV_ISOLATE_UNRANKED_NOTES, "0")
+    tail_mode = _get_l2_tail_mode()
+    tail_lambda = _parse_clamped_float_env(_ENV_TAIL_MMR_LAMBDA, 0.50)
+    isolated_unranked_notes = 0
     if external_rank_scores:
         # External GBDT scores may be negative log-odds; keep unscored items strictly below scored pool.
         floor_score = min(external_rank_scores.values()) - 10.0
-        base_scored = [
-            EvidenceItem(
-                **{
-                    **it.__dict__,
-                    "score": float(external_rank_scores[it.item_id])
-                    if it.item_id in external_rank_scores
-                    else float(floor_score + it.score * 1e-3),
-                }
-            )
-            for it in dialogue_items
-        ]
+        base_scored = []
+        for it in dialogue_items:
+            if it.item_id in external_rank_scores:
+                base_scored.append(
+                    EvidenceItem(**{**it.__dict__, "score": float(external_rank_scores[it.item_id])})
+                )
+            elif isolate_unranked_notes and _is_unsigned_note(it) and not _is_exempt_note(it):
+                dropped[it.item_id] = "unranked_note_isolated_from_l2"
+                isolated_unranked_notes += 1
+            else:
+                base_scored.append(
+                    EvidenceItem(**{**it.__dict__, "score": float(floor_score + it.score * 1e-3)})
+                )
     else:
         base_scored = list(dialogue_items)
 
@@ -286,6 +554,8 @@ def adjudicate(
     # S2a Tier-Protected AdaGReS (multi-query only: prevents anchor_n=30 zero-clamping
     # from evicting dedup18 items ranked #31..#48 in favor of orthogonal tail noise).
     has_mq_head = downstream_v2 and any(it.metadata.get("_mq_head_tier") for it in base_scored)
+    active_tail_mode: str | None = None
+    active_cliff_k: int | None = None
     if has_mq_head:
         head_cands = [it for it in base_scored if it.metadata.get("_mq_head_tier")]
         tail_cands = [it for it in base_scored if not it.metadata.get("_mq_head_tier")]
@@ -313,18 +583,44 @@ def adjudicate(
         prim_dropped.update(head_drop)
         prim_dropped.update(tail_drop)
     else:
-        # NOTE(fuse-guard / dedup2+dupRef30): Single-query second-pass AdaGReS with top-30
-        # anchor normalization is intentionally preserved as a deep-tail clue safety net.
-        # Do NOT split into a head-unaware two-tier dedup or remove the top-30 normalization
-        # anchor until an explicit multi-facet recall or head-conditioned tail-diversity
-        # replacement is validated.
-        primary_list, prim_dropped = _adagres_select(
-            base_scored,
-            adj_scores,
-            top_k=eff_top_k,
-            alpha=profile.dedup_alpha,
-            correction_exempt=profile.enable_correction_exempt_dedup,
-        )
+        used_hc_tail = False
+        if tail_mode == "hc_mmr" and profile.dedup_alpha > 0.0 and len(base_scored) > 1 and eff_top_k > 0:
+            ordered_single = sorted(
+                base_scored,
+                key=lambda it: (-adj_scores.get(it.item_id, it.score), it.turn if it.turn is not None else 0, it.item_id),
+            )
+            cliff_k = _detect_head_cliff(
+                ordered_single,
+                adj_scores,
+                search_limit=max(eff_top_k, profile.max_primary) + 6,
+            )
+            if cliff_k is not None:
+                head_n = min(eff_top_k, cliff_k)
+                primary_list, prim_dropped = _hc_mmr_select(
+                    ordered_single,
+                    adj_scores,
+                    head_n=head_n,
+                    top_k=eff_top_k,
+                    correction_exempt=profile.enable_correction_exempt_dedup,
+                    lam=tail_lambda,
+                )
+                used_hc_tail = True
+                active_tail_mode = tail_mode
+                active_cliff_k = cliff_k
+
+        if not used_hc_tail:
+            # NOTE(fuse-guard / dedup2+dupRef30): Single-query second-pass AdaGReS with top-30
+            # anchor normalization is intentionally preserved as a deep-tail clue safety net.
+            # Do NOT split into a head-unaware two-tier dedup or remove the top-30 normalization
+            # anchor until an explicit multi-facet recall or head-conditioned tail-diversity
+            # replacement is validated.
+            primary_list, prim_dropped = _adagres_select(
+                base_scored,
+                adj_scores,
+                top_k=eff_top_k,
+                alpha=profile.dedup_alpha,
+                correction_exempt=profile.enable_correction_exempt_dedup,
+            )
 
     # S1_v2: Record latest L0-authorized turn for fail-safe post-balanced_refill floor
     # strictly WITHOUT perturbing L2 primary ranking order.
@@ -416,6 +712,11 @@ def adjudicate(
     }
     if downstream_v2:
         ranking_notes["_s1_v2_last_item"] = s1_v2_item
+    if isolate_unranked_notes:
+        ranking_notes["isolated_unranked_notes"] = isolated_unranked_notes
+    if active_tail_mode is not None:
+        ranking_notes["tail_mode"] = active_tail_mode
+        ranking_notes["head_cliff_k"] = active_cliff_k
 
     return AdjudicationPlan(
         primary_items=tuple(primary_list),

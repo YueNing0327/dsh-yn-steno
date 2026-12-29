@@ -10,6 +10,8 @@ All channels consume ONLY L0 `AuthorizedView` (never touch raw disk or bypass au
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import Counter, OrderedDict, defaultdict
 from hashlib import blake2b
 import math
@@ -252,6 +254,7 @@ def _make_span(rec: AuthorizedRecord) -> SpanRef:
     )
 
 
+@observed(Stage.L1)
 def build_dialogue_channel(
     view: AuthorizedView,
     *,

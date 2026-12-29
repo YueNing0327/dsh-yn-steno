@@ -20,6 +20,8 @@ Core guarantees:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -1236,6 +1238,7 @@ def _arbitrate_and_pack_once(
     )
 
 
+@observed(Stage.L3)
 def arbitrate_and_pack(
     view: AuthorizedView,
     adj: AdjudicationPlan,

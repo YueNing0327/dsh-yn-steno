@@ -6,6 +6,8 @@ receipt; induction therefore preserves all of BaseDelivered.
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import islice
@@ -513,6 +515,7 @@ class _Transaction:
         return replace(result, plan=replace(result.plan, ledger=final))
 
 
+@observed(Stage.REFILL)
 def refill(
     view: AuthorizedView,
     base: RenderReceipt,
@@ -641,6 +644,7 @@ def _sanitize_ts_overrides_for_s1_v2(
     return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
 
 
+@observed(Stage.S1)
 def apply_s1_v2_post_refill(
     view: AuthorizedView,
     rec: RenderReceipt,

@@ -8,6 +8,8 @@ Invariants:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from dataclasses import replace
 from functools import lru_cache
 import re
@@ -381,6 +383,7 @@ def _detect_self_contradictions(items: Sequence[EvidenceItem], query: str) -> li
     return pairs[:2]
 
 
+@observed(Stage.L4)
 def commit_and_render(
     view: AuthorizedView,
     plan: PackingPlan,
