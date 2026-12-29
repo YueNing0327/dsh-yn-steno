@@ -516,6 +516,7 @@ def build_verbatim_channel(
     if not view.profile.enable_verbatim_channel or view.scoped_filter_active:
         return []
 
+    from .clockwork_gate import ClockGate, event_key
     from .five4_engine import (
         evaluate_clockwork_clue,
         is_distress_or_venting,
@@ -531,6 +532,8 @@ def build_verbatim_channel(
     q_dates = set(_DATE_TOKEN_RE.findall(view.query or ""))
     query_target_dates = resolve_dates_v3(view.query or "", view.now)
     suppress_due = is_distress_or_venting(view.query or "")
+    gate = ClockGate.create(view.query, view.now, view.records)
+    full = gate is not None and gate.arm == "full"
     head_targets: set[str] = set()
     for heads in (head_map or {}).values():
         head_targets.update(heads)
@@ -557,11 +560,13 @@ def build_verbatim_channel(
                 status=st,
                 query_target_dates=query_target_dates,
                 suppress_due_for_empathy=suppress_due,
+                gate=gate,
             )
             # Suppress unsolicited Clockwork "(明日事项)" on zero-overlap chitchat queries;
             # explicit A1 date_clue_text and query-relevant records still pass through.
             if (
                 date_clue
+                and not full
                 and not rec.extra.get("date_clue_text")
                 and "(明日事项)" in date_clue
                 and sc <= 0.0
@@ -585,7 +590,7 @@ def build_verbatim_channel(
         primary_only = bool(
             is_unsigned_note
             and not (
-                rec.extra.get("date_clue_text")
+                (rec.extra.get("date_clue_text") and (not full or date_clue))
                 or rule_hit
                 or date_hit
                 or (date_clue and query_target_dates)
@@ -643,7 +648,8 @@ def build_verbatim_channel(
     # Enforce max_date_clues=2 cap (prioritize explicit query-date conflicts & newest due items)
     # so conversational chitchat / restraint turns are never flooded with 【今日事项线索】.
     clue_indices = [i for i, it in enumerate(items) if it.date_clue_text]
-    if len(clue_indices) > 2:
+    clue_limit = gate.limit if full else 2
+    if len(clue_indices) > clue_limit or (full and len(clue_indices) > 1):
         clue_indices.sort(
             key=lambda i: (
                 0 if "今日事项" in items[i].date_clue_text else (1 if "日程冲突线索" in items[i].date_clue_text else 2),
@@ -651,8 +657,19 @@ def build_verbatim_channel(
                 -items[i].score,
             )
         )
-        keep_clue = set(clue_indices[:2])
-        for i in clue_indices[2:]:
+        if full:
+            # Keep distinct appointments ahead of duplicate mentions of the same event.
+            seen_keys = set()
+            selected = []
+            for i in clue_indices:
+                key = event_key(items[i].date_clue_text)
+                if key not in seen_keys and len(selected) < clue_limit:
+                    selected.append(i)
+                    seen_keys.add(key)
+            discard = [i for i in clue_indices if i not in selected]
+        else:
+            discard = clue_indices[clue_limit:]
+        for i in discard:
             it = items[i]
             items[i] = EvidenceItem(
                 item_id=it.item_id,

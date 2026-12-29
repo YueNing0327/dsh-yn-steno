@@ -405,6 +405,30 @@ def evaluate_clockwork_clue(
     status: str | None,
     query_target_dates: Sequence[date] = (),
     suppress_due_for_empathy: bool = False,
+    gate=None,
+    query: str = "",
+) -> str:
+    """Validate both precomputed and native clues before full-arm L1 scoring."""
+    clue = _candidate_clockwork_clue(
+        rec, now_dt=now_dt, status=status, query_target_dates=query_target_dates,
+        suppress_due_for_empathy=suppress_due_for_empathy,
+    )
+    if clue:
+        from .clockwork_gate import ClockGate
+
+        gate = gate or ClockGate.create(query, now_dt)
+        if gate and not gate.decide(clue, rec, status).allow_retrieval_boost:
+            return ""
+    return clue
+
+
+def _candidate_clockwork_clue(
+    rec: AuthorizedRecord,
+    *,
+    now_dt: datetime,
+    status: str | None,
+    query_target_dates: Sequence[date] = (),
+    suppress_due_for_empathy: bool = False,
 ) -> str:
     """Evaluate whether a record warrants an active `【今日事项线索】` without violating Y restraint.
 

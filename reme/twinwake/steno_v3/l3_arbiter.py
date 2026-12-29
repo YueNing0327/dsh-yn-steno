@@ -906,11 +906,27 @@ def _arbitrate_and_pack_once(
 
     # Surface DueRuntime date clues attached to delivered P1 dialogue turns into 【今日事项线索】
     # (preserves 100% verbatim [user @ ts] integrity while ensuring due hits are visible to the model).
+    from .clockwork_gate import ClockGate, event_key
+
+    gate = ClockGate.create(view.query, view.now, view.records)
     seen_p1_clues: set[str] = set()
+
+    def _show_clue(item: EvidenceItem) -> bool:
+        if not item.date_clue_text:
+            return False
+        if not gate:
+            return True
+        record = gate.by_id.get(item.span.root_id)
+        decision = gate.decide(item.date_clue_text, record, item.metadata.get("status_tag"))
+        if not decision.allow_banner or len(p2_date_clues) >= decision.max_active:
+            return False
+        # Consult the live list so a rolled-back cost trial does not consume a slot.
+        key = event_key(item.date_clue_text)
+        return all(key != event_key(text) for text, _ in p2_date_clues)
 
     def _surface_p1_clues(items_iter: Sequence[EvidenceItem]) -> None:
         for p1_it in items_iter:
-            if not p1_it.date_clue_text or p1_it.date_clue_text in seen_p1_clues or len(p2_date_clues) >= 2:
+            if not _show_clue(p1_it) or p1_it.date_clue_text in seen_p1_clues or len(p2_date_clues) >= 2:
                 continue
             p2_date_clues.append((p1_it.date_clue_text, (p1_it.span.root_id,)))
             if measure() <= total_budget:
@@ -925,7 +941,7 @@ def _arbitrate_and_pack_once(
         for dep in deps:
             if _is_duplicate_of_packed(dep, packed_roots, packed_coords, packed_user_texts):
                 # Even if verbatim text is already covered in P1 primary, bind date clue strictly to root_id
-                if dep.date_clue_text and dep.date_clue_text not in seen_p1_clues and len(p2_date_clues) < 2:
+                if _show_clue(dep) and dep.date_clue_text not in seen_p1_clues and len(p2_date_clues) < 2:
                     p2_date_clues.append((dep.date_clue_text, (dep.span.root_id,)))
                     if measure() <= total_budget:
                         seen_p1_clues.add(dep.date_clue_text)
@@ -936,7 +952,7 @@ def _arbitrate_and_pack_once(
                 continue
             p1_anchored.append(dep)
             added_clue = False
-            if dep.date_clue_text:
+            if _show_clue(dep):
                 p2_date_clues.append((dep.date_clue_text, (dep.item_id,)))
                 added_clue = True
             if measure() <= total_budget:
@@ -1051,7 +1067,7 @@ def _arbitrate_and_pack_once(
                 continue
             p2_verbatim.append(vit)
             added_clue = False
-            if vit.date_clue_text:
+            if _show_clue(vit):
                 p2_date_clues.append((vit.date_clue_text, (vit.item_id,)))
                 added_clue = True
             if measure() <= limit:

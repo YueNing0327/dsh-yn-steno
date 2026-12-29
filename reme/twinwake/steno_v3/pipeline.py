@@ -4,6 +4,7 @@ Zero monkey-patching, zero global mutable state, zero LLMSelector calls.
 """
 from __future__ import annotations
 
+from .p1_context import bind_links, with_p1_context
 from .diagnostic_events import trace_scores
 
 from dataclasses import replace
@@ -434,6 +435,7 @@ class StenoV3Pipeline:
             postpacked = apply_s1_v2_post_refill(view, postpacked, adj)
         return finish(postpacked)
 
+    @with_p1_context
     def run_view(
         self,
         view: AuthorizedView,
@@ -459,6 +461,7 @@ class StenoV3Pipeline:
                 for r in view.records
             ]
         supersedes_map, head_map, status_map = build_links_and_status(view.records)
+        bind_links(supersedes_map, head_map, status_map)
 
         # Bind provenance before Due/A1 can promote additional records. An
         # explicit empty iterable denotes native (non-R4) fallback scores.
@@ -596,6 +599,7 @@ class StenoV3Pipeline:
             refill_vectors=refill_vectors,
         )
 
+    @with_p1_context
     def run_multi_query_view(
         self,
         view: AuthorizedView,
@@ -648,6 +652,7 @@ class StenoV3Pipeline:
 
         # >= 2 queries -> share L0 AuthorizedView + Five4 links/status once, run L1 per query, merge before L2
         supersedes_map, head_map, status_map = build_links_and_status(view.records)
+        bind_links(supersedes_map, head_map, status_map)
         num_sessions = len({r.session_id for r in view.records if r.session_id})
         rec_dicts: list[dict[str, Any]] | None = None
 

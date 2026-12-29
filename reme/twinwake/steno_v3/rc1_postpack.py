@@ -22,6 +22,7 @@ from typing import Any, Mapping, Sequence
 
 from . import l1_channels as l1, l3_arbiter as l3, l4_renderer as l4
 from .contracts import AuthorizedView, ChannelKind, EvidenceItem, RenderReceipt, TOTAL_BUDGET
+from .p1_display import original_block
 from .l4_renderer import ANTI_FABRICATION_CONTRACT, DisplayOverrides, _format_item_block, count_tokens
 from .refill_checks import DIALOGUE_CHANNELS, delivered_items
 
@@ -398,8 +399,8 @@ def dual_audit_receipt(base: RenderReceipt, final: RenderReceipt, ctx: PackageL1
         if sp_f.root_id != sp_b.root_id or sp_f.source_version != sp_b.source_version:
             old_missing += 1
             continue
-        raw_b = base.text[sp_b.char_start : sp_b.char_end]
-        raw_f = final.text[sp_f.char_start : sp_f.char_end]
+        raw_b = original_block(base.text[sp_b.char_start : sp_b.char_end], sp_b)
+        raw_f = original_block(final.text[sp_f.char_start : sp_f.char_end], sp_f)
         if raw_f != raw_b:
             it_b = base_items[iid]
             canonical_full = _format_item_block(it_b, base_ovr)
