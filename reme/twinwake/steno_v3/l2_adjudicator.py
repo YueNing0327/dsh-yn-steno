@@ -639,6 +639,21 @@ def adjudicate(
                 correction_exempt=profile.enable_correction_exempt_dedup,
             )
 
+    # Observe the complete HC-MMR order before separating the saturated suffix.
+    saturated = ()
+    if (short and active_cliff_k and os.getenv("STENO_351_DYNAMIC_STOP") == "conservative"
+            and not broad_items and not any(it.metadata.get("temporal_mode") for it in event_items)):
+        from .dynamic_stop import stop_index
+
+        required = {key for root, heads in (head_map or {}).items() for key in (root, *heads)}
+        for dep in verbatim_items:
+            if dep.date_clue_text or dep.supersedes_ids or dep.anchor_ids:
+                required.update((dep.span.root_id, *dep.supersedes_ids, *dep.anchor_ids))
+        end = stop_index(view, primary_list, adj_scores, active_cliff_k, required)
+        saturated = tuple(primary_list[end:])
+        primary_list = primary_list[:end]
+        dropped.update({it.item_id: "saturated_skip" for it in saturated})
+
     # S1_v2: Record latest L0-authorized turn for fail-safe post-balanced_refill floor
     # strictly WITHOUT perturbing L2 primary ranking order.
     s1_v2_item: EvidenceItem | None = None
@@ -748,6 +763,8 @@ def adjudicate(
         ranking_notes["_s1_v2_last_item"] = s1_v2_item
     if isolate_unranked_notes:
         ranking_notes["isolated_unranked_notes"] = isolated_unranked_notes
+    if saturated:
+        ranking_notes["saturated_skip"] = saturated
     if active_tail_mode is not None:
         ranking_notes["tail_mode"] = active_tail_mode
         ranking_notes["head_cliff_k"] = active_cliff_k

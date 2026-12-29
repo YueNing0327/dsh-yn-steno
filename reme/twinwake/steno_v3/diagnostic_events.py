@@ -52,6 +52,8 @@ class Reason(IntEnum):
     DELIVERED = 30
     ABSENT_POOL = 31
     NEIGHBOR_NO_PACKED_ANCHOR = 32
+    SATURATED_SKIP = 33
+    BUDGET_DEFERRED = 34
 
 
 class Event(NamedTuple):

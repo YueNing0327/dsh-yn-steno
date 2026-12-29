@@ -666,6 +666,7 @@ def _arbitrate_and_pack_once(
         expanded_primary_items = tuple(it for it in expanded_primary_items if it.item_id != latest.item_id)
 
     expanded_primary_roots = {it.span.root_id for it in expanded_primary_items}
+    space_reason = "budget_deferred" if adj.ranking_notes.get("saturated_skip") else "p1_exceeded_cap"
     skipped_primary_for_space: list[EvidenceItem] = []
     stage1b_compressed: set[str] = set()
 
@@ -845,7 +846,7 @@ def _arbitrate_and_pack_once(
             text_overrides.pop(item.item_id, None)
             if record_skipped:
                 skipped_primary_for_space.append(item)
-            dropped[item.item_id] = "p1_exceeded_cap"
+            dropped[item.item_id] = space_reason
 
     # Phase 1: Pack Core Primary DialogueUnits (`#1..max_primary`) up to p1_cap
     _pack_primary_slice(core_primary_items, p1_cap, record_skipped=True, base_tokens=p0_tokens)
@@ -901,7 +902,7 @@ def _arbitrate_and_pack_once(
                 p1_primary.pop()
                 text_overrides.pop(item.item_id, None)
                 skipped_primary_for_space.append(item)
-                dropped[item.item_id] = "p1_exceeded_cap"
+                dropped[item.item_id] = space_reason
 
     # Surface DueRuntime date clues attached to delivered P1 dialogue turns into 【今日事项线索】
     # (preserves 100% verbatim [user @ ts] integrity while ensuring due hits are visible to the model).

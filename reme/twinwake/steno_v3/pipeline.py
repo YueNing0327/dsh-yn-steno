@@ -418,6 +418,7 @@ class StenoV3Pipeline:
             eligible=eligible,
             vectors=refill_vectors,
             head=view.profile.max_primary,
+            saturated_skip=adj.ranking_notes.get("saturated_skip", ()),
         )
         refilled = refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
         from .rc1_postpack import apply_rc1_postpack
