@@ -541,11 +541,13 @@ def adjudicate(
 
     # Budget-aware dynamic K: short-utterance corpora (e.g. ~50 tok/row) expand primary K up to max_primary_cap
     # while long-turn corpora (e.g. BEAM ~800 tok/turn) stay cleanly at profile.max_primary (12).
+    short = False
     eff_top_k = profile.max_primary
     if profile.dynamic_primary_k and profile.max_primary >= 6 and base_scored:
         top_sample = sorted(base_scored, key=lambda it: -adj_scores.get(it.item_id, it.score))[:12]
         avg_chars = sum(len(it.text) for it in top_sample) / max(1, len(top_sample))
         if avg_chars < 600:
+            short = True
             est_k = int(10500.0 / max(120.0, avg_chars))
             eff_top_k = max(profile.max_primary, min(profile.max_primary_cap, est_k))
 
@@ -710,6 +712,19 @@ def adjudicate(
         "anchored_dep_count": len(anchored_deps),
         "supplement_count": len(supplements),
     }
+    head_guard = os.getenv("STENO_353_M02_HEAD_LAST1_GUARD") == "1"
+    if short and (head_guard or os.getenv("STENO_351_NEIGHBOR_GUARD") == "1"
+                  or os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved")):
+        ranking_notes["_guard_short"] = True
+        if head_guard:
+            # An unsigned note can tie a physical turn and win the legacy index tie-break.
+            latest = latest_authorized_dialogue_id(
+                tuple(r for r in view.records if r.user_text or r.assistant_text)
+            )
+            ranking_notes["_guard_latest"] = next(
+                (it for it in base_scored if it.item_id == latest
+                 and (external_rank_scores is None or latest in external_rank_scores)), None
+            )
     if downstream_v2:
         ranking_notes["_s1_v2_last_item"] = s1_v2_item
     if isolate_unranked_notes:

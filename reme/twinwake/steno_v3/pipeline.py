@@ -379,18 +379,26 @@ class StenoV3Pipeline:
         downstream_v2 = is_downstream_v2_enabled()
         if not base.commit_ok or base.commit_reject_reason or not base.text:
             return base
+        def finish(receipt):
+            if adj.ranking_notes.get("_guard_short") and os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved"):
+                from .assistant_guard import restore
+
+                charged = sum(it.metadata.get("_neighbor_cost", 0) for it in receipt.plan.p3_neighbors)
+                return restore(view, adj, receipt, 320 - charged)[0]
+            return receipt
+
         if not enabled:
             if downstream_v2:
                 from .balanced_refill import apply_s1_v2_post_refill
 
-                return apply_s1_v2_post_refill(view, base, adj)
-            return base
+                return finish(apply_s1_v2_post_refill(view, base, adj))
+            return finish(base)
         if not observations and not (eligible and adj.primary_items):
             if downstream_v2:
                 from .balanced_refill import apply_s1_v2_post_refill
 
-                return apply_s1_v2_post_refill(view, base, adj)
-            return base
+                return finish(apply_s1_v2_post_refill(view, base, adj))
+            return finish(base)
 
         from .balanced_refill import apply_s1_v2_post_refill, refill
         from .refill_rank import rank_candidates
@@ -418,7 +426,7 @@ class StenoV3Pipeline:
         )
         if downstream_v2:
             postpacked = apply_s1_v2_post_refill(view, postpacked, adj)
-        return postpacked
+        return finish(postpacked)
 
     def run_view(
         self,
