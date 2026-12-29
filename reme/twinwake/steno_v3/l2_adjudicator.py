@@ -492,28 +492,7 @@ def _adagres_select(
     return selected, dropped
 
 
-@observed(Stage.L2)
-def adjudicate(
-    view: AuthorizedView,
-    *,
-    dialogue_items: Sequence[EvidenceItem],
-    verbatim_items: Sequence[EvidenceItem],
-    event_items: Sequence[EvidenceItem],
-    broad_items: Sequence[EvidenceItem],
-    neighbor_items: Sequence[EvidenceItem],
-    recent_items: Sequence[EvidenceItem],
-    external_rank_scores: Mapping[str, float] | None = None,
-    head_map: Mapping[str, tuple[str, ...]] | None = None,
-    on_scored: Callable[[Sequence[EvidenceItem], Mapping[str, float]], None] | None = None,
-) -> AdjudicationPlan:
-    """Single deterministic L2 adjudicator producing primary set, anchored deps, and supplements."""
-    profile = view.profile
-    dropped: dict[str, str] = {}
-
-    # 1. Score & select Primary DialogueUnits (optional debiased GBDT + supersedes-monotonic + correction-exempt dedup)
-    isolate_unranked_notes = _is_env_truthy(_ENV_ISOLATE_UNRANKED_NOTES, "0")
-    tail_mode = _get_l2_tail_mode()
-    tail_lambda = _parse_clamped_float_env(_ENV_TAIL_MMR_LAMBDA, 0.50)
+def _score_pool(profile, dialogue_items, external_rank_scores, isolate_unranked_notes, dropped):
     isolated_unranked_notes = 0
     if external_rank_scores:
         # External GBDT scores may be negative log-odds; keep unscored items strictly below scored pool.
@@ -538,6 +517,42 @@ def adjudicate(
         adj_scores = _enforce_supersedes_monotonicity(base_scored)
     else:
         adj_scores = {it.item_id: float(it.score) for it in base_scored}
+
+    return base_scored, adj_scores, isolated_unranked_notes
+
+
+def is_long_pool(profile, items, external):
+    # Use the pre-injection pool, including the exact external floor and supersedes adjustment.
+    base, scores, _ = _score_pool(profile, items, external, _is_env_truthy(_ENV_ISOLATE_UNRANKED_NOTES), {})
+    sample = sorted(base, key=lambda it: -scores.get(it.item_id, it.score))[:12]
+    return bool(sample) and sum(len(it.text) for it in sample) >= 600 * len(sample)
+
+
+@observed(Stage.L2)
+def adjudicate(
+    view: AuthorizedView,
+    *,
+    dialogue_items: Sequence[EvidenceItem],
+    verbatim_items: Sequence[EvidenceItem],
+    event_items: Sequence[EvidenceItem],
+    broad_items: Sequence[EvidenceItem],
+    neighbor_items: Sequence[EvidenceItem],
+    recent_items: Sequence[EvidenceItem],
+    external_rank_scores: Mapping[str, float] | None = None,
+    head_map: Mapping[str, tuple[str, ...]] | None = None,
+    on_scored: Callable[[Sequence[EvidenceItem], Mapping[str, float]], None] | None = None,
+) -> AdjudicationPlan:
+    """Single deterministic L2 adjudicator producing primary set, anchored deps, and supplements."""
+    profile = view.profile
+    dropped: dict[str, str] = {}
+
+    # 1. Score & select Primary DialogueUnits (optional debiased GBDT + supersedes-monotonic + correction-exempt dedup)
+    isolate_unranked_notes = _is_env_truthy(_ENV_ISOLATE_UNRANKED_NOTES, "0")
+    tail_mode = _get_l2_tail_mode()
+    tail_lambda = _parse_clamped_float_env(_ENV_TAIL_MMR_LAMBDA, 0.50)
+    base_scored, adj_scores, isolated_unranked_notes = _score_pool(
+        profile, dialogue_items, external_rank_scores, isolate_unranked_notes, dropped
+    )
 
     # Budget-aware dynamic K: short-utterance corpora (e.g. ~50 tok/row) expand primary K up to max_primary_cap
     # while long-turn corpora (e.g. BEAM ~800 tok/turn) stay cleanly at profile.max_primary (12).
@@ -713,7 +728,11 @@ def adjudicate(
         "supplement_count": len(supplements),
     }
     head_guard = os.getenv("STENO_353_M02_HEAD_LAST1_GUARD") == "1"
-    if short and (head_guard or os.getenv("STENO_351_NEIGHBOR_GUARD") == "1"
+    if short and os.getenv("STENO_353_LAST1_UNSIGNED_FIX") == "1":
+        from .recent_policy import latest_speaker
+        ranking_notes["_speaker_last"] = latest_speaker(view, base_scored)
+    if short and (os.getenv("STENO_353_RECENT_POLICY") in ("candidates", "display")
+                  or "_speaker_last" in ranking_notes or head_guard or os.getenv("STENO_351_NEIGHBOR_GUARD") == "1"
                   or os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved")):
         ranking_notes["_guard_short"] = True
         if head_guard:

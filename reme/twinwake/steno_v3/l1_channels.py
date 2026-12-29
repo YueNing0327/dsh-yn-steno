@@ -264,6 +264,7 @@ def build_dialogue_channel(
     supersedes_map: Mapping[str, tuple[str, ...]] | None = None,
     status_map: Mapping[str, str] | None = None,
     include_record_ids: set[str] | None = None,
+    external_scores: Mapping[str, float] | None = None,
     max_pool: int = 120,
 ) -> tuple[list[EvidenceItem], list[EvidenceItem], list[EvidenceItem], float]:
     """L1-Ch1: Paired User+Assistant dialogue channel with 2-hop cross-session entity expansion.
@@ -489,6 +490,13 @@ def build_dialogue_channel(
             )
         )
 
+    from .recent_policy import dual_route, enabled
+    if enabled():
+        from .l2_adjudicator import is_long_pool
+        if not is_long_pool(view.profile, dialogue_items, external_scores):
+            dialogue_items = dual_route(view, dialogue_items, final_scores, supersedes_map, status_map)
+            # In both modes display is deferred until after RN. No legacy 3C back door.
+            recent_items = []
     return dialogue_items, neighbor_items, recent_items, norm_entropy
 
 

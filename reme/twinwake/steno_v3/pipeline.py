@@ -380,11 +380,16 @@ class StenoV3Pipeline:
         if not base.commit_ok or base.commit_reject_reason or not base.text:
             return base
         def finish(receipt):
-            if adj.ranking_notes.get("_guard_short") and os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved"):
+            if not adj.ranking_notes.get("_guard_short"):
+                return receipt
+            charged = sum(it.metadata.get("_neighbor_cost", 0) for it in receipt.plan.p3_neighbors)
+            if os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved"):
                 from .assistant_guard import restore
-
-                charged = sum(it.metadata.get("_neighbor_cost", 0) for it in receipt.plan.p3_neighbors)
-                return restore(view, adj, receipt, 320 - charged)[0]
+                receipt, restored = restore(view, adj, receipt, 320 - charged)
+                charged += restored
+            if "_speaker_last" in adj.ranking_notes or os.getenv("STENO_353_RECENT_POLICY") == "display":
+                from .recent_policy import supplement
+                return supplement(view, adj, receipt, dialogue_items, 320 - charged)
             return receipt
 
         if not enabled:
@@ -498,6 +503,7 @@ class StenoV3Pipeline:
             supersedes_map=supersedes_map,
             status_map=status_map,
             include_record_ids=ext_ids,
+            external_scores=eff_ext_scores,
         )
         verbatim_items = build_verbatim_channel(
             view,
@@ -723,6 +729,7 @@ class StenoV3Pipeline:
                 supersedes_map=supersedes_map,
                 status_map=status_map,
                 include_record_ids=ext_ids_i,
+                external_scores=eff_ext_i,
             )
             v_i = build_verbatim_channel(
                 sub_view,
