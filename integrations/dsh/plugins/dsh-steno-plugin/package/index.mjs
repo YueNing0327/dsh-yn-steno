@@ -20,7 +20,7 @@ import { mountWorkspaceGateway } from './lib/workspace-gateway.mjs';
 import { mountRebuildGateway } from './lib/rebuild-gateway.mjs';
 
 export const name = 'steno-memory';
-export const PLUGIN_VERSION = '3.5.1';
+export const PLUGIN_VERSION = '3.5.3';
 export const inject = ['tools', 'sessions'];
 
 function readCtxBaseDir(ctx) {

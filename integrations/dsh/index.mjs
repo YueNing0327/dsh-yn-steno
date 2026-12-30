@@ -5,7 +5,7 @@ import { unwrapVolatile } from './plugins/dsh-steno-plugin/package/lib/config.mj
 import { mountRebuildGateway } from './plugins/dsh-steno-plugin/package/lib/rebuild-gateway.mjs';
 
 export const name = 'steno-memory';
-export const PLUGIN_VERSION = '3.5.1';
+export const PLUGIN_VERSION = '3.5.3';
 export const PACKAGE_NAME = '@yuening0327/dsh-steno-plugin';
 export const inject = ['tools', 'sessions'];
 
