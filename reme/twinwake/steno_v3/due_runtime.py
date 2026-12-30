@@ -9,6 +9,7 @@ from datetime import date, datetime, time, tzinfo
 from threading import Lock
 from typing import Any, Iterable, Mapping
 
+from .clockwork_gate import ClockGate
 from .contracts import AuthorizedRecord, AuthorizedView
 from .due_time_index import DueRowParser, DueTimeIndex, apply_due_time_boost
 
@@ -198,7 +199,13 @@ class DueRequest:
         # Clockwork must respect the same snapshot even if no positive due hits remain.
         self.invalidated_ids = index.invalidated_ids
         excluded = frozenset(rid for rid, st in (statuses or {}).items() if st in ("cancelled", "superseded"))
-        ranked, clues = apply_due_time_boost(index, query, self.now, scores or {}, exclude_ids=excluded)
+        gate = ClockGate.create(query, self.now, view.records)
+        if gate and gate.arm == "full":
+            excluded = excluded.union(rid for rid, status in (statuses or {}).items()
+                                      if status in {"completed", "revoked", "withdrawn"})
+        ranked, clues = apply_due_time_boost(
+            index, query, self.now, scores or {}, exclude_ids=excluded, gate=gate,
+        )
         if not clues:
             return view, scores
         self.hits = set(clues)

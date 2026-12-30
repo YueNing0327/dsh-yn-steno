@@ -20,10 +20,13 @@ Core guarantees:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import logging
+import os
 from math import isfinite
 from pathlib import Path
 import re
@@ -525,6 +528,36 @@ def _register_packed(
             packed_user_texts.add(u_clean)
 
 
+def _physical_neighbor(view, item, anchors):
+    if view.scoped_filter_active or not item.session_id or item.turn is None:
+        return False
+    def admitted(it):
+        return it.span.root_id not in view.revoked_ids and any(
+            r.record_id == it.span.root_id and not r.is_daily_index
+            and (r.session_id, r.turn, r.path, r.source_version, r.user_text, r.assistant_text)
+            == (it.session_id, it.turn, it.span.path, it.span.source_version, it.user_text, it.assistant_text)
+            for r in view.records
+        )
+    return any(
+        a.span.root_id in item.anchor_ids and a.session_id == item.session_id
+        and a.span.path == item.span.path and a.turn is not None and abs(a.turn - item.turn) == 1
+        and admitted(a) and admitted(item) for a in anchors
+    )
+
+
+def _compact_bodies(item, query):
+    """Offer a complete relevant sentence before falling back to verbatim user alone."""
+    if not item.allow_assistant_compress or not item.user_text or not item.assistant_text:
+        return
+    user = "用户：" + item.user_text
+    terms = set(bilingual_tokens(query))
+    sentences = [s for s in _SENTENCE_SPLIT_RE.split(item.assistant_text) if s.strip() and count_tokens(s) <= 64]
+    if sentences:
+        best = max(sentences, key=lambda s: len(terms.intersection(bilingual_tokens(s))))
+        yield user + "\n助手：" + best
+    yield user
+
+
 def _arbitrate_and_pack_once(
     view: AuthorizedView,
     adj: AdjudicationPlan,
@@ -616,8 +649,24 @@ def _arbitrate_and_pack_once(
     else:
         core_primary_items = adj.primary_items
         expanded_primary_items = ()
-    expanded_primary_roots = {it.span.root_id for it in expanded_primary_items}
 
+    guard_short = adj.ranking_notes.get("_guard_short", False)
+    head_guard = guard_short and os.getenv("STENO_353_M02_HEAD_LAST1_GUARD") == "1"
+    neighbor_guard = guard_short and os.getenv("STENO_351_NEIGHBOR_GUARD") == "1"
+    latest = adj.ranking_notes.get("_guard_latest")
+    # No intervention on a short, affordable core. In particular, don't turn
+    # the recency floor into an unconditional re-ranking of every request.
+    if head_guard:
+        demand = p0_tokens + sum(count_tokens(_format_item_block(it, {}) + "\n\n")
+                                 for it in core_primary_items[:core_k])
+        head_guard = demand > p1_cap
+    if head_guard and latest and all(it.item_id != latest.item_id for it in core_primary_items[:6]):
+        core_primary_items = (*core_primary_items[:6], latest,
+                              *(it for it in core_primary_items[6:] if it.item_id != latest.item_id))
+        expanded_primary_items = tuple(it for it in expanded_primary_items if it.item_id != latest.item_id)
+
+    expanded_primary_roots = {it.span.root_id for it in expanded_primary_items}
+    space_reason = "budget_deferred" if adj.ranking_notes.get("saturated_skip") else "p1_exceeded_cap"
     skipped_primary_for_space: list[EvidenceItem] = []
     stage1b_compressed: set[str] = set()
 
@@ -661,6 +710,49 @@ def _arbitrate_and_pack_once(
                         saved_by_compression += max(0, orig_t - new_t)
                         if measure() <= budget_limit:
                             return True
+        return False
+
+    def _fit_core_gap(item: EvidenceItem, limit: int) -> bool:
+        """Cover a measured shortfall with the fewest large assistant folds.
+
+        Only change the draft after Stage 1B; never undo its decisions. Keep
+        all user text, prioritize the first six, and leave P2 untouched.
+        """
+        nonlocal compressed_items, saved_by_compression, dry_runs
+        current = next(_compact_bodies(item, view.query), None)
+        if current is None:
+            return False
+        text_overrides[item.item_id] = current
+        deficit = measure() - limit
+        choices = []
+        for rank, prev in enumerate(p1_primary[:-1]):
+            if not prev.allow_assistant_compress or not prev.user_text:
+                continue
+            old = text_overrides.get(prev.item_id, prev.text)
+            size = count_tokens(old)
+            if size <= count_tokens(prev.user_text) + 65:
+                continue
+            body = next(_compact_bodies(prev, view.query), None)
+            if body is not None and size - count_tokens(body) > 24:
+                choices.append((rank < 6, count_tokens(body) - size, -rank, prev.item_id, body))
+        proposed = {}
+        for _, delta, _, key, body in sorted(choices):
+            proposed[key] = body
+            deficit += delta
+            if deficit > 0:
+                continue
+            trial = {**text_overrides, **proposed}
+            dry_runs += 1
+            exact = dry_run_tokens(
+                p1_primary=p1_primary, p1_anchored=(), p2_verbatim=(), p2_date_clues=(),
+                p2_events=(), p2_broad=(), p3_neighbors=(), p3_recent=(),
+                text_overrides=trial, include_contract=include_contract,
+            )
+            if exact <= limit:
+                saved_by_compression += measure() - exact + max(0, count_tokens(item.text) - count_tokens(current))
+                compressed_items += len(proposed) + 1
+                text_overrides.update(proposed)
+                return True
         return False
 
     def _pack_primary_slice(
@@ -731,12 +823,30 @@ def _arbitrate_and_pack_once(
                 _register_packed(item, packed_roots, packed_coords, packed_user_texts)
                 continue
 
+            # Stage 1B may have exhausted both passes on earlier items while this
+            # candidate is again at full size. Retry only the rejected core row.
+            if (head_guard and record_skipped and profile.enable_compression_proposals
+                    and len(p1_primary) <= core_k + 1):
+                for body in _compact_bodies(item, view.query):
+                    text_overrides[item.item_id] = body
+                    if measure() <= budget_limit:
+                        compressed_items += 1
+                        saved_by_compression += max(0, count_tokens(item.text) - count_tokens(body))
+                        _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+                        break
+                if item.span.root_id in packed_roots:
+                    continue
+
+                if _fit_core_gap(item, budget_limit):
+                    _register_packed(item, packed_roots, packed_coords, packed_user_texts)
+                    continue
+
             # Still doesn't fit -> skip this oversized item and continue trying smaller primaries
             p1_primary.pop()
             text_overrides.pop(item.item_id, None)
             if record_skipped:
                 skipped_primary_for_space.append(item)
-            dropped[item.item_id] = "p1_exceeded_cap"
+            dropped[item.item_id] = space_reason
 
     # Phase 1: Pack Core Primary DialogueUnits (`#1..max_primary`) up to p1_cap
     _pack_primary_slice(core_primary_items, p1_cap, record_skipped=True, base_tokens=p0_tokens)
@@ -792,15 +902,31 @@ def _arbitrate_and_pack_once(
                 p1_primary.pop()
                 text_overrides.pop(item.item_id, None)
                 skipped_primary_for_space.append(item)
-                dropped[item.item_id] = "p1_exceeded_cap"
+                dropped[item.item_id] = space_reason
 
     # Surface DueRuntime date clues attached to delivered P1 dialogue turns into 【今日事项线索】
     # (preserves 100% verbatim [user @ ts] integrity while ensuring due hits are visible to the model).
+    from .clockwork_gate import ClockGate, event_key
+
+    gate = ClockGate.create(view.query, view.now, view.records)
     seen_p1_clues: set[str] = set()
+
+    def _show_clue(item: EvidenceItem) -> bool:
+        if not item.date_clue_text:
+            return False
+        if not gate:
+            return True
+        record = gate.by_id.get(item.span.root_id)
+        decision = gate.decide(item.date_clue_text, record, item.metadata.get("status_tag"))
+        if not decision.allow_banner or len(p2_date_clues) >= decision.max_active:
+            return False
+        # Consult the live list so a rolled-back cost trial does not consume a slot.
+        key = event_key(item.date_clue_text)
+        return all(key != event_key(text) for text, _ in p2_date_clues)
 
     def _surface_p1_clues(items_iter: Sequence[EvidenceItem]) -> None:
         for p1_it in items_iter:
-            if not p1_it.date_clue_text or p1_it.date_clue_text in seen_p1_clues or len(p2_date_clues) >= 2:
+            if not _show_clue(p1_it) or p1_it.date_clue_text in seen_p1_clues or len(p2_date_clues) >= 2:
                 continue
             p2_date_clues.append((p1_it.date_clue_text, (p1_it.span.root_id,)))
             if measure() <= total_budget:
@@ -815,7 +941,7 @@ def _arbitrate_and_pack_once(
         for dep in deps:
             if _is_duplicate_of_packed(dep, packed_roots, packed_coords, packed_user_texts):
                 # Even if verbatim text is already covered in P1 primary, bind date clue strictly to root_id
-                if dep.date_clue_text and dep.date_clue_text not in seen_p1_clues and len(p2_date_clues) < 2:
+                if _show_clue(dep) and dep.date_clue_text not in seen_p1_clues and len(p2_date_clues) < 2:
                     p2_date_clues.append((dep.date_clue_text, (dep.span.root_id,)))
                     if measure() <= total_budget:
                         seen_p1_clues.add(dep.date_clue_text)
@@ -826,7 +952,7 @@ def _arbitrate_and_pack_once(
                 continue
             p1_anchored.append(dep)
             added_clue = False
-            if dep.date_clue_text:
+            if _show_clue(dep):
                 p2_date_clues.append((dep.date_clue_text, (dep.item_id,)))
                 added_clue = True
             if measure() <= total_budget:
@@ -941,7 +1067,7 @@ def _arbitrate_and_pack_once(
                 continue
             p2_verbatim.append(vit)
             added_clue = False
-            if vit.date_clue_text:
+            if _show_clue(vit):
                 p2_date_clues.append((vit.date_clue_text, (vit.item_id,)))
                 added_clue = True
             if measure() <= limit:
@@ -1059,6 +1185,29 @@ def _arbitrate_and_pack_once(
                 else:
                     p3_neighbors.pop()
                     remaining_neighbors.append(nit)
+
+            # Retry a single near miss after ordinary Phase 3A, before any elastic tail.
+            if neighbor_guard and profile.enable_compression_proposals:
+                before = measure()
+                for nit in remaining_neighbors:
+                    if (_is_duplicate_of_packed(nit, packed_roots, packed_coords, packed_user_texts)
+                            or not _physical_neighbor(view, nit, p1_primary[:6])):
+                        continue
+                    p3_neighbors.append(nit)
+                    for body in _compact_bodies(nit, view.query):
+                        text_overrides[nit.item_id] = body
+                        cost = measure() - before
+                        if 0 < cost <= min(160, total_budget - before):
+                            p3_neighbors[-1] = replace(nit, metadata={**nit.metadata, "_neighbor_cost": cost})
+                            _register_packed(nit, packed_roots, packed_coords, packed_user_texts)
+                            reclaimed_items += 1
+                            remaining_neighbors.remove(nit)
+                            break
+                    else:
+                        text_overrides.pop(nit.item_id, None)
+                        p3_neighbors.pop()
+                        continue
+                    break
 
         # Phase 3B: Pack elastic dynamic-K tail (`expanded_primary_items`) into `p1_primary` up to `total_budget`
         tok_before_3b = measure()
@@ -1236,6 +1385,7 @@ def _arbitrate_and_pack_once(
     )
 
 
+@observed(Stage.L3)
 def arbitrate_and_pack(
     view: AuthorizedView,
     adj: AdjudicationPlan,

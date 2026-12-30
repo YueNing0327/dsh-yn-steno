@@ -9,6 +9,8 @@ Guarantees:
 """
 from __future__ import annotations
 
+from ..diagnostic_events import trace_scores
+
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -399,6 +401,7 @@ class D2H2Scorer:
                     mv_finite=[0] * 5,
                     inference_ms=(perf_counter() - t0) * 1000.0,
                 )
+            trace_scores(current.ids, scores)
             return scores
 
 

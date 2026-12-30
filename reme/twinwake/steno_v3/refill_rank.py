@@ -251,6 +251,7 @@ def rank_candidates(
     eligible: Collection[str],
     vectors: Mapping[str, Sequence[float]] | None,
     head: int,
+    saturated_skip: Sequence[EvidenceItem] = (),
 ) -> RankedCandidates:
     """Rank strictly within the intersection of pre-A1 R4 and post-A1 scored IDs.
 
@@ -258,6 +259,11 @@ def rank_candidates(
     numerator is graph utility, not the order-dependent diversity penalty.
     """
     allowed = set(eligible)
+    if saturated_skip:
+        # The shadow graph can nominate items outside the primary list.
+        # Mask by root before graph construction, not just after ranking.
+        blocked = {it.span.root_id for it in saturated_skip}
+        allowed.difference_update(it.item_id for it in candidates if it.span.root_id in blocked)
     head = min(len(primary), max(0, head))
     natural = tuple(item for item in primary if item.item_id in allowed)
     if not natural:

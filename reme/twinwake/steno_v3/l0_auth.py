@@ -143,6 +143,14 @@ def build_authorized_view(
     prof = profile or PipelineProfile()
     req_id = request_id or f"steno3-{uuid4().hex[:12]}"
 
+    from .p1_context import setting
+
+    carry_status = (
+        setting("STENO_351_CLOCK_GATE") in {"render_only", "full"}
+        or setting("STENO_351_UPDATE_BADGE") in {"explicit", "strict_lexical"}
+    )
+    update_badge = setting("STENO_351_UPDATE_BADGE") in {"explicit", "strict_lexical"}
+    inline_date = setting("STENO_351_INLINE_DATE") == "strict"
     admitted: list[AuthorizedRecord] = []
     rejected: dict[str, str] = {}
 
@@ -246,6 +254,19 @@ def build_authorized_view(
             emb = None
 
         extra = dict(rec.get("extra") or {})
+        if carry_status and status_val:
+            extra.setdefault("status", status_val)
+            extra["_source_status"] = status_val
+        if update_badge:
+            for key in ("domain", "auth_domain", "scope", "owner", "user_id", "cancelled", "canceled"):
+                if key in rec:
+                    extra["_source_" + key] = rec[key]
+        if inline_date or update_badge:
+            # A generated UTC-looking suffix is not proof of a local speaking time.
+            if isinstance(raw_ts_obj, datetime) and raw_ts_obj.tzinfo is not None:
+                ts_raw = raw_ts_obj.isoformat()
+            elif not isinstance(raw_ts_obj, str):
+                extra["_uncertain_timestamp"] = True
         for k in ("five4_op", "five4_item", "five4_target", "date_clue_text", "event_type", "channel_hint", "is_recent", "is_neighbor"):
             if k in rec and k not in extra:
                 extra[k] = rec[k]

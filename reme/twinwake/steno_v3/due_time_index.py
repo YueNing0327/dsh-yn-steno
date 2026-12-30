@@ -1084,12 +1084,12 @@ class DueTimeIndex:
         query_text: str = "",
         intraday_past_min: int = 15,
         intraday_future_min: int = 30,
-        top_k: int = 3,
+        top_k: int | None = 3,
         revoked_ids: set[str] | frozenset[str] = frozenset(),
         exclude_ids: set[str] | frozenset[str] = frozenset(),
         include_conflict_dates: bool = True,
     ) -> list[tuple[DueEntry, str]]:
-        """O(log N) range query returning at most Top-3 active due entries + formatted clue string."""
+        """O(log N) range query returning active entries with formatted clues (default top 3; None for policy filtering)."""
         if self._sorted_dirty:
             self._rebuild_sorted_arrays()
 
@@ -1163,7 +1163,7 @@ class DueTimeIndex:
         hits.sort(
             key=lambda x: (-x[0], -x[1].rec_ts_epoch, 0 if x[1].source_turn is None else 1, x[1].record_id)
         )
-        limit = max(1, top_k)
+        limit = len(hits) if top_k is None else max(1, top_k)
         out: list[tuple[DueEntry, str]] = []
         # Deduplicate derived notes (explicit source_turn) against their parent turn in the same
         # session or duplicate notes from the same source_turn, without collapsing distinct
@@ -1199,6 +1199,7 @@ def apply_due_time_boost(
     scores: Mapping[str, float],
     *,
     exclude_ids: set[str] | frozenset[str] = frozenset(),
+    gate=None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Add up to three due records to the primary query's scores and date clues.
 
@@ -1211,8 +1212,28 @@ def apply_due_time_boost(
     if clock is None or not 1 < clock.year < 9998:
         return ranked, clues
     peak = max(ranked.values(), default=1.0)
-    for rank, (entry, clue) in enumerate(index.query(clock, query_text=query, top_k=3, exclude_ids=exclude_ids)):
+    from .clockwork_gate import ClockGate, event_key
+
+    gate = gate or ClockGate.create(query, clock)
+    full = gate is not None and gate.arm == "full"
+    seen = set()
+    # In full mode skip weak/duplicate hits before filling the active quota.
+    if full and gate.muted:
+        return ranked, clues
+    for entry, clue in index.query(clock, query_text=query, top_k=None if full else 3, exclude_ids=exclude_ids):
         rid = entry.record_id
+        if gate:
+            record = gate.by_id.get(rid)
+            source = None if record else datetime.fromtimestamp(entry.rec_ts_epoch, clock.tzinfo)
+            decision = gate.decide(clue, record, entry.status, source=source)
+            if full:
+                key = event_key(clue)
+                if not decision.allow_retrieval_boost or key in seen:
+                    continue
+                seen.add(key)
+        rank = len(clues)
         ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
         clues[rid] = clue
+        if full and len(clues) >= gate.limit:
+            break
     return ranked, clues

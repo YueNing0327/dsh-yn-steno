@@ -8,6 +8,8 @@ Invariants:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from dataclasses import replace
 from functools import lru_cache
 import re
@@ -22,6 +24,8 @@ from .contracts import (
     StageTrace,
 )
 from .five4_engine import chronology_key
+from .p1_context import setting
+from .p1_display import AnnotatedSpan, annotate
 from .l0_auth import verify_commit_authorization
 
 ANTI_FABRICATION_CONTRACT = (
@@ -88,6 +92,9 @@ class DisplayOverrides(dict[str, str]):
 
 def _format_item_block(item: EvidenceItem, text_overrides: Mapping[str, str]) -> str:
     st_tag = item.metadata.get("status_tag") if isinstance(item.metadata, Mapping) else None
+    if st_tag == "latest_update" and setting("STENO_351_UPDATE_BADGE") in ("explicit", "strict_lexical"):
+        # Re-establish the authority of a Five4 head against surviving display items below.
+        st_tag = None
     st_suffix = f" | {_STATUS_LABELS[st_tag]}" if st_tag in _STATUS_LABELS else ""
     if isinstance(text_overrides, DisplayOverrides) and item.item_id in text_overrides.ts_overrides:
         ts = text_overrides.ts_overrides[item.item_id]
@@ -117,7 +124,7 @@ def _format_item_block(item: EvidenceItem, text_overrides: Mapping[str, str]) ->
         tag = f"[{ts or item.item_id}{st_suffix}]"
         # Raw daily notes have no speaker. Keep their date hint with the same
         # authorized span, without presenting the note as a user quote.
-        clue = f"{item.date_clue_text} " if item.date_clue_text else ""
+        clue = f"{item.date_clue_text} " if item.date_clue_text and setting("STENO_351_CLOCK_GATE") not in ("render_only", "full") else ""
         return f"{tag} {clue}{item.text}"
 
     meta_parts: list[str] = []
@@ -150,6 +157,7 @@ def render_draft(
     text_overrides: Mapping[str, str],
     include_contract: bool = True,
     contradiction_pairs: Sequence[tuple[EvidenceItem, EvidenceItem]] = (),
+    suppressed_targets: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[DeliveredSpan, ...]]:
     """Pure single-pass renderer shared by L3 Cost Oracle and L4 Final Delivery."""
     sections: list[tuple[str, list[tuple[EvidenceItem | None, str]]]] = []
@@ -236,6 +244,9 @@ def render_draft(
 
     out_chunks: list[str] = []
     spans: list[DeliveredSpan] = []
+    enabled = (setting("STENO_351_INLINE_DATE") == "strict"
+               or setting("STENO_351_UPDATE_BADGE") in ("explicit", "strict_lexical"))
+    items = []
     cursor = 0
 
     for sec_idx, (title, entries) in enumerate(sections):
@@ -255,9 +266,11 @@ def render_draft(
             cursor += len(block_text)
             end = cursor
             if item is not None:
+                if enabled:
+                    items.append(item)
                 user_intact = True
                 if item.user_text:
-                    user_intact = item.user_text in block_text or item.user_text in strip_inline_dates(block_text)
+                    user_intact = item.user_text in block_text or (not enabled and item.user_text in strip_inline_dates(block_text))
                 spans.append(
                     DeliveredSpan(
                         item_id=item.item_id,
@@ -270,7 +283,26 @@ def render_draft(
                     )
                 )
 
-    return "".join(out_chunks), tuple(spans)
+    text = "".join(out_chunks)
+    if enabled:
+        return annotate(text, tuple(spans), items, text_overrides, count_tokens, suppressed_targets)
+    return text, tuple(spans)
+
+
+def display_stats(receipt: RenderReceipt) -> dict[str, int]:
+    """Count only generated additions from the final receipt; never scan user prose for markers."""
+    badges = existing = 0
+    dates = []
+    for span in receipt.trace.delivered_spans:
+        if isinstance(span, AnnotatedSpan):
+            badges += int(bool(span.badge_length) and not span.existing_label)
+            existing += int(span.existing_label)
+            dates.extend((span.char_start + a, span.char_start + b) for a, b in span.dates)
+    plain = receipt.text
+    for a, b in reversed(dates):
+        plain = plain[:a] + plain[b:]
+    return {"inline_date_hits": len(dates), "update_badges": badges, "existing_update_labels": existing,
+            "inline_date_tokens": receipt.final_tokens - count_tokens(plain) if dates else 0}
 
 
 def dry_run_tokens(
@@ -381,6 +413,7 @@ def _detect_self_contradictions(items: Sequence[EvidenceItem], query: str) -> li
     return pairs[:2]
 
 
+@observed(Stage.L4)
 def commit_and_render(
     view: AuthorizedView,
     plan: PackingPlan,
@@ -400,6 +433,12 @@ def commit_and_render(
         + list(plan.p3_neighbors)
         + list(plan.p3_recent)
     )
+    budget = view.profile.total_budget
+    if (setting("STENO_351_INLINE_DATE") == "strict"
+            or setting("STENO_351_UPDATE_BADGE") in ("explicit", "strict_lexical")):
+        from .contracts import TOTAL_BUDGET
+
+        budget = min(budget, TOTAL_BUDGET)
     auth_ok, revoked_item_ids = verify_commit_authorization(view, all_items)
     if not auth_ok:
         rev_set = set(revoked_item_ids)
@@ -448,11 +487,14 @@ def commit_and_render(
             p2_broad=p2_broad,
             p3_neighbors=p3_neighbors,
             p3_recent=p3_recent,
+            suppressed_targets=frozenset(
+                target for removed in all_items if removed.item_id in rev_set for target in removed.supersedes_ids
+            ),
             text_overrides=plan.text_overrides,
             include_contract=view.profile.include_contract,
         )
         tok = count_tokens(text)
-        if tok > view.profile.total_budget:
+        if tok > budget:
             trace = StageTrace(
                 request_id=view.request_id,
                 profile_name=view.profile.name,
@@ -464,7 +506,7 @@ def commit_and_render(
                 l3_dropped=dropped_merged,
                 delivered_spans=(),
                 commit_ok=False,
-                commit_reject_reason=f"hard_budget_exceeded_after_revoke:{tok}>{view.profile.total_budget}",
+                commit_reject_reason=f"hard_budget_exceeded_after_revoke:{tok}>{budget}",
                 elapsed_ms=elapsed_ms,
             )
             return RenderReceipt(
@@ -513,7 +555,7 @@ def commit_and_render(
         contradiction_pairs=cpairs,
     )
     tok = count_tokens(text)
-    if tok > view.profile.total_budget and cpairs:
+    if tok > budget and cpairs:
         # Fallback cleanly inside single renderer without contradiction pairs if surplus is tight
         text, spans = render_draft(
             p1_primary=plan.p1_primary,
@@ -528,7 +570,7 @@ def commit_and_render(
             include_contract=view.profile.include_contract,
         )
         tok = count_tokens(text)
-    if tok > view.profile.total_budget:
+    if tok > budget:
         trace = StageTrace(
             request_id=view.request_id,
             profile_name=view.profile.name,
@@ -540,7 +582,7 @@ def commit_and_render(
             l3_dropped=plan.dropped_reasons,
             delivered_spans=(),
             commit_ok=False,
-            commit_reject_reason=f"hard_budget_exceeded:{tok}>{view.profile.total_budget}",
+            commit_reject_reason=f"hard_budget_exceeded:{tok}>{budget}",
             elapsed_ms=elapsed_ms,
         )
         return RenderReceipt(

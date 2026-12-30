@@ -4,6 +4,9 @@ Zero monkey-patching, zero global mutable state, zero LLMSelector calls.
 """
 from __future__ import annotations
 
+from .p1_context import bind_links, with_p1_context
+from .diagnostic_events import trace_scores
+
 from dataclasses import replace
 from datetime import datetime
 import math
@@ -339,6 +342,9 @@ class StenoV3Pipeline:
             "recent": len(recent_items),
         }
 
+        if external_rank_scores:
+            trace_scores(external_rank_scores, external_rank_scores)
+
         # L2: Single deterministic 0-LLM adjudicator (with Head Resolution)
         adj = adjudicate(
             view,
@@ -374,18 +380,31 @@ class StenoV3Pipeline:
         downstream_v2 = is_downstream_v2_enabled()
         if not base.commit_ok or base.commit_reject_reason or not base.text:
             return base
+        def finish(receipt):
+            if not adj.ranking_notes.get("_guard_short"):
+                return receipt
+            charged = sum(it.metadata.get("_neighbor_cost", 0) for it in receipt.plan.p3_neighbors)
+            if os.getenv("STENO_351_ASSISTANT_GUARD") in ("residual", "reserved"):
+                from .assistant_guard import restore
+                receipt, restored = restore(view, adj, receipt, 320 - charged)
+                charged += restored
+            if "_speaker_last" in adj.ranking_notes or os.getenv("STENO_353_RECENT_POLICY") == "display":
+                from .recent_policy import supplement
+                return supplement(view, adj, receipt, dialogue_items, 320 - charged)
+            return receipt
+
         if not enabled:
             if downstream_v2:
                 from .balanced_refill import apply_s1_v2_post_refill
 
-                return apply_s1_v2_post_refill(view, base, adj)
-            return base
+                return finish(apply_s1_v2_post_refill(view, base, adj))
+            return finish(base)
         if not observations and not (eligible and adj.primary_items):
             if downstream_v2:
                 from .balanced_refill import apply_s1_v2_post_refill
 
-                return apply_s1_v2_post_refill(view, base, adj)
-            return base
+                return finish(apply_s1_v2_post_refill(view, base, adj))
+            return finish(base)
 
         from .balanced_refill import apply_s1_v2_post_refill, refill
         from .refill_rank import rank_candidates
@@ -400,6 +419,7 @@ class StenoV3Pipeline:
             eligible=eligible,
             vectors=refill_vectors,
             head=view.profile.max_primary,
+            saturated_skip=adj.ranking_notes.get("saturated_skip", ()),
         )
         refilled = refill(view, base, ranked=ranked, eligible=eligible, observations=observations)
         from .rc1_postpack import apply_rc1_postpack
@@ -413,8 +433,9 @@ class StenoV3Pipeline:
         )
         if downstream_v2:
             postpacked = apply_s1_v2_post_refill(view, postpacked, adj)
-        return postpacked
+        return finish(postpacked)
 
+    @with_p1_context
     def run_view(
         self,
         view: AuthorizedView,
@@ -440,6 +461,7 @@ class StenoV3Pipeline:
                 for r in view.records
             ]
         supersedes_map, head_map, status_map = build_links_and_status(view.records)
+        bind_links(supersedes_map, head_map, status_map)
 
         # Bind provenance before Due/A1 can promote additional records. An
         # explicit empty iterable denotes native (non-R4) fallback scores.
@@ -485,6 +507,7 @@ class StenoV3Pipeline:
             supersedes_map=supersedes_map,
             status_map=status_map,
             include_record_ids=ext_ids,
+            external_scores=eff_ext_scores,
         )
         verbatim_items = build_verbatim_channel(
             view,
@@ -576,6 +599,7 @@ class StenoV3Pipeline:
             refill_vectors=refill_vectors,
         )
 
+    @with_p1_context
     def run_multi_query_view(
         self,
         view: AuthorizedView,
@@ -628,6 +652,7 @@ class StenoV3Pipeline:
 
         # >= 2 queries -> share L0 AuthorizedView + Five4 links/status once, run L1 per query, merge before L2
         supersedes_map, head_map, status_map = build_links_and_status(view.records)
+        bind_links(supersedes_map, head_map, status_map)
         num_sessions = len({r.session_id for r in view.records if r.session_id})
         rec_dicts: list[dict[str, Any]] | None = None
 
@@ -710,6 +735,7 @@ class StenoV3Pipeline:
                 supersedes_map=supersedes_map,
                 status_map=status_map,
                 include_record_ids=ext_ids_i,
+                external_scores=eff_ext_i,
             )
             v_i = build_verbatim_channel(
                 sub_view,
