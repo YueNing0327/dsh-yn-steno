@@ -9,7 +9,7 @@ from typing import Callable, Mapping, Sequence
 
 from ..l4_pack import annotate_relative_dates_with_hits, detect_status_updates
 from .contracts import DeliveredSpan, EvidenceItem, RenderReceipt, TOTAL_BUDGET
-from .p1_context import by_root, links, setting
+from .p1_context import by_root, calendar_bind_enabled, links, setting
 
 
 @dataclass(frozen=True)
@@ -82,13 +82,20 @@ def _dates(item: EvidenceItem, block: str, override: str | None):
         # The first speaker's body starts immediately after its generated header.
         start = block.index("] ") + 2
         body = block[start:]
+    # Keep the same reversible insertion position. A nested "tomorrow" is not +1.
+    day_after = set()
+    if calendar_bind_enabled():
+        from .due_time_index import _DAY_AFTER_TOMORROW
+
+        day_after = {m.end() for m in _DAY_AFTER_TOMORROW.finditer(body)}
     for match in _RELATIVE.finditer(body):
         if re.match(r"\s*[(（【\[]", body[match.end():]):
             continue
         phrase = match[0]
         try:
             if phrase.lower() in _EXTRA_OFFSETS:
-                day = stamp.date() + timedelta(days=_EXTRA_OFFSETS[phrase.lower()])
+                offset = 2 if match.end() in day_after else _EXTRA_OFFSETS[phrase.lower()]
+                day = stamp.date() + timedelta(days=offset)
                 note = f"({day.isoformat()} 周{'一二三四五六日'[day.weekday()]})"
             else:
                 # Restrict legacy parsing to this validated token, never a full utterance.

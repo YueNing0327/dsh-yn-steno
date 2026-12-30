@@ -10,11 +10,17 @@ _OPTIONS = (
     "UPDATE_BADGE", "UPDATE_BADGE_MAX", "CLOCK_GATE", "CLOCK_MAX_ACTIVE",
 )
 _request = ContextVar("steno_p1_request", default=None)
+_CALENDAR_BIND = "STENO_353_CALENDAR_BIND"
 
 
 def setting(name: str, default: str = "off") -> str:
     request = _request.get()
     return (request[0] if request is not None else os.environ).get(name, default)
+
+
+def calendar_bind_enabled() -> bool:
+    """Opt in explicitly; snapshot with the other read options for the entire request."""
+    return setting(_CALENDAR_BIND) == "1"
 
 
 def records():
@@ -44,6 +50,7 @@ def with_p1_context(method):
     def run(self, view, *args, **kwargs):
         options = {"STENO_351_" + key: os.environ["STENO_351_" + key]
                    for key in _OPTIONS if "STENO_351_" + key in os.environ}
+        options[_CALENDAR_BIND] = os.environ.get(_CALENDAR_BIND, "0")
         sources = {}
         if (options.get("STENO_351_UPDATE_BADGE") in ("explicit", "strict_lexical")
                 or options.get("STENO_351_INLINE_DATE") == "strict"):

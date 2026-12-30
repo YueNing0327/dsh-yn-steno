@@ -19,6 +19,7 @@ Security & Engineering Guarantees:
 from __future__ import annotations
 
 import array
+from collections import ChainMap
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -793,7 +794,16 @@ def _is_fix4_lex_graph_enabled() -> bool:
     STENO_35_RC2_ENABLED=1, or STENO_35_GA_ENABLED=1 (unless RC2 is explicitly disabled),
     defaults to True unless STENO_35_FIX4_LEX_GRAPH is explicitly overridden (e.g. '0').
     """
-    src = _resolve_steno_35_env()
+    # Dual recall overrides are scoped with ContextVar. The opt-in path avoids
+    # copying the entire process environment for each tokenization call. It
+    # never caches a result, and nested overrides still take priority.
+    overrides = _STENO_35_ENV_OVERRIDE.get()
+    if overrides is None:
+        src = os.environ
+    elif overrides.get("STENO_353_NARROW_ENV", os.environ.get("STENO_353_NARROW_ENV")) == "1":
+        src = ChainMap(overrides, os.environ)
+    else:
+        src = _resolve_steno_35_env()
     truthy = ("1", "true", "on", "yes")
     raw_opt = src.get("STENO_35_FIX4_LEX_GRAPH")
     if raw_opt is not None and str(raw_opt).strip() != "":

@@ -8,7 +8,7 @@ import re
 
 from . import due_time_index as due
 from .contracts import AuthorizedRecord
-from .p1_context import setting
+from .p1_context import calendar_bind_enabled, setting
 
 
 @dataclass(frozen=True)
@@ -64,8 +64,14 @@ _STOP_STATUS = {
 }
 
 
+def _without_date_words(text: str) -> str:
+    if calendar_bind_enabled():
+        text = due._DAY_AFTER_TOMORROW.sub("", text)
+    return _DATE_WORDS.sub("", text)
+
+
 def _topic(text: str) -> str:
-    text = due._ABS_DATE_RE.sub("", _DATE_WORDS.sub("", text))
+    text = due._ABS_DATE_RE.sub("", _without_date_words(text))
     text = _DELEGATE.sub("", text)
     return re.sub(r"[\W_]+|请|记得|一下|提醒你|提醒您|到时候", "", text.lower())
 
@@ -91,10 +97,11 @@ def _usable(text: str, stamp: datetime, now: datetime, target: date, minute: str
                 return False
         except ValueError:
             return False
-    if len(_TIME.findall(text)) > 1:
-        return False
     dates = set(due._resolve_dates_extended(text, stamp))
-    intraday = due._resolve_intraday_due(text, stamp)
+    binding = due._calendar_clock(text, stamp) if calendar_bind_enabled() else None
+    if len(_TIME.findall(text)) > 1 and not (binding and binding.same_clock):
+        return False
+    intraday = due._intraday(text, stamp, binding)
     implicit_day = not dates and intraday is not None
     if implicit_day:
         dates.add(intraday.date())
@@ -105,13 +112,21 @@ def _usable(text: str, stamp: datetime, now: datetime, target: date, minute: str
             return False
         if intraday < now:
             return False
+    elif binding:
+        # The source already binds its wall time to the target. Re-anchoring e.g.
+        # "next Wednesday" at the target's midnight would add another week.
+        if not intraday or intraday.date() != target or intraday < now:
+            return False
     elif _TIME.search(text):
         # Re-resolve wall time on the target day, not the statement day.
         midnight = datetime.combine(target, datetime.min.time(), tzinfo=stamp.tzinfo)
-        wall = due._resolve_intraday_due(_DATE_WORDS.sub("", text), midnight)
+        wall = due._resolve_intraday_due(_without_date_words(text), midnight)
         if not wall or wall.date() != target or wall < now:
             return False
-    for clause in re.split(r"[,，]", text):
+    # Only join the already validated neutral date/time fragments. Mixed
+    # days, multiple clocks and inactive sources still fail above.
+    scope = binding.clause if binding and binding.day == target else text
+    for clause in re.split(r"[,，]", scope):
         has_date = target in due._resolve_dates_extended(clause, stamp)
         if not has_date and not (implicit_day and _TIME.search(clause)):
             continue
@@ -165,7 +180,7 @@ class ClockGate:
             for sentence in due._SENT_SPLIT_RE.split(text):
                 if (due._CANCEL_CUE_RE.search(sentence) or due._RESCHEDULE_CUE_RE.search(sentence)
                         or _INACTIVE.search(sentence)):
-                    words = set(due._extract_content_tokens(_DATE_WORDS.sub("", sentence)))
+                    words = set(due._extract_content_tokens(_without_date_words(sentence)))
                     changes.append((stamp, words, set(due._resolve_dates_extended(sentence, stamp))))
         return tuple(changes)
 
@@ -228,6 +243,7 @@ class ClockGate:
                 return "unsupported"
         if not source or not 1 < source.year < 9998 or source > self.now or _inactive(text):
             return "invalid_source"
+        source = due._calendar_source(source, self.now, text)
         if not _usable(text, source, self.now, target, minute):
             return "weak"
         delegated = bool(_DELEGATE.search(text))
@@ -236,7 +252,7 @@ class ClockGate:
             return "focused"
         if self.mode == "incidental" and not (delegated or deadline or _BOOKED.search(text)):
             return "incidental"
-        activity = _DELEGATE.sub("", _DATE_WORDS.sub("", due._ABS_DATE_RE.sub("", text)))
+        activity = _DELEGATE.sub("", _without_date_words(due._ABS_DATE_RE.sub("", text)))
         words = set(due._extract_content_tokens(activity))
         for stamp, changed, dates in self.later_changes:
             if source < stamp and len(words & changed) >= (1 if target in dates else 2):

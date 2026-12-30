@@ -12,6 +12,7 @@ from typing import Any, Iterable, Mapping
 from .clockwork_gate import ClockGate
 from .contracts import AuthorizedRecord, AuthorizedView
 from .due_time_index import DueRowParser, DueTimeIndex, apply_due_time_boost
+from .p1_context import calendar_bind_enabled
 
 
 def due_enabled() -> bool:
@@ -102,6 +103,7 @@ class DueSnapshotCache:
 
     def prepare(self, raw_records: Iterable[Mapping[str, Any]], zone: tzinfo, daily_dir: str) -> None:
         """Warm pure row analysis only. No membership, time cutoff, or invalidation is decided here."""
+        bind_calendar = calendar_bind_enabled()
         for rec in raw_records:
             extra = rec.get("extra") or {}
             timestamp = None if extra.get("_path_date") else rec.get("timestamp")
@@ -119,11 +121,14 @@ class DueSnapshotCache:
                         "supersedes_ids": rec.get("supersedes_ids"),
                         "five4_target": extra.get("five4_target") or rec.get("five4_target"),
                         "five4_op": extra.get("five4_op") or rec.get("five4_op"),
-                    }
+                    },
+                    bind_calendar=bind_calendar,
                 )
 
     def get(self, view: AuthorizedView, now: datetime, daily_dir: str) -> DueTimeIndex:
+        bind_calendar = calendar_bind_enabled()
         key = (
+            bind_calendar,
             view.domain,
             view.auth_version,
             view.allowed_paths,
@@ -174,7 +179,7 @@ class DueSnapshotCache:
                     if (row := _row(rec, now, daily_dir, parent_turns)) is not None
                 ]
                 index = DueTimeIndex()
-                index.ingest_records(rows, parser=self._parser)
+                index.ingest_records(rows, parser=self._parser, bind_calendar=bind_calendar)
                 self._index = index
                 self._key = key
             return self._index

@@ -13,7 +13,7 @@ from .diagnostic_events import Stage, observed
 from dataclasses import replace
 from functools import lru_cache
 import re
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .contracts import (
     AuthorizedView,
@@ -59,6 +59,48 @@ def count_tokens(text: str) -> int:
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     other = len(text) - cjk
     return max(1, int(cjk * 1.5 + other / 3.5))
+
+
+# Only the following pre-tokenizer has been checked for this optimization.
+# A newline immediately before a non-space header bracket ends a regex piece:
+# punctuation can absorb CR/LF but not the next bracket, whitespace can run
+# up to the newline, and the optional letter prefix explicitly excludes LF.
+# BPE never crosses a piece boundary. Keep all preceding whitespace and LF
+# with the LEFT chunk, including punctuation + multiple trailing newlines.
+_CL100K_PATTERN = (
+    r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+|"
+    r" ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s"
+)
+_HEADER_BOUNDARY = re.compile(r"\n(?=\[|【)")
+
+
+def _new_draft_counter() -> Callable[[str], int]:
+    """Bounded memo of exact costs, scoped to one L3 pack. Never used for L4 commit."""
+    enc = _get_cl100k_encoder()
+    if getattr(enc, "name", None) != "cl100k_base" or getattr(enc, "_pat_str", None) != _CL100K_PATTERN:
+        return count_tokens
+
+    costs: dict[str, int] = {}
+    remaining_chars = 131_072
+
+    def cost(part: str) -> int:
+        nonlocal remaining_chars
+        value = costs.get(part)
+        if value is None:
+            value = count_tokens(part)
+            if len(costs) < 512 and len(part) <= remaining_chars:
+                costs[part] = value
+                remaining_chars -= len(part)
+        return value
+
+    def measure(text: str) -> int:
+        total = start = 0
+        for match in _HEADER_BOUNDARY.finditer(text):
+            total += cost(text[start:match.end()])
+            start = match.end()
+        return total + cost(text[start:])
+
+    return measure
 
 
 def strip_inline_dates(text: str) -> str:
@@ -317,6 +359,7 @@ def dry_run_tokens(
     p3_recent: Sequence[EvidenceItem],
     text_overrides: Mapping[str, str],
     include_contract: bool = True,
+    _draft_counter: Callable[[str], int] | None = None,
 ) -> int:
     text, _ = render_draft(
         p1_primary=p1_primary,
@@ -330,7 +373,7 @@ def dry_run_tokens(
         text_overrides=text_overrides,
         include_contract=include_contract,
     )
-    return count_tokens(text)
+    return count_tokens(text) if _draft_counter is None else _draft_counter(text)
 
 
 _POLAR_VERIFY_Q_RE = re.compile(

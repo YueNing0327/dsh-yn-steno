@@ -48,6 +48,7 @@ from .l4_renderer import (
     _POLAR_VERIFY_Q_RE,
     _detect_self_contradictions,
     _format_item_block,
+    _new_draft_counter,
     count_tokens,
     dry_run_tokens,
     render_draft,
@@ -608,6 +609,7 @@ def _arbitrate_and_pack_once(
     # Refill can retry the very same rejected draft. Cache only plain primary drafts
     # within this request; adj retains every primary, so object identities stay valid.
     primary_costs: dict[tuple[int, ...], int] = {}
+    draft_counter = _new_draft_counter() if os.getenv("STENO_353_DRAFT_BPE") == "1" else None
 
     def measure() -> int:
         nonlocal dry_runs
@@ -630,6 +632,7 @@ def _arbitrate_and_pack_once(
             p3_recent=p3_recent,
             text_overrides=text_overrides,
             include_contract=include_contract,
+            _draft_counter=draft_counter,
         )
 
         if key is not None:
@@ -747,6 +750,7 @@ def _arbitrate_and_pack_once(
                 p1_primary=p1_primary, p1_anchored=(), p2_verbatim=(), p2_date_clues=(),
                 p2_events=(), p2_broad=(), p3_neighbors=(), p3_recent=(),
                 text_overrides=trial, include_contract=include_contract,
+                _draft_counter=draft_counter,
             )
             if exact <= limit:
                 saved_by_compression += measure() - exact + max(0, count_tokens(item.text) - count_tokens(current))

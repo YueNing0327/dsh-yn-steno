@@ -318,6 +318,7 @@ class StenoV3Pipeline:
         r4_ids: Iterable[str],
         refill_vectors: Mapping[str, Sequence[float]] | None,
         vec_scores_map: Mapping[str, float] | None = None,
+        request_bm25: tuple[AuthorizedView, Sequence[float]] | None = None,
     ) -> RenderReceipt:
         """Share one native arbitration and commit for both single and fused queries."""
         enabled = os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"}
@@ -430,6 +431,7 @@ class StenoV3Pipeline:
             vec_scores=vec_scores_map or {},
             native_r4=external_rank_scores,
             refill_vectors=refill_vectors,
+            _request_bm25=request_bm25,
         )
         if downstream_v2:
             postpacked = apply_s1_v2_post_refill(view, postpacked, adj)
@@ -450,6 +452,9 @@ class StenoV3Pipeline:
 
         # Shared single-pass lexical + dense + Five4 Links/Status analysis over L0 AuthorizedView
         bm25_scores = _bm25f_scores(view.query, view.records)
+        # Reuse only within this single query. A replacement view (e.g. Due
+        # annotations) or a fused query still goes through RC1's normal scorer.
+        request_bm25 = (view, bm25_scores) if os.getenv("STENO_353_REUSE_BM25") == "1" else None
         if precomputed_vec_scores is not None:
             vec_scores = [float(precomputed_vec_scores.get(r.record_id, 0.0)) for r in view.records]
         else:
@@ -554,6 +559,7 @@ class StenoV3Pipeline:
             r4_ids=r4_ids,
             refill_vectors=refill_vectors,
             vec_scores_map=vec_scores_map,
+            request_bm25=request_bm25,
         )
 
     def run(
