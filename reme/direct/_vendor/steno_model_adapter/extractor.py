@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable, Mapping
 import contextvars
 from dataclasses import dataclass, field
@@ -609,8 +610,12 @@ class FiveFieldModelExtractor:
         resolution = self.resolve(session_id=order_session_id)
         self._verify_runtime_binding(resolution, order_session_id=order_session_id)
 
-        # Step 2: Build strict minimal messages (ONLY verbatim user turn + prior long-term candidates).
-        messages, prior_items = build_extraction_messages(order)
+        # Step 2: Build strict minimal messages (ONLY verbatim user turn(s) + prior long-term candidates).
+        live = self.purpose == ExtractionPurpose.AUTO_MEMORY
+        raw_batch = order.get("batch_turns") if isinstance(order, dict) else None
+        batch_size = len(raw_batch) if isinstance(raw_batch, list) and len(raw_batch) > 1 else 0
+        messages, prior_items = build_extraction_messages(order, live=live)
+        live_history = json.loads(messages[1]["content"])["history"] if live else None
 
         # Step 3: Materialize model callable cleanly (lazy init only after policy passed).
         cleanup_fn: Callable[[], Any] | None = None
@@ -665,7 +670,12 @@ class FiveFieldModelExtractor:
                 self._verify_runtime_binding(resolution, order_session_id=order_session_id)
 
                 try:
-                    actions = parse_five_field_response(raw_text, prior_items)
+                    actions = parse_five_field_response(
+                        raw_text,
+                        prior_items,
+                        live_history=live_history,
+                        batch_size=batch_size,
+                    )
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     return ExtractionResult(
                         actions=actions,
@@ -684,6 +694,8 @@ class FiveFieldModelExtractor:
                             messages,
                             bad_assistant_text=raw_text,
                             validation_error=last_validation_error,
+                            live=live,
+                            batch_size=batch_size,
                         )
                         continue
                     raise ModelOutputError(

@@ -295,7 +295,7 @@ function parseRows(raw, env, runtime, state, isolate) {
       sharedReadSpaces: [...sharedReadSpaces],
       evidenceDir: base.evidenceDir ? path(join(base.evidenceDir, id)) : '',
       autoMemoryEnabled: bool('autoMemoryEnabled', !legacy || managed),
-      autoMemoryInterval: integer('autoMemoryInterval', 5, 1, 1000),
+      autoMemoryInterval: integer('autoMemoryInterval', 4, 1, 1000),
       autoMemoryRetryMs: integer('autoMemoryRetryMs', 1000, 1000, 60000),
       autoDreamEnabled: bool('autoDreamEnabled', false),
       dreamCron: parseCron(option('dreamCron', '0 23 * * *')),

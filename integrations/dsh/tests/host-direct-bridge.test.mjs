@@ -547,3 +547,135 @@ test(
     );
   },
 );
+
+test(
+  'real managed_backend.py + default 4-turn interval merges 4 turns into 1 host LLM call with non-lowest thinking tier',
+  { skip: !existsSync(DEFAULT_STENO_PYTHON) && 'Steno Python runtime not found' },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'steno-4turn-merged-e2e-'));
+    const ctx = createMiniCtx();
+    const models = await localModels();
+    const route = { provider: 'deepseek-account', model: 'fixture-batch-model' };
+    const sessionEvents = [];
+    const session = {
+      id: randomUUID(),
+      seq: 0,
+      header: { cwd: root },
+      requestHeader: () => ({ config: route }),
+      requestContext: () => route,
+      snapshotEvents: (fromSeq = 0) => sessionEvents.filter((event) => event.seq >= (fromSeq ?? 0)),
+    };
+    const seen = [];
+
+    ctx.provide('deepseekAccount', {
+      getState: async () => ({ status: 'credential-stored', links: { usageUrl: 'https://issuer.invalid/usage' } }),
+      getDeviceIdentity: async () => ({ userId: 'merged-4turn-user' }),
+    });
+    ctx.provide('sessions', { list: () => [session], get: (id) => (id === session.id ? session : undefined) });
+    ctx.provide('llm', {
+      listProviders: () => [{ id: 'deepseek-account', name: 'DeepSeek Account' }],
+      prepareCall: async (config, _signal, select) => ({
+        config: {
+          ...config,
+          ...(select ? select({}, { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }] } }) : {}),
+        },
+        async *stream(options) {
+          const userMsg = options.messages.find((m) => m.role === 'user');
+          const orderPayload = JSON.parse(userMsg.content.map((b) => b.text).join(''));
+          seen.push({
+            provider: options.provider,
+            model: options.model,
+            reasoningEffort: options.reasoningEffort,
+            turns: orderPayload.turns,
+          });
+          const reply = [
+            [],
+            [{ item: '代码规范', text: '新脚本统一采用 UTF-8 无 BOM 编码。', target: [null], op: ['new'], src: [['u']] }],
+            [],
+            [{ item: '巡检时间', text: '每周五下午五点执行例行巡检。', target: [null], op: ['new'], src: [['u']] }],
+          ];
+          yield { type: 'text-delta', index: 0, text: JSON.stringify(reply) };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      }),
+    });
+
+    const env = isolatedEnvironment(root, resolve(DEFAULT_STENO_PYTHON), models.base);
+    for (const key of Object.keys(env)) {
+      if (/^(LLM_|OPENAI_)/.test(key)) delete env[key];
+    }
+    const deps = { ctx, env, rootDir: env.STENO_WORKSPACE_DIR, homeDir: env.HOME };
+
+    let space;
+    t.after(async () => {
+      try {
+        await space?.writer?.dispose();
+        if (space?.backend) await space.backend.dispose();
+      } finally {
+        await models.close();
+        rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+      }
+    });
+
+    [space] = await planSpaces({}, env, deps);
+    assert.equal(space.autoMemoryInterval, 4);
+
+    const repoSpawn = (exe, args, options) => {
+      const scriptIdx = args.findIndex((a) => a.endsWith('managed_backend.py'));
+      if (scriptIdx >= 0) {
+        const scriptPath = args[scriptIdx];
+        const settingsArg = args[scriptIdx + 1];
+        const bootstrapCode =
+          `import runpy, sys; sys.path.insert(0, ${JSON.stringify(REPO_ROOT)}); ` +
+          `sys.argv = [${JSON.stringify(scriptPath)}, ${JSON.stringify(settingsArg)}]; ` +
+          `runpy.run_path(${JSON.stringify(scriptPath)}, run_name="__main__")`;
+        return spawn(exe, ['-I', '-B', '-X', 'utf8', '-c', bootstrapCode], options);
+      }
+      return spawn(exe, args, options);
+    };
+
+    space.backend = await startBackend(space, { ...deps, spawnImpl: repoSpawn });
+    space.client = new StenoClient(space);
+    space.check = async () => true;
+    space.writer = createAutoMemory(space, { env, logger: { info() {}, warn() {}, error() {} } });
+    await space.backend.hostModel.ready;
+
+    const utterances = [
+      '先帮我看看这段日志。',
+      '新脚本统一采用 UTF-8 无 BOM 编码。',
+      '好的明白。',
+      '每周五下午五点执行例行巡检。',
+    ];
+    const baseTime = Math.floor(Date.now() / 1000) * 1000 - 60000;
+    const capture = (type, data, time) => {
+      const eventSeq = session.seq + 1;
+      session.seq = eventSeq;
+      const event = { type, data, seq: eventSeq, time };
+      sessionEvents.push(event);
+      return space.writer.capture(session, event);
+    };
+    for (let i = 0; i < utterances.length; i++) {
+      const turnTime = baseTime + i * 5000;
+      capture('turn/start', { turn: i + 1 }, turnTime);
+      capture('user/message', { source: { kind: 'user' }, content: utterances[i] }, turnTime + 1000);
+      capture('assistant/message', { message: { source: route, content: '收到。' } }, turnTime + 2000);
+      await setImmediate();
+      const res = await capture('turn/end', { turn: i + 1, reason: { kind: 'completed' } }, turnTime + 3000);
+      assert.equal(res.ok, true, JSON.stringify({ turn: i + 1, res }));
+      if (i < 3) {
+        assert.equal(seen.length, 0, `turn ${i + 1} must stay buffered before 4-turn delivery`);
+      }
+    }
+
+    // All 4 turns MUST be delivered and merged into EXACTLY ONE host LLM call!
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].provider, route.provider);
+    assert.equal(seen[0].model, route.model);
+    assert.equal(seen[0].reasoningEffort, 'medium');
+    assert.equal(seen[0].turns.length, 4);
+
+    const directDir = join(space.dataDir, 'memory', 'digest', 'direct');
+    const mdFiles = readdirSync(directDir, { recursive: true }).filter((f) => String(f).endsWith('.md'));
+    assert.equal(mdFiles.length, 2);
+  },
+);

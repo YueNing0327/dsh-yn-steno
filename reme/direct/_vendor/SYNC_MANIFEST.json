@@ -37,10 +37,10 @@
       "sha256": "61ea8fc8af9bacd0121068b7e45ac70cc5da165ceef8b3c25a54eea569c9189c"
     },
     "steno_model_adapter/extractor.py": {
-      "bytes": 35166,
+      "bytes": 35778,
       "file": "extractor.py",
       "package": "steno_model_adapter",
-      "sha256": "cbf9cd8f0deed381902a14a3140b2f2cf3f1d1f526c7cb91b95b859dd7cacc14"
+      "sha256": "01a409b652784f4cdb7f2231eb272c7b972235c58fc2c7ea0e511f7084826c46"
     },
     "steno_model_adapter/integration.py": {
       "bytes": 8114,
@@ -49,10 +49,10 @@
       "sha256": "52553c92efbb6b32c12d1bac4c737e85b2d53019fb00c54d0f3337b123218e6c"
     },
     "steno_model_adapter/prompt.py": {
-      "bytes": 12476,
+      "bytes": 21440,
       "file": "prompt.py",
       "package": "steno_model_adapter",
-      "sha256": "01597801c22dc7265dfd95cd1377c566e1e016a02375d2d41b6f82f7d13d00a0"
+      "sha256": "53fdf269ae79896039f99585cb9c94070bfbbed696aa48ee075d06120bc4206a"
     },
     "steno_model_adapter/resolver.py": {
       "bytes": 29038,

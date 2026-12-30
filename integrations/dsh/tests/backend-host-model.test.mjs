@@ -13,7 +13,7 @@ function exchange(stream) {
         return {
           config: {
             ...config,
-            ...select({}, { reasoning: { efforts: [{ id: "off" }] } }),
+            ...select({}, { reasoning: { efforts: [{ id: "off" }, { id: "low" }, { id: "medium" }, { id: "high" }] } }),
           },
           stream(options) {
             calls.push(options);
@@ -85,7 +85,7 @@ test("host protocol converts auto-memory tools without forwarding route override
   assert.equal(calls[0].signal, input.signal);
   assert.equal(calls[0].provider, "deepseek-account");
   assert.equal(calls[0].model, input.model);
-  assert.equal(calls[0].reasoningEffort, "off");
+  assert.equal(calls[0].reasoningEffort, "medium");
   assert.equal(calls[0].sessionId, undefined);
   assert.equal(calls[0].headers, undefined);
   assert.equal(calls[0].tools[0].name, "daily_write");

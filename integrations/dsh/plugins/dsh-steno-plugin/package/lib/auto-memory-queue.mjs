@@ -255,7 +255,12 @@ export function openMemoryQueue(space, { inspectOnly = false } = {}) {
     return true;
   }
 
-  function flush() {
+  function flush(sessionId) {
+    if (sessionId !== undefined) {
+      const id = partials.get(sessionId);
+      if (id) seal(id);
+      return;
+    }
     for (const id of partials.values()) seal(id);
   }
 

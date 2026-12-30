@@ -459,6 +459,7 @@ export async function startBackend(space, {
     STENO_351_TAIL_MMR_LAMBDA: env.STENO_351_TAIL_MMR_LAMBDA ?? '0.50',
     STENO_351_ASSISTANT_GUARD: env.STENO_351_ASSISTANT_GUARD ?? 'residual',
     STENO_353_LAST1_UNSIGNED_FIX: env.STENO_353_LAST1_UNSIGNED_FIX ?? '1',
+    STENO_LIVE_BATCH_SIZE: env.STENO_LIVE_BATCH_SIZE ?? '4',
     HF_HOME: shared.STENO_MODEL_CACHE_DIR, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
     NO_PROXY: [env.NO_PROXY, 'localhost,127.0.0.1,::1'].filter(Boolean).join(','),
   };

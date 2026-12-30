@@ -484,9 +484,9 @@ class TestWindowsDirectAtomicWrite(unittest.TestCase):
             "steno_direct/reextract.py": "cbda96b146688712ec1f81f348d4e4aefd151d902ec157693f6405ad10ff02ca",
             "steno_model_adapter/__init__.py": "dcb1ed0120708028519ce14c5b757ffbbca6f1f20da951290497ef2edf34534d",
             "steno_model_adapter/errors.py": "61ea8fc8af9bacd0121068b7e45ac70cc5da165ceef8b3c25a54eea569c9189c",
-            "steno_model_adapter/extractor.py": "cbf9cd8f0deed381902a14a3140b2f2cf3f1d1f526c7cb91b95b859dd7cacc14",
+            "steno_model_adapter/extractor.py": "01a409b652784f4cdb7f2231eb272c7b972235c58fc2c7ea0e511f7084826c46",
             "steno_model_adapter/integration.py": "52553c92efbb6b32c12d1bac4c737e85b2d53019fb00c54d0f3337b123218e6c",
-            "steno_model_adapter/prompt.py": "01597801c22dc7265dfd95cd1377c566e1e016a02375d2d41b6f82f7d13d00a0",
+            "steno_model_adapter/prompt.py": "53fdf269ae79896039f99585cb9c94070bfbbed696aa48ee075d06120bc4206a",
             "steno_model_adapter/resolver.py": "b8d0a26f0b04ef27754680f6376b98f9ad1ddcd4d020ee0d1620aea581f58488",
         }
         for rel_path, expected_sha in expected_unchanged_hashes.items():

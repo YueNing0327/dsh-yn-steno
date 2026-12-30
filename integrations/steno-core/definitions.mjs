@@ -69,6 +69,7 @@ export function getToolDefinitions({
   });
   add('load', '按路径读取笔记原文，只作证据。Read source text by relative path; evidence only.', { path }, ['path']);
   if (enableWriteTools) add('write', [
+    '在有写入权限的主会话中主动保存长期偏好、经验教训、明确决定和项目事实；先查重，临时或重复信息不写，遵守用户隐私和不记忆要求。',
     '仅新增，不覆盖。主动记事用 title + summary，或指定 path + name + description + content。不要写凭证。更正写新文件，metadata.supersedes_ids 列旧 ID，可用 five4_op、five4_item、five4_target。',
     'Create only (/write_create_only). Use title + summary OR path (.md) + name + description + content. Use digest/ or daily/ for search. No credentials. Link corrections via metadata.supersedes_ids; never overwrite.',
   ].join(' '), {

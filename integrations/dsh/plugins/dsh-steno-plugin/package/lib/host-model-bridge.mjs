@@ -44,16 +44,20 @@ export function createHostModel(ctx, space) {
   let identity;
   let lastSession;
   const removers = [];
+  const captured = new WeakMap();
+  const closing = new Map();
 
   function invalidate() {
     const old = lifetime;
     lifetime = new AbortController();
     identity = lastSession = undefined;
+    closing.clear();
     old.abort();
   }
 
   function dispose() {
     lifetime.abort();
+    closing.clear();
     for (const remove of removers.splice(0)) remove();
   }
 
@@ -108,8 +112,34 @@ export function createHostModel(ctx, space) {
         if (config?.provider !== provider || config.model !== model) return denied;
       }
       lastSession = session;
-      return binding(session, model);
+      const key = binding(session, model);
+      captured.set(session, { key, model, epoch: lifetime });
+      return key;
     } catch { return denied; }
+  }
+
+  // A session may be removed by the host before its final asynchronous flush.
+  // Only a previously captured live object gets a bounded close capability;
+  // never authorize a reconstructed session, a changed account or a replacement.
+  function retainForFlush(session) {
+    const mark = captured.get(session);
+    if (!identity || !mark || lifetime.signal.aborted || mark.epoch !== lifetime ||
+        mark.key !== binding(session, mark.model)) return;
+    const id = `dsh-${digest(session.id).slice(0, 24)}`;
+    const permit = closing.get(id) ?? { session, key: mark.key, model: mark.model, refs: 0 };
+    if (permit.session !== session || permit.key !== mark.key || permit.model !== mark.model) return;
+    permit.refs++;
+    closing.set(id, permit);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      clearTimeout(timer);
+      if (--permit.refs === 0 && closing.get(id) === permit) closing.delete(id);
+    };
+    const timer = setTimeout(release, Math.min(space.requestTimeoutMs ?? 90000, 90000));
+    timer.unref?.();
+    return release;
   }
 
   async function deliver(expected, payload, signal, send) {
@@ -119,12 +149,21 @@ export function createHostModel(ctx, space) {
     let resume;
     try {
       if (!await refresh() || guard.aborted) return unavailable;
-      const session = ctx.sessions.list().find(item => 'dsh-' + digest(item.id).slice(0, 24) === payload.session_id);
-      const model = session && route(session);
+      const liveSession = ctx.sessions.list().find(item => 'dsh-' + digest(item.id).slice(0, 24) === payload.session_id);
+      const session = liveSession ?? closing.get(payload.session_id)?.session;
+      const resolveModel = () => {
+        if (!session) return undefined;
+        const active = ctx.sessions.get(session.id);
+        if (active === session) return route(session);
+        const permit = closing.get(payload.session_id);
+        if (active == null && permit?.session === session && permit.key === expected) return permit.model;
+        return undefined;
+      };
+      const model = resolveModel();
       const authorized = () => !guard.aborted && model && identity && eligible(ctx.get('llm')) &&
-        ctx.sessions.get(session.id) === session && route(session) === model && binding(session, model) === expected;
+        resolveModel() === model && binding(session, model) === expected;
       if (!authorized()) return unavailable;
-      lastSession = session;
+      if (ctx.sessions.get(session.id) === session) lastSession = session;
       const reply = completion => send({ request_id: payload.request_id, stenoResume: resume, completion });
       let response = await send(payload);
       // Each continuation is a one-use capability for this worker's waiting
@@ -153,7 +192,7 @@ export function createHostModel(ctx, space) {
   }
 
   return {
-    ready: refresh(), begin, finish, deliver, dispose,
+    ready: refresh(), begin, finish, retainForFlush, deliver, dispose,
     get configured() {
       try {
         return Boolean(identity && lastSession && ctx.sessions.get(lastSession.id) === lastSession &&

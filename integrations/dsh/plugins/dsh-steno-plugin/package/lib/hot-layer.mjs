@@ -15,6 +15,7 @@ import { DEFAULT_HOT_MAX_TOKENS, DEFAULT_HOT_ORDER } from './config.mjs';
 
 export const HOT_SECTION_NAME = 'steno-hot-layer';
 export const HOT_LAYER_VERSION = '3.5.3';
+export const DEFAULT_HOT_MAX_ITEMS = 40;
 
 let tokenizerName = 'builtin-heuristic-v1';
 let tokenizerFn = heuristicCountTokens;
@@ -130,7 +131,7 @@ function buildFrame({ rules, persona, public: facts }) {
   ].join('\n');
 }
 
-export function packHotLayer(directory, { maxTokens = DEFAULT_HOT_MAX_TOKENS } = {}) {
+export function packHotLayer(directory, { maxTokens = DEFAULT_HOT_MAX_TOKENS, maxItems = DEFAULT_HOT_MAX_ITEMS } = {}) {
   const rows = ['rules', 'persona', 'public'].flatMap(pool => readPool(directory, pool));
   rows.sort((a, b) => a.priority - b.priority || (a.id > b.id) - (a.id < b.id));
   const sections = { rules: [], persona: [], public: [] };
@@ -143,7 +144,7 @@ export function packHotLayer(directory, { maxTokens = DEFAULT_HOT_MAX_TOKENS } =
     sections[row.pool].push(formatLine(row));
     const candidate = buildFrame(sections);
     const candidateTokens = countTokens(candidate);
-    if (candidateTokens > maxTokens) {
+    if ((Number.isFinite(maxItems) && included.length >= maxItems) || candidateTokens > maxTokens) {
       sections[row.pool].pop();
       skipped.push({
         id: row.id,

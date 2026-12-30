@@ -1,4 +1,5 @@
 import core from './core.mjs';
+import { createWriteReview } from './write-review.mjs';
 
 export const TOOL_STENO_SEARCH = 'steno_search';
 export const TOOL_STENO_FIND = 'steno_find';
@@ -70,6 +71,8 @@ export function registerStenoTools(ctx, {
 }) {
   const getConfig = typeof configSource === 'function' ? configSource : () => configSource;
   const disposers = [];
+  const review = registry && ctx.on ? createWriteReview(ctx, registry) : null;
+  if (review) disposers.push(review.dispose);
   const dispose = () => {
     for (const release of disposers.splice(0).reverse()) {
       try { release(); } catch { /* Continue releasing the remaining host registrations. */ }
@@ -94,6 +97,9 @@ export function registerStenoTools(ctx, {
       const space = await registry.forTool(session, owner, readSpace, name, signal);
       const result = await core.executeTool(name, input, { config: space, client: space.client, signal, legacy });
       if (registry.get(space.id) !== space || registry.route(session) !== owner) throw new Error('Space binding changed');
+      if (space === owner && !result.isError && (name === TOOL_STENO_WRITE || name === 'reme_write')) {
+        review?.observe(session, space, input, result.value);
+      }
       return result;
     } catch (error) {
       return core.failureResult(error);

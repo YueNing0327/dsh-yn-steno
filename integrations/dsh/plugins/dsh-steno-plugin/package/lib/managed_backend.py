@@ -17,6 +17,8 @@ import httpx
 import uvicorn
 from fastapi import HTTPException
 
+os.environ.setdefault("STENO_LIVE_BATCH_SIZE", "4")
+
 from reme.config import resolve_app_config
 from reme.core.application import Application
 from reme.schema import Request

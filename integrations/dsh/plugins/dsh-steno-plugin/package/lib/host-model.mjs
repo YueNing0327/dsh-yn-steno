@@ -93,6 +93,28 @@ function completion(assembler, names, alias) {
   };
 }
 
+const LOWEST_EFFORTS = new Set(['off', 'none', 'disabled', 'minimal', 'low']);
+
+// Do not pin background extraction to the lowest/off reasoning tier.
+// Keep an already-selected non-lowest tier; otherwise prefer 'medium' or the
+// first available thinking tier above efforts[0].
+export function selectReasoningControls(controls, info) {
+  const efforts = info?.reasoning?.efforts;
+  if (!Array.isArray(efforts) || efforts.length <= 1) return controls;
+  const ids = efforts.map(item => item?.id).filter(id => typeof id === 'string' && id);
+  if (ids.length <= 1) return controls;
+  const lowest = ids[0];
+  const current = controls?.reasoningEffort;
+  if (typeof current === 'string' && current && current !== lowest && ids.includes(current)) {
+    return controls;
+  }
+  const preferred =
+    ids.find(id => id === 'medium') ??
+    ids.find((id, idx) => idx > 0 && !LOWEST_EFFORTS.has(id.toLowerCase())) ??
+    ids[1];
+  return preferred === undefined ? controls : { ...controls, reasoningEffort: preferred };
+}
+
 // Caller supplies an account-bound signal and the exact model captured on the
 // original turn. Never treat a worker's model alias or options as a host route.
 export async function callHostModel({ llm, model, body, signal }) {
@@ -102,10 +124,7 @@ export async function callHostModel({ llm, model, body, signal }) {
     const protocol = await hostProtocol();
     const { messages, tools, names } = request(body, model, protocol);
     signal.throwIfAborted();
-    const call = await llm.prepareCall({ provider, model }, signal, (controls, info) => {
-      const effort = info.reasoning?.efforts?.[0]?.id;
-      return effort === undefined ? controls : { ...controls, reasoningEffort: effort };
-    });
+    const call = await llm.prepareCall({ provider, model }, signal, selectReasoningControls);
     signal.throwIfAborted();
     required(call.config.provider === provider && call.config.model === model);
     // Do not pass sessionId: DSH can otherwise attach actual session logs,

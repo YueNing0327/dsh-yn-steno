@@ -11,7 +11,7 @@ test("resolves the established ReMe host and port environment", () => {
     { REME_HOST: "memory.local", REME_PORT: "2444" },
   );
   assert.equal(config.endpoint, "http://memory.local:2444");
-  assert.equal(config.autoMemoryInterval, 5);
+  assert.equal(config.autoMemoryInterval, 4);
   assert.equal(config.dreamCron, "0 23 * * *");
 });
 
@@ -23,7 +23,7 @@ test("exports a Cordis schema that rejects invalid configuration", async () => {
 
   const valid = await Config["~standard"].validate({ language: "zh" });
   assert.equal(valid.issues, undefined);
-  assert.equal(valid.value.autoMemoryInterval.get(), 5);
+  assert.equal(valid.value.autoMemoryInterval.get(), 4);
   assert.equal(valid.value.shutdownTimeoutMs.get(), 5000);
   assert.equal(resolveConfig(valid.value).language, "zh");
 
