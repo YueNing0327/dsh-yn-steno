@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 import math
 from threading import Lock
+from types import MappingProxyType
 from typing import Any, Sequence
 
 from ._recall_temporal import (
@@ -22,8 +23,11 @@ from ._recall_temporal import (
 from ._recall_utils import (
     _HAS_NUMPY,
     _extract_head_tokens,
+    _extract_head_tokens_cached,
     _extract_query_entities,
     _extract_turn_entities,
+    _extract_turn_entities_items,
+    _extract_turn_entities_with_keys,
     _parse_utc_date,
     _py_dot,
     _py_mean_vec,
@@ -33,10 +37,65 @@ from ._recall_utils import (
     _safe_str,
     _sanitize_vec_1d,
     _sanitize_vec_2d,
+    _tokenize_lexical_cached,
     _vec_dim,
     np,
     tokenize_lexical,
 )
+
+_ORIG_TOKENIZE_LEXICAL = tokenize_lexical
+_ORIG_EXTRACT_HEAD_TOKENS = _extract_head_tokens
+
+
+@lru_cache(maxsize=65536)
+def _bm25f_turn_stats_cached(
+    user: str,
+    a_raw: str,
+    d: str,
+    asst_char_cap: int,
+    use_dual_asst: bool,
+    use_cjk_stop: bool,
+) -> tuple[
+    str,
+    float,
+    float,
+    float,
+    Mapping[str, int],
+    Mapping[str, int],
+    Mapping[str, int],
+    tuple[str, ...],
+]:
+    u_toks = _tokenize_lexical_cached(user, use_cjk_stop)
+    h_toks = _extract_head_tokens_cached(user, a_raw[:800], d, use_cjk_stop)
+    if use_dual_asst and len(a_raw) > asst_char_cap + 100:
+        assistant = a_raw[:asst_char_cap] + "\n" + a_raw[-600:]
+    else:
+        assistant = a_raw[:asst_char_cap]
+    a_toks = _tokenize_lexical_cached(assistant, use_cjk_stop)
+    cu = Counter(u_toks)
+    ch = Counter(h_toks)
+    ca = Counter(a_toks)
+    terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
+    return (
+        assistant,
+        float(len(u_toks)),
+        float(len(h_toks)),
+        float(len(a_toks)),
+        MappingProxyType(cu),
+        MappingProxyType(ch),
+        MappingProxyType(ca),
+        terms,
+    )
+
+
+@lru_cache(maxsize=65536)
+def _session_turn_tf_cached(user: str, asst300: str, use_cjk_stop: bool) -> tuple[int, Mapping[str, int]]:
+    u_toks = _tokenize_lexical_cached(user, use_cjk_stop)
+    a_toks = _tokenize_lexical_cached(asst300, use_cjk_stop)
+    tf = Counter(u_toks)
+    if a_toks:
+        tf.update(a_toks)
+    return len(u_toks) + len(a_toks), MappingProxyType(tf)
 
 # ---------------------------------------------------------------------------
 # Track 1: Role-Aware Fielded BM25F (Built strictly on visible turns)
@@ -45,6 +104,74 @@ from ._recall_utils import (
 # ---------------------------------------------------------------------------
 # Track 1: Fielded BM25F (Dual-Mode NumPy / Pure Python)
 # ---------------------------------------------------------------------------
+
+
+_MISSING_POSTING = object()
+
+
+class _LazyFieldedPostings(Mapping):
+    """Thread-safe, on-demand per-term BM25F posting map (exact parity, zero unused-term build cost)."""
+
+    __slots__ = ("_owner", "_cache", "_lock")
+
+    def __init__(self, owner: "FieldedBM25FClean") -> None:
+        self._owner = owner
+        self._cache: dict[str, tuple[Any, Any]] = {}
+        self._lock = Lock()
+
+    def __len__(self) -> int:
+        return len(self._owner.idfs)
+
+    def __bool__(self) -> bool:
+        return bool(self._owner.idfs)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._owner.idfs
+
+    def __iter__(self):
+        return iter(self._owner.idfs)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key not in self._owner.idfs:
+            return default
+        entry = self._cache.get(key)
+        if entry is not None:
+            return entry
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is not None:
+                return entry
+            owner = self._owner
+            idf = owner.idfs[key]
+            k1 = owner.k1
+            k1_p1 = k1 + 1.0
+            w_u, w_h, w_a = owner._w_user, owner._w_head, owner._w_asst
+            norm_u, norm_h, norm_a = owner._norm_u, owner._norm_h, owner._norm_a
+            idxs: list[int] = []
+            vals: list[float] = []
+            for idx, (cu, ch, ca) in enumerate(owner._doc_tfs):
+                ptf = 0.0
+                if key in cu:
+                    ptf += w_u * (cu[key] / norm_u[idx])
+                if key in ch:
+                    ptf += w_h * (ch[key] / norm_h[idx])
+                if key in ca:
+                    ptf += w_a * (ca[key] / norm_a[idx])
+                if ptf > 0.0:
+                    idxs.append(idx)
+                    vals.append(idf * (ptf * k1_p1) / (ptf + k1))
+            if _HAS_NUMPY:
+                entry = (np.asarray(idxs, dtype=np.int32), np.asarray(vals, dtype=np.float64))
+            else:
+                entry = (tuple(idxs), tuple(vals))
+            self._cache[key] = entry
+            return entry
+
+    def __getitem__(self, key: str) -> tuple[Any, Any]:
+        res = self.get(key, _MISSING_POSTING)
+        if res is _MISSING_POSTING:
+            raise KeyError(key)
+        return res
 
 
 class FieldedBM25FClean:
@@ -76,30 +203,48 @@ class FieldedBM25FClean:
         from ._p0b1_tracks import is_fix4_lex_graph_enabled
 
         use_dual_asst = is_fix4_lex_graph_enabled()
-        for idx, t in enumerate(turns):
-            user = _safe_str(t.get("user"))
-            u_toks = tokenize_lexical(user)
-            h_toks = _extract_head_tokens(t)
-            a_raw = _safe_str(t.get("assistant"))
-            if use_dual_asst and len(a_raw) > asst_char_cap + 100:
-                assistant = a_raw[:asst_char_cap] + "\n" + a_raw[-600:]
-            else:
-                assistant = a_raw[:asst_char_cap]
-            a_toks = tokenize_lexical(assistant)
-            flat_fields.append((user, assistant))
+        use_fast_cache = (tokenize_lexical is _ORIG_TOKENIZE_LEXICAL) and (
+            _extract_head_tokens is _ORIG_EXTRACT_HEAD_TOKENS
+        )
+        if use_fast_cache:
+            for idx, t in enumerate(turns):
+                user = _safe_str(t.get("user"))
+                a_raw = _safe_str(t.get("assistant"))
+                d = _safe_str(t.get("date") or _safe_str(t.get("time"))[:10])
+                assistant, lu, lh, la, cu, ch, ca, terms = _bm25f_turn_stats_cached(
+                    user, a_raw, d, asst_char_cap, use_dual_asst, use_dual_asst
+                )
+                flat_fields.append((user, assistant))
+                len_u[idx] = lu
+                len_h[idx] = lh
+                len_a[idx] = la
+                df_counter.update(terms)
+                doc_tfs.append((cu, ch, ca))
+        else:
+            for idx, t in enumerate(turns):
+                user = _safe_str(t.get("user"))
+                u_toks = tokenize_lexical(user)
+                h_toks = _extract_head_tokens(t)
+                a_raw = _safe_str(t.get("assistant"))
+                if use_dual_asst and len(a_raw) > asst_char_cap + 100:
+                    assistant = a_raw[:asst_char_cap] + "\n" + a_raw[-600:]
+                else:
+                    assistant = a_raw[:asst_char_cap]
+                a_toks = tokenize_lexical(assistant)
+                flat_fields.append((user, assistant))
 
-            cu = Counter(u_toks)
-            ch = Counter(h_toks)
-            ca = Counter(a_toks)
+                cu = Counter(u_toks)
+                ch = Counter(h_toks)
+                ca = Counter(a_toks)
 
-            len_u[idx] = float(len(u_toks))
-            len_h[idx] = float(len(h_toks))
-            len_a[idx] = float(len(a_toks))
+                len_u[idx] = float(len(u_toks))
+                len_h[idx] = float(len(h_toks))
+                len_a[idx] = float(len(a_toks))
 
-            # Reuse the same union in both passes, including its original term order.
-            terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
-            df_counter.update(terms)
-            doc_tfs.append((cu, ch, ca, terms))
+                # Reuse the same union in both passes, including its original term order.
+                terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
+                df_counter.update(terms)
+                doc_tfs.append((cu, ch, ca))
 
         avg_u = max((sum(len_u) / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
         avg_h = max((sum(len_h) / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
@@ -109,42 +254,14 @@ class FieldedBM25FClean:
             term: math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0) for term, df in df_counter.items()
         }
 
-        norm_u = [(1.0 - b_user) + b_user * (lu / avg_u) for lu in len_u]
-        norm_h = [(1.0 - b_head) + b_head * (lh / avg_h) for lh in len_h]
-        norm_a = [(1.0 - b_asst) + b_asst * (la / avg_a) for la in len_a]
-
-        raw_postings_idx: dict[str, list[int]] = defaultdict(list)
-        raw_postings_val: dict[str, list[float]] = defaultdict(list)
-
-        for idx, (cu, ch, ca, terms) in enumerate(doc_tfs):
-            nu, nh, na = norm_u[idx], norm_h[idx], norm_a[idx]
-            for term in terms:
-                ptf = 0.0
-                if term in cu:
-                    ptf += w_user * (cu[term] / nu)
-                if term in ch:
-                    ptf += w_head * (ch[term] / nh)
-                if term in ca:
-                    ptf += w_asst * (ca[term] / na)
-                if ptf > 0.0:
-                    idf = self.idfs[term]
-                    contrib = idf * (ptf * (k1 + 1.0)) / (ptf + k1)
-                    raw_postings_idx[term].append(idx)
-                    raw_postings_val[term].append(contrib)
-        del doc_tfs
-
-        if _HAS_NUMPY:
-            self.postings: dict[str, tuple[Any, Any]] = {
-                term: (
-                    np.asarray(idxs, dtype=np.int32),
-                    np.asarray(raw_postings_val[term], dtype=np.float64),
-                )
-                for term, idxs in raw_postings_idx.items()
-            }
-        else:
-            self.postings = {
-                term: (tuple(idxs), tuple(raw_postings_val[term])) for term, idxs in raw_postings_idx.items()
-            }
+        self._w_user = float(w_user)
+        self._w_head = float(w_head)
+        self._w_asst = float(w_asst)
+        self._norm_u = [(1.0 - b_user) + b_user * (lu / avg_u) for lu in len_u]
+        self._norm_h = [(1.0 - b_head) + b_head * (lh / avg_h) for lh in len_h]
+        self._norm_a = [(1.0 - b_asst) + b_asst * (la / avg_a) for la in len_a]
+        self._doc_tfs = doc_tfs
+        self.postings: Mapping[str, tuple[Any, Any]] = _LazyFieldedPostings(self)
 
         # R4 uses fielded scoring. Keep only the immutable, already truncated
         # fields for the optional flat scorer, never the caller's turn mappings.
@@ -293,49 +410,66 @@ class EntityPassageGraph2HopClean:
         else:
             max_df = min(max_df_abs, max(4, int(eff_ratio * self.n_docs)))
         self.max_df = max_df
-        raw_e2p: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
-        for idx, t in enumerate(turns):
-            ents = _extract_turn_entities(t)
-            for e, w in ents.items():
-                # The (max_df + 1)st occurrence already disqualifies an entity.
-                plist = raw_e2p[e]
-                if len(plist) <= max_df:
+        # Pass 1: C-level Counter document-frequency pre-filter eliminates ~75% singleton/over-cap entities
+        df_cnt: Counter[str] = Counter()
+        per_turn_items: list[tuple[tuple[str, float], ...]] = []
+        for t in turns:
+            items, ekeys = _extract_turn_entities_with_keys(t)
+            per_turn_items.append(items)
+            df_cnt.update(ekeys)
+
+        valid_df = {e for e, c in df_cnt.items() if 2 <= c <= max_df}
+        raw_e2p: dict[str, list[tuple[int, float]]] = {}
+        e_first_sess: dict[str, str] = {}
+        e_cross: set[str] = set()
+        t_sessions = self.turn_sessions
+        for idx, items in enumerate(per_turn_items):
+            sess = t_sessions[idx]
+            for e, w in items:
+                if e not in valid_df:
+                    continue
+                plist = raw_e2p.get(e)
+                if plist is None:
+                    raw_e2p[e] = [(idx, w)]
+                    e_first_sess[e] = sess
+                else:
                     plist.append((idx, w))
+                    if e not in e_cross and sess != e_first_sess[e]:
+                        e_cross.add(e)
+        del per_turn_items, df_cnt, valid_df, e_first_sess
 
-        self.e2p: dict[str, list[tuple[int, float]]] = {}
-        self.p2e: list[list[tuple[str, float]]] = [[] for _ in range(self.n_docs)]
-        self.e_deg_penalty: dict[str, float] = {}
-        self.e_idf: dict[str, float] = {}
-        self.e_sorted_turns: dict[str, list[int]] = {}
-        self.p_ent_set: list[set[str]] = [set() for _ in range(self.n_docs)]
-
+        e2p: dict[str, list[tuple[int, float]]] = {}
+        p2e: list[list[tuple[str, float]]] = [[] for _ in range(self.n_docs)]
+        e_deg_penalty: dict[str, float] = {}
+        e_idf: dict[str, float] = {}
+        e_sorted_turns: dict[str, list[int]] = {}
         p_weight_sum = [0.0] * self.n_docs
+        n_docs_p1 = self.n_docs + 1.0
+        neg_gamma = -self.degree_gamma
+        _log = math.log
 
         for e, plist in raw_e2p.items():
+            if e not in e_cross:
+                continue
             df = len(plist)
-            if df < 2 or df > max_df:
-                continue
-            first_session = self.turn_sessions[plist[0][0]]
-            if all(self.turn_sessions[idx] == first_session for idx, _ in plist):
-                continue
-            idf = math.log((self.n_docs + 1.0) / (df + 0.5))
-            deg_pen = df ** (-self.degree_gamma)
-            self.e_deg_penalty[e] = deg_pen
-            self.e_idf[e] = idf
-            weighted_plist: list[tuple[int, float]] = []
-            turn_list: list[int] = []
-            for idx, w in plist:
-                ew = w * idf
-                weighted_plist.append((idx, ew))
-                self.p2e[idx].append((e, ew))
-                self.p_ent_set[idx].add(e)
+            idf = _log(n_docs_p1 / (df + 0.5))
+            e_deg_penalty[e] = df**neg_gamma
+            e_idf[e] = idf
+            weighted_plist = [(idx, w * idf) for idx, w in plist]
+            e_sorted_turns[e] = [idx for idx, _ in plist]
+            e2p[e] = weighted_plist
+            for idx, ew in weighted_plist:
+                p2e[idx].append((e, ew))
                 p_weight_sum[idx] += ew
-                turn_list.append(idx)
-            # A turn contributes at most once to an entity, in index order.
-            self.e_sorted_turns[e] = turn_list
-            self.e2p[e] = weighted_plist
-        del raw_e2p
+        del raw_e2p, e_cross
+
+        self.e2p = e2p
+        self.p2e = p2e
+        self.e_deg_penalty = e_deg_penalty
+        self.e_idf = e_idf
+        self.e_sorted_turns = e_sorted_turns
+        self._p_ent_set_cache: list[set[str]] | None = None
 
         self.p_weight_sum = p_weight_sum
         p_deg = [0.0] * self.n_docs
@@ -425,6 +559,12 @@ class EntityPassageGraph2HopClean:
             self._centroids = centroids
             self._coherence = coh
             self._centroid_inputs = None
+
+    @property
+    def p_ent_set(self) -> list[set[str]]:
+        if self._p_ent_set_cache is None:
+            self._p_ent_set_cache = [{e for e, _ in entries} for entries in self.p2e]
+        return self._p_ent_set_cache
 
     @property
     def e_centroids(self) -> Any:
@@ -754,7 +894,9 @@ class EntityPassageGraph2HopClean:
 
             rel_ents: set[str] = set()
             if q_ents:
-                rel_ents |= self.p_ent_set[idx] & q_ents
+                for e, _ in self.p2e[idx]:
+                    if e in q_ents:
+                        rel_ents.add(e)
             b_es = bridge_ents_per_doc.get(idx)
             if b_es:
                 rel_ents |= b_es
@@ -782,7 +924,7 @@ class EntityPassageGraph2HopClean:
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=65536)
 def _document_anchors(text, day):
     """A one-file edit changes corpus statistics, not other documents' literal time anchors."""
     result = extract_temporal_anchors(text, day)
@@ -1021,45 +1163,119 @@ class SessionBroadTrackClean:
         self.sess_indices: list[list[int]] = [sess_to_indices[s] for s in self.sessions]
         self.n_sessions = len(self.sessions)
 
-        clean_vecs = _sanitize_vec_2d(turn_vecs, self.n_docs)
-        dim = _vec_dim(clean_vecs)
-        if _HAS_NUMPY and isinstance(clean_vecs, np.ndarray):
-            sess_vecs: Any = np.zeros((self.n_sessions, dim), dtype=np.float64)
-            for s_id, idxs in enumerate(self.sess_indices):
-                mean_v = clean_vecs[idxs].mean(axis=0).astype(np.float64)
-                norm = float(np.linalg.norm(mean_v))
-                if norm > 1e-9 and math.isfinite(norm):
-                    mean_v /= norm
-                else:
-                    mean_v = np.zeros(dim, dtype=np.float64)
-                sess_vecs[s_id] = mean_v
-            self.sess_vecs = sess_vecs
-        else:
-            sess_vecs_py: list[list[float]] = []
-            for idxs in self.sess_indices:
-                mv = _py_mean_vec([clean_vecs[i] for i in idxs], dim)
-                sess_vecs_py.append(_py_unit_vec(mv))
-            self.sess_vecs = sess_vecs_py
+        from ._p0b1_tracks import is_fix4_lex_graph_enabled
 
-        self.sess_lens = [0.0] * self.n_sessions
-        self.sess_postings: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        for s_id, idxs in enumerate(self.sess_indices):
-            parts: list[str] = []
-            for idx in idxs:
-                t = turns[idx]
-                parts.append(_safe_str(t.get("user")))
-                parts.append(_safe_str(t.get("assistant"))[:300])
-            toks = tokenize_lexical("\n".join(parts))
-            self.sess_lens[s_id] = float(len(toks))
-            tf = Counter(toks)
-            for term, f in tf.items():
-                self.sess_postings[term].append((s_id, f))
+        self._use_cjk_stop = is_fix4_lex_graph_enabled()
+        self._clean_vecs = _sanitize_vec_2d(turn_vecs, self.n_docs)
+        self._turn_texts: list[tuple[str, str]] = [
+            (_safe_str(t.get("user")), _safe_str(t.get("assistant"))[:300]) for t in turns
+        ]
+        self._build_lock = Lock()
+        self._sess_vecs_val: Any = None
+        self._sess_bm25_ready = False
+        self._sess_lens_val: list[float] = []
+        self._sess_postings_val: dict[str, list[tuple[int, int]]] = {}
+        self._sess_idfs_val: dict[str, float] = {}
+        self._avg_slen_val: float = 1.0
 
-        self.avg_slen = max((sum(self.sess_lens) / self.n_sessions) if self.n_sessions > 0 else 1.0, 1.0)
-        self.sess_idfs = {
-            term: math.log((self.n_sessions - len(pl) + 0.5) / (len(pl) + 0.5) + 1.0)
-            for term, pl in self.sess_postings.items()
-        }
+    def _ensure_sess_vecs(self) -> Any:
+        sv = self._sess_vecs_val
+        if sv is not None:
+            return sv
+        with self._build_lock:
+            if self._sess_vecs_val is not None:
+                return self._sess_vecs_val
+            clean_vecs = self._clean_vecs
+            dim = _vec_dim(clean_vecs)
+            if _HAS_NUMPY and isinstance(clean_vecs, np.ndarray):
+                sess_vecs: Any = np.zeros((self.n_sessions, dim), dtype=np.float64)
+                for s_id, idxs in enumerate(self.sess_indices):
+                    mean_v = clean_vecs[idxs].mean(axis=0).astype(np.float64)
+                    norm = float(np.linalg.norm(mean_v))
+                    if norm > 1e-9 and math.isfinite(norm):
+                        mean_v /= norm
+                    else:
+                        mean_v = np.zeros(dim, dtype=np.float64)
+                    sess_vecs[s_id] = mean_v
+                self._sess_vecs_val = sess_vecs
+            else:
+                sess_vecs_py: list[list[float]] = []
+                for idxs in self.sess_indices:
+                    mv = _py_mean_vec([clean_vecs[i] for i in idxs], dim)
+                    sess_vecs_py.append(_py_unit_vec(mv))
+                self._sess_vecs_val = sess_vecs_py
+            return self._sess_vecs_val
+
+    def _ensure_sess_bm25(self) -> None:
+        if self._sess_bm25_ready:
+            return
+        with self._build_lock:
+            if self._sess_bm25_ready:
+                return
+            sess_lens = [0.0] * self.n_sessions
+            sess_postings: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            turn_texts = self._turn_texts
+            if tokenize_lexical is _ORIG_TOKENIZE_LEXICAL:
+                use_cjk_stop = self._use_cjk_stop
+                for s_id, idxs in enumerate(self.sess_indices):
+                    s_len = 0
+                    tf: Counter[str] = Counter()
+                    for idx in idxs:
+                        u_txt, a_txt = turn_texts[idx]
+                        u_toks = _tokenize_lexical_cached(u_txt, use_cjk_stop)
+                        a_toks = _tokenize_lexical_cached(a_txt, use_cjk_stop)
+                        s_len += len(u_toks) + len(a_toks)
+                        if u_toks:
+                            tf.update(u_toks)
+                        if a_toks:
+                            tf.update(a_toks)
+                    sess_lens[s_id] = float(s_len)
+                    for term, f in tf.items():
+                        sess_postings[term].append((s_id, f))
+            else:
+                for s_id, idxs in enumerate(self.sess_indices):
+                    parts: list[str] = []
+                    for idx in idxs:
+                        u_txt, a_txt = turn_texts[idx]
+                        parts.append(u_txt)
+                        parts.append(a_txt)
+                    toks = tokenize_lexical("\n".join(parts))
+                    sess_lens[s_id] = float(len(toks))
+                    tf = Counter(toks)
+                    for term, f in tf.items():
+                        sess_postings[term].append((s_id, f))
+            self._sess_lens_val = sess_lens
+            self._sess_postings_val = dict(sess_postings)
+            self._avg_slen_val = max((sum(sess_lens) / self.n_sessions) if self.n_sessions > 0 else 1.0, 1.0)
+            self._sess_idfs_val = {
+                term: math.log((self.n_sessions - len(pl) + 0.5) / (len(pl) + 0.5) + 1.0)
+                for term, pl in self._sess_postings_val.items()
+            }
+            self._sess_bm25_ready = True
+
+    @property
+    def sess_vecs(self) -> Any:
+        return self._ensure_sess_vecs()
+
+    @property
+    def sess_lens(self) -> list[float]:
+        self._ensure_sess_bm25()
+        return self._sess_lens_val
+
+    @property
+    def sess_postings(self) -> dict[str, list[tuple[int, int]]]:
+        self._ensure_sess_bm25()
+        return self._sess_postings_val
+
+    @property
+    def avg_slen(self) -> float:
+        self._ensure_sess_bm25()
+        return self._avg_slen_val
+
+    @property
+    def sess_idfs(self) -> dict[str, float]:
+        self._ensure_sess_bm25()
+        return self._sess_idfs_val
 
     def _score_session_bm25(self, query: Any) -> list[float]:
         scores = [0.0] * self.n_sessions
@@ -1067,14 +1283,55 @@ class SessionBroadTrackClean:
         if not q_toks or self.n_sessions == 0:
             return scores
         q_tf = Counter(q_toks)
-        k1, b, avgdl = 1.2, 0.75, self.avg_slen
+        if self._sess_bm25_ready or tokenize_lexical is not _ORIG_TOKENIZE_LEXICAL:
+            k1, b, avgdl = 1.2, 0.75, self.avg_slen
+            sess_lens = self.sess_lens
+            sess_postings = self.sess_postings
+            sess_idfs = self.sess_idfs
+            for term, qw in q_tf.items():
+                pl = sess_postings.get(term)
+                if not pl:
+                    continue
+                idf = sess_idfs[term]
+                for s_id, f in pl:
+                    dl = sess_lens[s_id]
+                    scores[s_id] += qw * idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
+            return scores
+
+        # Fast query-only path: compute exact session lengths & frequencies ONLY for query terms
+        # (avoids building a 200k-term session inverted index when only ~20 query terms are scored).
+        use_cjk_stop = self._use_cjk_stop
+        turn_texts = self._turn_texts
+        q_terms = tuple(q_tf.keys())
+        sess_lens = [0.0] * self.n_sessions
+        term_postings: dict[str, list[tuple[int, int]]] = {t: [] for t in q_terms}
+        for s_id, idxs in enumerate(self.sess_indices):
+            s_len = 0
+            s_q_cnt = [0] * len(q_terms)
+            for idx in idxs:
+                u_txt, a_txt = turn_texts[idx]
+                t_len, tf_map = _session_turn_tf_cached(u_txt, a_txt, use_cjk_stop)
+                s_len += t_len
+                for qi, term in enumerate(q_terms):
+                    c = tf_map.get(term)
+                    if c:
+                        s_q_cnt[qi] += c
+            sess_lens[s_id] = float(s_len)
+            for qi, term in enumerate(q_terms):
+                f = s_q_cnt[qi]
+                if f:
+                    term_postings[term].append((s_id, f))
+
+        avgdl = max((sum(sess_lens) / self.n_sessions) if self.n_sessions > 0 else 1.0, 1.0)
+        k1, b = 1.2, 0.75
+        n_sess = self.n_sessions
         for term, qw in q_tf.items():
-            pl = self.sess_postings.get(term)
+            pl = term_postings[term]
             if not pl:
                 continue
-            idf = self.sess_idfs[term]
+            idf = math.log((n_sess - len(pl) + 0.5) / (len(pl) + 0.5) + 1.0)
             for s_id, f in pl:
-                dl = self.sess_lens[s_id]
+                dl = sess_lens[s_id]
                 scores[s_id] += qw * idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
         return scores
 

@@ -30,7 +30,16 @@ from typing import Any
 
 from ._p0b1_tracks import canonical_p0b1_quotas
 from ._recall_temporal import extract_temporal_anchors
-from ._recall_utils import _HAS_NUMPY, _py_dot, _py_mean_vec, _py_norm, _py_unit_vec, np, parse_exact_utc_ns
+from ._recall_utils import (
+    _HAS_NUMPY,
+    _py_dot,
+    _py_mean_vec,
+    _py_norm,
+    _py_unit_vec,
+    np,
+    parse_exact_utc_ns,
+    parse_utc_minute_ns,
+)
 
 
 @dataclass(frozen=True)
@@ -137,7 +146,7 @@ class SnapshotEpisodeAux:
 
         spoken_ns: list[int] = []
         for idx, t in enumerate(turns):
-            ns = parse_exact_utc_ns(t.get("spoken_at"))
+            ns = parse_utc_minute_ns(t.get("spoken_at"))
             spoken_ns.append(int(ns) if ns is not None else idx)
         self.spoken_ns: tuple[int, ...] = tuple(spoken_ns)
 

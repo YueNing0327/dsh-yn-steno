@@ -177,6 +177,8 @@ def _validate_turn_vecs_2d(arr: Any, n_rows: int) -> tuple[Any, int | None]:
         if arr.dtype.kind in ("i", "u", "f"):
             if n_rows > 0 and not np.all(np.isfinite(arr)):
                 raise ValueError("[A07] Non-finite (NaN/Inf) element detected in turn_vecs")
+            if arr.dtype == np.float64 and not arr.flags.writeable:
+                return arr, dim
             out = np.array(arr, dtype=np.float64, copy=True)
         else:
             raise ValueError(f"[A07] Unsupported non-real turn_vecs dtype: {arr.dtype}")
@@ -712,12 +714,10 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _pjr_tokenize_lexical(text: Any) -> list[str]:
-    """Bilingual contiguous-run tokenizer matching `pure_joint_reranker_clean.tokenize_lexical`
-    (preserves all EN tokens + within-run CJK unigrams & bigrams)."""
-    s = _safe_str(text)
+@lru_cache(maxsize=65536)
+def _pjr_tokenize_lexical_cached(s: str) -> tuple[str, ...]:
     if not s:
-        return []
+        return ()
     tokens: list[str] = []
     for run in _RUN_RE.findall(s.lower()):
         if "\u4e00" <= run[0] <= "\u9fff":
@@ -727,7 +727,16 @@ def _pjr_tokenize_lexical(text: Any) -> list[str]:
                 tokens.append(run[k : k + 2])
         else:
             tokens.append(run)
-    return tokens
+    return tuple(tokens)
+
+
+def _pjr_tokenize_lexical(text: Any) -> list[str]:
+    """Bilingual contiguous-run tokenizer matching `pure_joint_reranker_clean.tokenize_lexical`
+    (preserves all EN tokens + within-run CJK unigrams & bigrams)."""
+    s = _safe_str(text)
+    if not s:
+        return []
+    return list(_pjr_tokenize_lexical_cached(s))
 
 
 def compute_turn_content_fingerprint(turn_id: int, user_text: str, asst_text: str) -> str:
@@ -816,16 +825,10 @@ def _is_fix4_lex_graph_enabled() -> bool:
     return rc2_on or str(src.get("STENO_35_FRONTIER_ENABLED", "0")).strip().lower() in truthy
 
 
-def tokenize_lexical(text: Any) -> list[str]:
-    """Bilingual lexical tokenizer: EN lowercased words + within-run CJK unigrams & bigrams.
-
-    Punctuation and whitespace break CJK runs so "北京，上海" emits
-    ["北", "京", "北京", "上", "海", "上海"] without cross-punctuation pseudo-bigrams ("京上").
-    """
-    s = _safe_str(text)
+@lru_cache(maxsize=65536)
+def _tokenize_lexical_cached(s: str, use_cjk_stop: bool) -> tuple[str, ...]:
     if not s:
-        return []
-    use_cjk_stop = _is_fix4_lex_graph_enabled()
+        return ()
     tokens: list[str] = []
     for run in _RUN_RE.findall(s.lower()):
         if "\u4e00" <= run[0] <= "\u9fff":
@@ -845,13 +848,26 @@ def tokenize_lexical(text: Any) -> list[str]:
         else:
             if (len(run) >= 2 and run not in EN_STOPWORDS) or run.isdigit():
                 tokens.append(run)
-    return tokens
+    return tuple(tokens)
+
+
+def tokenize_lexical(text: Any) -> list[str]:
+    """Bilingual lexical tokenizer: EN lowercased words + within-run CJK unigrams & bigrams.
+
+    Punctuation and whitespace break CJK runs so "北京，上海" emits
+    ["北", "京", "北京", "上", "海", "上海"] without cross-punctuation pseudo-bigrams ("京上").
+    """
+    s = _safe_str(text)
+    if not s:
+        return []
+    return list(_tokenize_lexical_cached(s, _is_fix4_lex_graph_enabled()))
 
 
 # ---------------------------------------------------------------------------
-# Strict Nanosecond UTC Timestamp Parsing & Bounded Temporal Extraction (A01/A09)
+# Strict Nanosecond UTC Timestamp Parsing & Minute-Floor Scale Helpers (A01/A09)
 # ---------------------------------------------------------------------------
 
+NS_PER_MINUTE = 60_000_000_000
 _ISO_DATE_EXACT_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$", re.ASCII)
 _ISO_TS_STRICT_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|z|([+-])(\d{2}):(\d{2}))$",
@@ -861,7 +877,7 @@ _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 _MAX_ORDINAL = date.max.toordinal()
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=65536)
 def _parse_exact_utc_ns_str(s: str) -> int | None:
     s = s.strip()
     m = _ISO_TS_STRICT_RE.match(s) if s else None
@@ -895,6 +911,19 @@ def parse_exact_utc_ns(ts_str: Any) -> int | None:
     if ts_str is None or not isinstance(ts_str, str):
         return None
     return _parse_exact_utc_ns_str(ts_str)
+
+
+def floor_utc_ns_to_minute(ts_ns: int) -> int:
+    """Floor a UTC nanosecond integer timestamp to whole-minute precision (discarding seconds/sub-seconds)."""
+    return (ts_ns // NS_PER_MINUTE) * NS_PER_MINUTE
+
+
+def parse_utc_minute_ns(ts_str: Any) -> int | None:
+    """Parse a timezone-aware ISO-8601 timestamp and floor to whole-minute UTC nanoseconds."""
+    ns = parse_exact_utc_ns(ts_str)
+    if ns is None:
+        return None
+    return (ns // NS_PER_MINUTE) * NS_PER_MINUTE
 
 
 def _check_ts_ns_consistency(turn: Mapping[str, Any], key: str, expected_ns: int, now_ns: int) -> str | None:
@@ -997,14 +1026,12 @@ def _parse_utc_date(ts_str: Any) -> date | None:
     return date.fromordinal(ord_v) if 1 <= ord_v <= _MAX_ORDINAL else None
 
 
-def _extract_head_tokens(turn: dict[str, Any]) -> list[str]:
-    u = _safe_str(turn.get("user"))
-    a = _safe_str(turn.get("assistant"))[:800]
-    d = _safe_str(turn.get("date") or _safe_str(turn.get("time"))[:10])
+@lru_cache(maxsize=65536)
+def _extract_head_tokens_cached(u: str, a800: str, d: str, use_cjk_stop: bool) -> tuple[str, ...]:
     head_parts: list[str] = []
     if d:
         head_parts.append(d)
-    for text in (u, a):
+    for text in (u, a800):
         if not text:
             continue
         for m in _MULTI_CAP_ENTITY_RE.findall(text):
@@ -1015,14 +1042,26 @@ def _extract_head_tokens(turn: dict[str, Any]) -> list[str]:
             head_parts.append(m)
         for m in _NUM_UNIT_RE.findall(text):
             head_parts.append(m)
-    return tokenize_lexical(" ".join(head_parts))
+    if not head_parts:
+        return ()
+    return _tokenize_lexical_cached(" ".join(head_parts), use_cjk_stop)
 
 
-def _extract_turn_entities(turn: dict[str, Any]) -> dict[str, float]:
-    ents: dict[str, float] = {}
+def _extract_head_tokens(turn: Mapping[str, Any]) -> list[str]:
     u = _safe_str(turn.get("user"))
-    a_raw = _safe_str(turn.get("assistant"))
-    a = _dual_window_assistant(a_raw, head_cap=900, tail_cap=600) if _is_fix4_lex_graph_enabled() else a_raw[:800]
+    a = _safe_str(turn.get("assistant"))[:800]
+    d = _safe_str(turn.get("date") or _safe_str(turn.get("time"))[:10])
+    return list(_extract_head_tokens_cached(u, a, d, _is_fix4_lex_graph_enabled()))
+
+
+@lru_cache(maxsize=65536)
+def _extract_turn_entities_with_keys_cached(
+    u: str,
+    a_raw: str,
+    fix4_on: bool,
+) -> tuple[tuple[tuple[str, float], ...], tuple[str, ...]]:
+    ents: dict[str, float] = {}
+    a = _dual_window_assistant(a_raw, head_cap=900, tail_cap=600) if fix4_on else a_raw[:800]
 
     def _add(key: str, w: float) -> None:
         k = key.strip().lower()
@@ -1059,21 +1098,37 @@ def _extract_turn_entities(turn: dict[str, Any]) -> dict[str, float]:
             if 2 <= len(q_low) <= 36:
                 _add(q_low, 2.2 * role_mult)
 
-        for tok in tokenize_lexical(text):
+        for tok in _tokenize_lexical_cached(text, fix4_on):
             if tok in CHAT_GENERIC_STOP:
                 continue
             is_cjk = "\u4e00" <= tok[0] <= "\u9fff"
             if (is_cjk and len(tok) >= 2) or (not is_cjk and len(tok) >= 4):
                 _add(tok, 1.0 * role_mult)
 
-    return ents
+    return tuple(ents.items()), tuple(ents.keys())
+
+
+def _extract_turn_entities_with_keys(
+    turn: Mapping[str, Any],
+) -> tuple[tuple[tuple[str, float], ...], tuple[str, ...]]:
+    u = _safe_str(turn.get("user"))
+    a_raw = _safe_str(turn.get("assistant"))
+    return _extract_turn_entities_with_keys_cached(u, a_raw, _is_fix4_lex_graph_enabled())
+
+
+def _extract_turn_entities_items(turn: Mapping[str, Any]) -> tuple[tuple[str, float], ...]:
+    return _extract_turn_entities_with_keys(turn)[0]
+
+
+def _extract_turn_entities(turn: Mapping[str, Any]) -> dict[str, float]:
+    return dict(_extract_turn_entities_items(turn))
 
 
 def _extract_query_entities(query: Any) -> set[str]:
     q = _safe_str(query)
     if not q:
         return set()
-    return set(_extract_turn_entities({"user": q, "assistant": ""}).keys())
+    return set(_extract_turn_entities_with_keys_cached(q, "", _is_fix4_lex_graph_enabled())[1])
 
 
 def _validate_turns_sequence(turns: Any, *, label: str = "turns") -> list[Mapping[str, Any]]:

@@ -73,6 +73,11 @@ def resolve_reliable_session(record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def floor_datetime_to_minute(dt: datetime) -> datetime:
+    """Floor a datetime to whole-minute precision (discarding seconds and microseconds)."""
+    return dt.replace(second=0, microsecond=0)
+
+
 def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
     if value is None or isinstance(value, bool):
         return None
