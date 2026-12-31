@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
-  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { getToolDefinitions, lookupHot, openRegistry, writeHotEntry } from '../index.mjs';
+
+const sha = buf => createHash('sha256').update(buf).digest('hex');
+const shaFile = file => sha(readFileSync(file));
+const PUBLISH_HOT_SCRIPT = fileURLToPath(new URL('../../codex/plugins/steno/publish-hot.mjs', import.meta.url));
 
 function makeFixture(t, {
   spaceOverrides = {},
@@ -342,7 +350,7 @@ test('steno_hot_write enforces readOnly, hotDryRun, enableWriteTools, cross-sect
   // 5. Hard-linked rules.json rejected before write
   const decoy = join(fx.root, 'decoy.json');
   linkSync(join(fx.hotRoot, 'rules.json'), decoy);
-  assert.throws(
+  await assert.rejects(
     () => writeHotEntry(
       { scene: 'Link', constraint: 'Blocked' },
       { config: { id: 'alpha', hotDir: fx.hotDir, hotEnabled: true, enableHotTool: true, enableWriteTools: true } },
@@ -350,4 +358,252 @@ test('steno_hot_write enforces readOnly, hotDryRun, enableWriteTools, cross-sect
     /link/i,
   );
   rmSync(decoy);
+});
+
+test('P0-1: steno_hot and steno_hot_write work completely offline when HTTP backend is unreachable', async t => {
+  const fx = makeFixture(t);
+  fx.state.down = true;
+  const { call } = fx.open();
+
+  const writeRes = await call('steno_hot_write', {
+    title: 'Offline Rule',
+    rule: 'Hot-layer writes must succeed on local disk while backend is offline',
+  });
+  assert.equal(writeRes.isError, false, writeRes.text);
+  assert.equal(writeRes.value.id, 'R02');
+  assert.equal(writeRes.value.effectiveFrom, 'next_session');
+  assert.equal(writeRes.value.injectedRefresh, false);
+
+  const readRes = await call('steno_hot', { query: 'R02' });
+  assert.equal(readRes.isError, false, readRes.text);
+  assert.equal(readRes.value.rules[0].constraint, 'Hot-layer writes must succeed on local disk while backend is offline');
+  assert.equal(fx.calls.length, 0, 'Offline local-disk hot operations must make zero HTTP requests');
+});
+
+test('P0-2: publisher-managed shared pool protects release.json, propagates to sibling spaces, passes publish-hot --check, and rolls back on fault', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'steno-pub-managed-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const contentDir = join(root, 'content');
+  const originalDir = join(contentDir, 'original-20261218');
+  const poolsDir = join(contentDir, 'pools');
+  const dataDragon = join(root, 'data-dragon');
+  const dataGemini = join(root, 'data-gemini');
+  const cwdDragon = join(root, 'ws-dragon');
+  const cwdGemini = join(root, 'ws-gemini');
+  const tokDragon = join(dataDragon, 'control', 'instance-token');
+  const tokGemini = join(dataGemini, 'control', 'instance-token');
+  for (const d of [
+    originalDir, poolsDir, cwdDragon, cwdGemini,
+    dirname(tokDragon), join(dataDragon, 'memory'),
+    dirname(tokGemini), join(dataGemini, 'memory'),
+  ]) mkdirSync(d, { recursive: true });
+  writeFileSync(tokDragon, 'dragon-token-0123456789abcdef0123456789');
+  writeFileSync(tokGemini, 'gemini-token-fedcba9876543210fedcba9876');
+
+  const origPersona = [{ id: 'U1', priority: 1, who: 'User', role: 'Owner', taboo: 'None', focus: 'Quality' }];
+  const origRules = [{ id: 'R31', priority: 1, scene: 'Base', constraint: 'Protected original rule', anchor: '2026-12-18' }];
+  const addPersona = { id: 'G1', priority: 2, who: 'Assistant', role: 'Helper', taboo: 'Guessing', focus: 'Facts' };
+  const livePersona = [...origPersona, addPersona];
+  const liveRules = [...origRules];
+
+  const writeJson = (p, v) => writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
+  writeJson(join(originalDir, 'persona.json'), origPersona);
+  writeJson(join(originalDir, 'rules.json'), origRules);
+  writeJson(join(poolsDir, 'persona.json'), livePersona);
+  writeJson(join(poolsDir, 'rules.json'), liveRules);
+  writeJson(join(poolsDir, 'public.json'), []);
+
+  const mapFile = join(root, 'map.json');
+  writeJson(mapFile, { nodes: [] });
+  const budgetModule = join(root, 'budget.mjs');
+  writeFileSync(budgetModule, [
+    "import { readFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    'export function packPools(dir) {',
+    "  const included = ['rules', 'persona'].flatMap(k => JSON.parse(readFileSync(join(dir, k + '.json'), 'utf8')));",
+    '  const text = JSON.stringify(included);',
+    '  const tokens = Math.ceil(text.length / 2);',
+    '  return { tokens, included, skipped: [], text };',
+    '}',
+  ].join('\n'));
+
+  const baseline = ['persona', 'rules'].map(k => shaFile(join(originalDir, k + '.json')));
+  const liveHashes = ['persona', 'rules'].map(k => shaFile(join(poolsDir, k + '.json')));
+  writeJson(join(contentDir, 'public.json'), {
+    profile: origPersona[0],
+    additional: addPersona,
+    rules: {},
+    additionalRules: [],
+    public: [],
+  });
+  writeJson(join(contentDir, 'release.json'), {
+    mode: '--publish',
+    tokens: 50,
+    count: livePersona.length + liveRules.length,
+    hashes: liveHashes,
+    sha256: sha(JSON.stringify([...liveRules, ...livePersona])),
+  });
+
+  const registryFile = join(root, 'registry.json');
+  const registryDoc = {
+    spaces: [
+      { id: 'dragon', managed: false, workspaceDirs: [cwdDragon], dataDir: dataDragon, hotDir: poolsDir, tokenFile: tokDragon, endpoint: 'http://127.0.0.1:46801', sharedHotDir: true },
+      { id: 'gemini', managed: false, workspaceDirs: [cwdGemini], dataDir: dataGemini, hotDir: poolsDir, tokenFile: tokGemini, endpoint: 'http://127.0.0.1:46802', sharedHotDir: true },
+    ],
+    codex: {
+      spaces: {
+        dragon: {
+          allowExternalSave: false,
+          hotPublisher: {
+            originalDir,
+            baseline,
+            mapFile,
+            budgetModule,
+            budgetSHA256: shaFile(budgetModule),
+          },
+        },
+      },
+    },
+  };
+  writeJson(registryFile, registryDoc);
+
+  // Open as sibling space `gemini` (NOT `dragon`) with backend completely offline!
+  const fetchOffline = async () => { throw new Error('ECONNREFUSED'); };
+  const geminiReg = openRegistry(registryFile, cwdGemini, { fetchImpl: fetchOffline });
+  assert.ok(geminiReg.owner.hotPublisher, 'Sibling space sharing hotDir must inherit hotPublisher policy');
+
+  // 1. Add R32 & R33 through gemini steno_hot_write while offline
+  const r32 = await geminiReg.call('steno_hot_write', {
+    id: 'R32',
+    priority: 1,
+    scene: 'Windows Codex',
+    constraint: 'Never pass --sandbox override on headless Windows codex exec',
+    anchor: '2026-12-31',
+  });
+  assert.equal(r32.isError, false, r32.text);
+  assert.equal(r32.value.publisherManaged, true);
+  assert.equal(r32.value.id, 'R32');
+  assert.equal(r32.value.effectiveFrom, 'next_session');
+  assert.equal(r32.value.injectedRefresh, false);
+
+  const r33 = await geminiReg.call('steno_hot_write', {
+    priority: 1,
+    title: 'Parallelism',
+    rule: 'Run independent pipelines in parallel by default',
+    anchor: '2026-12-31',
+  });
+  assert.equal(r33.isError, false, r33.text);
+  assert.equal(r33.value.id, 'R33');
+
+  // Verify official publish-hot.mjs --check PASSES 100% after steno_hot_write!
+  const runPublishCheck = () => execFileSync(
+    process.execPath,
+    [PUBLISH_HOT_SCRIPT, '--check', sha(JSON.stringify(registryDoc)), shaFile(join(contentDir, 'public.json'))],
+    { cwd: cwdDragon, windowsHide: true, stdio: 'pipe', env: { ...process.env, STENO_REGISTRY: registryFile } },
+  );
+  runPublishCheck();
+
+  // 2. Updating an additionalRule (R32) succeeds and publish-hot.mjs --check still passes!
+  const updR32 = await geminiReg.call('steno_hot_write', {
+    id: 'R32',
+    constraint: 'Use codex.cmd exec --skip-git-repo-check - without --sandbox on Windows',
+  });
+  assert.equal(updR32.isError, false, updR32.text);
+  assert.equal(updR32.value.action, 'updated');
+  runPublishCheck();
+
+  // Snapshot all 4 publisher files for invariant checks
+  const snap = () => ['public.json', 'release.json', 'pools/persona.json', 'pools/rules.json'].map(f => shaFile(join(contentDir, f)));
+  const beforeDenied = snap();
+
+  // 3. Protected base rule R31, unsupported sections, unsupported actions MUST fail closed with 0 file changes
+  for (const badArgs of [
+    { id: 'R31', constraint: 'Try to tamper protected base rule' },
+    { supersedes: 'R31', constraint: 'Try to supersede protected base rule' },
+    { section: 'persona', title: 'X', role: 'Y' },
+    { section: 'public', fact: 'Try raw public write' },
+    { action: 'remove', id: 'R32' },
+    { action: 'rollback', id: 'R32' },
+  ]) {
+    const res = await geminiReg.call('steno_hot_write', badArgs);
+    assert.equal(res.isError, true, `Should reject on publisher-managed pool: ${JSON.stringify(badArgs)}`);
+  }
+  assert.deepEqual(snap(), beforeDenied);
+
+  // 4. Unified .set-rule.lock contention fails safely without removing the existing lock
+  const lockDir = join(contentDir, '.set-rule.lock');
+  mkdirSync(lockDir);
+  try {
+    const locked = await geminiReg.call('steno_hot_write', { title: 'Locked', rule: 'Must wait and fail safely' });
+    assert.equal(locked.isError, true);
+    assert.match(locked.text, /locked/i);
+    assert.equal(existsSync(lockDir), true, 'Must not delete another holder lock');
+  } finally {
+    rmdirSync(lockDir);
+  }
+  assert.deepEqual(snap(), beforeDenied);
+
+  // 5. Mid-commit fault rolls back public.json AND pools/rules.json byte-for-byte
+  await assert.rejects(
+    () => writeHotEntry(
+      { title: 'Faulty', rule: 'Trigger rollback before receipt' },
+      {
+        config: geminiReg.owner,
+        _testHooks: { beforeReceiptReplace: () => { throw new Error('simulated receipt failure'); } },
+      },
+    ),
+    /simulated receipt failure/,
+  );
+  assert.deepEqual(snap(), beforeDenied);
+  runPublishCheck();
+
+  // 6. Defensive detection: raw caller WITHOUT hotPublisher config MUST fail closed on publisher-managed dir
+  await assert.rejects(
+    () => writeHotEntry(
+      { title: 'Raw Bypass', rule: 'Must be refused without hotPublisher policy' },
+      { config: { id: 'dsh-raw', hotDir: poolsDir, hotEnabled: true, enableHotTool: true, enableWriteTools: true } },
+    ),
+    /publisher-managed/i,
+  );
+  assert.deepEqual(snap(), beforeDenied);
+
+  // 7. Corrupted release.json hash fails closed before touching disk
+  const goodRelease = readFileSync(join(contentDir, 'release.json'));
+  writeJson(join(contentDir, 'release.json'), { ...JSON.parse(goodRelease.toString()), hashes: ['0'.repeat(64), '0'.repeat(64)] });
+  const badHash = await geminiReg.call('steno_hot_write', { title: 'Drift', rule: 'Must reject drifted release' });
+  assert.equal(badHash.isError, true);
+  assert.match(badHash.text, /release\.json hash mismatch/i);
+  writeFileSync(join(contentDir, 'release.json'), goodRelease);
+  assert.deepEqual(snap(), beforeDenied);
+});
+
+test('P0-3: standalone history write failure rolls back pool file atomically and rollback detects external drift', async t => {
+  const fx = makeFixture(t);
+  const cfg = { id: 'alpha', hotDir: fx.hotDir, hotEnabled: true, enableHotTool: true, enableWriteTools: true };
+  const beforeRules = readFileSync(join(fx.hotRoot, 'rules.json'), 'utf8');
+
+  // Inject failure right before history write -> rules.json MUST be rolled back byte-for-byte
+  await assert.rejects(
+    () => writeHotEntry(
+      { title: 'Atomic Test', rule: 'Must roll back if history append fails' },
+      { config: cfg, _testHooks: { beforeHistoryWrite: () => { throw new Error('disk full on history'); } } },
+    ),
+    /disk full on history/,
+  );
+  assert.equal(readFileSync(join(fx.hotRoot, 'rules.json'), 'utf8'), beforeRules);
+  assert.equal(existsSync(join(fx.hotRoot, '.steno-hot-history.jsonl')), false);
+
+  // Succeed normally, then externally mutate R02 on disk -> rollback refuses to clobber external edit
+  const created = await writeHotEntry({ id: 'R02', title: 'Normal', rule: 'Initial value' }, { config: cfg });
+  assert.equal(created.action, 'created');
+  const rows = JSON.parse(readFileSync(join(fx.hotRoot, 'rules.json'), 'utf8'));
+  rows.find(r => r.id === 'R02').constraint = 'Externally edited constraint';
+  writeFileSync(join(fx.hotRoot, 'rules.json'), JSON.stringify(rows, null, 2) + '\n');
+
+  await assert.rejects(
+    () => writeHotEntry({ action: 'rollback', id: 'R02' }, { config: cfg }),
+    /changed since recorded revision/i,
+  );
+  assert.equal(lookupHot(fx.hotDir, 'R02').rules[0].constraint, 'Externally edited constraint');
 });

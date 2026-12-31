@@ -88,9 +88,9 @@ export function getToolDefinitions({
     query: text(4096, '关键词或 ID，留空取全部 / Keyword or ID; omit for all.'),
   });
   if (enableHotTool && enableWriteTools) add('hot_write', [
-    '向热层原子写入、更新、替换（supersedes）、撤回（action="remove"）或回滚（action="rollback"）规则、公共记忆或画像条目。',
-    '仅落盘到热层文件，不刷新当前会话已注入上下文与前缀缓存，留待下次新会话自然生效。不要写凭证，超 token 预算会拦截报错。',
-    'Atomically persist hot-layer entries (rules/public/persona): upsert, supersede, remove, or rollback. Disk-only persistence; never refreshes current-session injected context or prefix cache (effective on next session). No credentials; enforces hotMaxTokens.',
+    '向热层原子写入、更新、替换（supersedes）、撤回（action="remove"）或回滚（action="rollback"）规则、公共记忆或画像条目（受发布器管理的共享池仅支持 rules/upsert 追加或更新 additionalRules）。',
+    '纯本地磁盘落盘（不依赖后端在线），绝不刷新当前会话已注入上下文与前缀缓存，留待下次新会话自然生效。不要写凭证，超 token 预算会拦截报错。',
+    'Atomically persist hot-layer entries (rules/public/persona; publisher-managed shared pools support rules/upsert on additionalRules only). Pure local-disk persistence (works offline); never refreshes current-session injected context or prefix cache (effective on next session). No credentials; enforces hotMaxTokens.',
   ].join(' '), {
     action: { type: 'string', enum: ['upsert', 'remove', 'rollback'], description: '操作：upsert（默认，新增或更新）、remove（撤回）、rollback（回滚）/ Operation: upsert (default), remove, or rollback.' },
     section: { type: 'string', enum: ['rules', 'public', 'persona'], description: '目标池：rules（默认）、public、persona / Target hot pool: rules (default), public, or persona.' },

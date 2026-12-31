@@ -1,11 +1,11 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { StenoClient } from './client.mjs';
 import { canShare } from './definitions.mjs';
 import { executeTool, failureResult } from './execute.mjs';
 import {
-  direct, inspectExternalSpaces, selectWorkspace, verifyHotDirectory, verifyToken,
+  direct, inspectExternalSpaces, selectWorkspace, verifyHotDirectory, verifyToken, workspaceKey,
 } from './space-plan.mjs';
 
 function requireAssignment(space) {
@@ -53,6 +53,33 @@ export function openRegistry(file, cwd, { fetchImpl } = {}) {
       .filter(row => row && typeof row.id === 'string')
       .map(row => [row.id.toLowerCase(), row]),
   );
+  const hotPoolKey = dir => {
+    if (!dir) return '';
+    const poolsDir = join(dir, 'pools');
+    const resolved = existsSync(join(poolsDir, 'rules.json')) ? poolsDir : dir;
+    return workspaceKey(resolved);
+  };
+  // Collect publisher-managed hotDir policies across ALL spaces so every space
+  // sharing the same normalized hotDir (not only the space named under codex.spaces)
+  // obeys the exact same publisher protocol and lock.
+  const publishersByHotDir = new Map();
+  const codexSpaces = document.codex?.spaces && typeof document.codex.spaces === 'object'
+    ? document.codex.spaces
+    : {};
+  for (const [spaceId, entry] of Object.entries(codexSpaces)) {
+    const policy = entry?.hotPublisher;
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) continue;
+    const ownerSpace = spaces.find(s => !s.invalidConfig && s.id.toLowerCase() === spaceId.toLowerCase());
+    if (!ownerSpace?.hotDir) continue;
+    const key = hotPoolKey(ownerSpace.hotDir);
+    if (key && !publishersByHotDir.has(key)) {
+      publishersByHotDir.set(key, {
+        ...structuredClone(policy),
+        sourceSpaceId: ownerSpace.id,
+        hotDir: ownerSpace.hotDir,
+      });
+    }
+  }
   for (const space of spaces) {
     if (space.invalidConfig) continue;
     const rawRow = rawById.get(space.id.toLowerCase());
@@ -70,6 +97,13 @@ export function openRegistry(file, cwd, { fetchImpl } = {}) {
       if (Number.isSafeInteger(rawRow.hotMaxTokens) && rawRow.hotMaxTokens >= 256 && rawRow.hotMaxTokens <= 32768) {
         space.hotMaxTokens = rawRow.hotMaxTokens;
       }
+      if (rawRow.hotPublisher && typeof rawRow.hotPublisher === 'object' && !Array.isArray(rawRow.hotPublisher)) {
+        space.hotPublisher = structuredClone(rawRow.hotPublisher);
+      }
+    }
+    if (!space.hotPublisher && space.hotDir) {
+      const sharedPolicy = publishersByHotDir.get(hotPoolKey(space.hotDir));
+      if (sharedPolicy) space.hotPublisher = structuredClone(sharedPolicy);
     }
     space.client = new StenoClient(space, { fetchImpl });
     space.assertAvailable = () => {

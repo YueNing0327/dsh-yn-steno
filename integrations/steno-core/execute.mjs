@@ -1,5 +1,6 @@
 import { getToolDefinitions, validateArguments } from './definitions.mjs';
 import { lookupHot, writeHotEntry } from './hot.mjs';
+import { verifyToken } from './space-plan.mjs';
 import { containsCredential, writeNote } from './write.mjs';
 import { safeError } from './client.mjs';
 
@@ -76,7 +77,11 @@ export async function executeTool(name, args = {}, { config, client, signal, leg
         if (config.enableHotTool === false || !config.hotEnabled || !config.hotDir) {
           throw new Error('Steno hot-layer is not configured or disabled');
         }
-        await config.check?.(signal);
+        signal?.throwIfAborted();
+        if (config.tokenFile && config.tokenDigest) {
+          try { verifyToken(config); }
+          catch (err) { throw new Error((config.id ? '[' + config.id + '] ' : '') + err.message); }
+        }
         config.checkHot?.();
         return success(lookupHot(config.hotDir, args.query));
       case 'hot_write':
@@ -89,9 +94,13 @@ export async function executeTool(name, args = {}, { config, client, signal, leg
         if (config.hotDryRun) {
           throw new Error('Steno hot-layer write is disabled when hotDryRun is enabled');
         }
-        await config.check?.(signal);
+        signal?.throwIfAborted();
+        if (config.tokenFile && config.tokenDigest) {
+          try { verifyToken(config); }
+          catch (err) { throw new Error((config.id ? '[' + config.id + '] ' : '') + err.message); }
+        }
         config.checkHot?.();
-        return success(writeHotEntry(args, { config }));
+        return success(await writeHotEntry(args, { config, signal }));
       default: throw new Error('Unknown tool');
     }
   } catch (error) {

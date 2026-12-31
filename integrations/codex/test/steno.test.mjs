@@ -208,13 +208,14 @@ test('actual hook command injects only on a verified main thread; no Stop collec
   for (let turn = 1; turn <= 25; turn += 1) {
     assert.equal(await fire('turn-' + turn), undefined);
   }
-  assert.deepEqual(requests.map(row => row.job), ['/health_check']);
+  // Local-disk hot reads do not require a backend HTTP health_check.
+  assert.deepEqual(requests.map(row => row.job), []);
   const built = buildMarketplace('codex', join(temp(t), 'marketplace'));
   const compact = await fire('two', { hook_event_name: 'SessionStart', source: 'compact' }, join(built, 'hooks'));
   assert.match(compact, /steno_write/);
   assert.equal(compact, startup);
   assert.equal(await fire('after-compact', {}, join(built, 'hooks')), undefined);
-  assert.deepEqual(requests.map(row => row.job), ['/health_check', '/health_check']);
+  assert.deepEqual(requests.map(row => row.job), []);
 
   // Fallback: when SessionStart did not succeed (no state file), the first
   // UserPromptSubmit injects once and all later turns stay silent with zero calls.
@@ -224,7 +225,7 @@ test('actual hook command injects only on a verified main thread; no Stop collec
   for (let turn = 2; turn <= 15; turn += 1) {
     assert.equal(await fire('fallback-' + turn, {}, join(built, 'hooks')), undefined);
   }
-  assert.deepEqual(requests.map(row => row.job), ['/health_check', '/health_check', '/health_check']);
+  assert.deepEqual(requests.map(row => row.job), []);
 });
 
 test('both installed entry points have a self-contained, identical core and a single tool namespace', t => {

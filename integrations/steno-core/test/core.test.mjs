@@ -86,16 +86,19 @@ test('query zero once, no invented subquery, min_score, file reads separate', as
   assert.deepEqual(calls.slice(-2).map(r => new URL(r.url).pathname), ['/list', '/load']);
 });
 
-test('hot reads authenticate and filter published relationships; no network for rejected overrides', async t => {
+test('hot reads work offline on local disk and filter published relationships; no network for rejected overrides', async t => {
   const { open, calls, state } = fixture(t);
   const { call } = open();
   const { value } = await call('steno_hot', { query: 'tea' });
   assert.deepEqual(value.persona, [{ id: 'U1', who: 'one' }]);
   assert.equal(value.public[0].constraint, 'one');
   assert.equal((await call('steno_hot', { readSpace: 'two' })).isError, true);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 0);
   state.down = true;
-  assert.equal((await call('steno_hot')).isError, true);
+  const offlineHot = await call('steno_hot');
+  assert.equal(offlineHot.isError, false);
+  assert.equal(offlineHot.value.rules[0].id, 'R1');
+  assert.equal(calls.length, 0);
 });
 
 test('explicit one-way shared reads fail closed on owner outage; no server launch', async t => {
