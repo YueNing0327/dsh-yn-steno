@@ -194,10 +194,20 @@ class DueRequest:
         self.daily_dir = daily_dir
         self.hits: set[str] = set()
         self.invalidated_ids: frozenset[str] = frozenset()
+        self.reserved_clues: dict[str, str] = {}
 
-    def apply(self, view: AuthorizedView, query: str, scores: Mapping[str, float] | None, statuses):
+    def apply(
+        self,
+        view: AuthorizedView,
+        query: str,
+        scores: Mapping[str, float] | None,
+        statuses,
+        *,
+        v4_idx: Any = None,
+    ):
         self.hits.clear()
         self.invalidated_ids = frozenset()
+        self.reserved_clues = {}
         if not view.records or self.now.year in (1, 9999):
             return view, scores
         index = self.cache.get(view, self.now, self.daily_dir)
@@ -208,30 +218,45 @@ class DueRequest:
         if gate and gate.arm == "full":
             excluded = excluded.union(rid for rid, status in (statuses or {}).items()
                                       if status in {"completed", "revoked", "withdrawn"})
+        from ..nextgen_v12.unified_recall import is_unified_index_enabled
         from .v4_index import apply_v4_due_incremental, build_v4_event_index, v4_due_index_enabled
 
-        v4_idx = build_v4_event_index(view, now_dt=self.now) if v4_due_index_enabled() else None
-        if v4_idx is not None and v4_idx.retracted_ids:
-            self.invalidated_ids = self.invalidated_ids | v4_idx.retracted_ids
-            excluded = excluded | v4_idx.retracted_ids
+        bypass_due = is_unified_index_enabled()
+        eff_v4_idx = (
+            (v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=self.now))
+            if v4_due_index_enabled()
+            else None
+        )
+        if eff_v4_idx is not None and eff_v4_idx.retracted_ids:
+            self.invalidated_ids = self.invalidated_ids | eff_v4_idx.retracted_ids
+            excluded = excluded | eff_v4_idx.retracted_ids
         ranked, clues = apply_due_time_boost(
-            index, query, self.now, scores or {}, exclude_ids=excluded, gate=gate,
+            index,
+            query,
+            self.now,
+            scores or {},
+            exclude_ids=excluded,
+            gate=gate,
+            bypass_score_overwrite=bypass_due,
         )
         aux_hits: set[str] = set()
-        if v4_idx is not None:
+        if eff_v4_idx is not None:
             ranked, clues, aux_hits = apply_v4_due_incremental(
-                v4_idx,
+                eff_v4_idx,
                 query=query,
                 base_scores=scores,
                 ranked=ranked,
                 clues=clues,
                 exclude_ids=excluded,
                 gate=gate,
+                bypass_score_overwrite=bypass_due,
             )
         if not clues and not aux_hits:
             return view, scores
         hit_ids = set(clues) | aux_hits
         self.hits = hit_ids
+        if bypass_due:
+            self.reserved_clues = {rid: clues.get(rid, "") for rid in hit_ids}
         records = tuple(
             replace(
                 r,
@@ -243,4 +268,4 @@ class DueRequest:
             )
             if r.record_id in hit_ids else r for r in view.records
         )
-        return replace(view, records=records), ranked
+        return replace(view, records=records), (scores if bypass_due else ranked)

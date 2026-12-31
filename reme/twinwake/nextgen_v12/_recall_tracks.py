@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from functools import lru_cache
 import math
+import re
 from threading import Lock
 from types import MappingProxyType
 from typing import Any, Sequence
@@ -45,6 +46,115 @@ from ._recall_utils import (
 
 _ORIG_TOKENIZE_LEXICAL = tokenize_lexical
 _ORIG_EXTRACT_HEAD_TOKENS = _extract_head_tokens
+_ASST_TAIL_NUM_RE = re.compile(r"\d+(?:[.,:/-]\d+)*")
+
+
+def _split_nonoverlap_asst_windows(
+    a_raw: str,
+    head_cap: int = 900,
+    tail_cap: int = 600,
+) -> tuple[str, str]:
+    """Split assistant text into strictly non-overlapping head/tail windows.
+
+    - `len(a_raw) <= head_cap`: `(a_raw, "")`
+    - `head_cap < len(a_raw) < head_cap + tail_cap` (`< 1500`): full coverage `(a_raw[:head_cap], a_raw[head_cap:])`
+    - `len(a_raw) >= head_cap + tail_cap` (`>= 1500`): disjoint `(a_raw[:head_cap], a_raw[-tail_cap:])`
+    """
+    if not a_raw:
+        return "", ""
+    n = len(a_raw)
+    if n <= head_cap:
+        return a_raw, ""
+    if n < head_cap + tail_cap:
+        return a_raw[:head_cap], a_raw[head_cap:]
+    return a_raw[:head_cap], a_raw[-tail_cap:]
+
+
+@lru_cache(maxsize=65536)
+def _asst_dual_window_stats_cached(
+    a_raw: str,
+    head_cap: int = 900,
+    tail_cap: int = 600,
+    use_cjk_stop: bool = True,
+) -> tuple[
+    str,
+    str,
+    int,
+    int,
+    Mapping[str, int],
+    Mapping[str, int],
+    frozenset[str],
+]:
+    """Static Layer-1 cache for non-overlapping assistant dual windows.
+
+    Returns `(a_head, a_tail, head_len, tail_len, asst_head_tf, asst_tail_tf, asst_tail_nums)`.
+    """
+    a_head, a_tail = _split_nonoverlap_asst_windows(a_raw, head_cap=head_cap, tail_cap=tail_cap)
+    head_toks = _tokenize_lexical_cached(a_head, use_cjk_stop) if a_head else ()
+    tail_toks = _tokenize_lexical_cached(a_tail, use_cjk_stop) if a_tail else ()
+    head_tf = MappingProxyType(Counter(head_toks))
+    tail_tf = MappingProxyType(Counter(tail_toks))
+    tail_nums = frozenset(_ASST_TAIL_NUM_RE.findall(a_tail)) if a_tail else frozenset()
+    return (
+        a_head,
+        a_tail,
+        len(head_toks),
+        len(tail_toks),
+        head_tf,
+        tail_tf,
+        tail_nums,
+    )
+
+
+@lru_cache(maxsize=65536)
+def _bm25f_turn_stats_nonoverlap_cached(
+    user: str,
+    a_raw: str,
+    d: str,
+    head_cap: int,
+    tail_cap: int,
+    use_cjk_stop: bool,
+) -> tuple[
+    str,
+    float,
+    float,
+    float,
+    Mapping[str, int],
+    Mapping[str, int],
+    Mapping[str, int],
+    tuple[str, ...],
+    Mapping[str, int],
+    Mapping[str, int],
+    frozenset[str],
+]:
+    u_toks = _tokenize_lexical_cached(user, use_cjk_stop)
+    h_toks = _extract_head_tokens_cached(user, a_raw[:800], d, use_cjk_stop)
+    a_head, a_tail, n_head, n_tail, head_tf, tail_tf, tail_nums = _asst_dual_window_stats_cached(
+        a_raw, head_cap, tail_cap, use_cjk_stop
+    )
+    assistant = f"{a_head}\n{a_tail}" if a_tail else a_head
+    cu = Counter(u_toks)
+    ch = Counter(h_toks)
+    if tail_tf:
+        ca_c = Counter(head_tf)
+        ca_c.update(tail_tf)
+        ca: Mapping[str, int] = MappingProxyType(ca_c)
+    else:
+        ca = head_tf
+    terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
+    return (
+        assistant,
+        float(len(u_toks)),
+        float(len(h_toks)),
+        float(n_head + n_tail),
+        MappingProxyType(cu),
+        MappingProxyType(ch),
+        ca,
+        terms,
+        head_tf,
+        tail_tf,
+        tail_nums,
+    )
 
 
 @lru_cache(maxsize=65536)
@@ -189,9 +299,16 @@ class FieldedBM25FClean:
         w_asst: float = 0.72,
         b_asst: float = 0.80,
         asst_char_cap: int = 900,
+        nonoverlap_dual_asst: bool = False,
+        asst_tail_cap: int = 600,
+        use_cjk_stop_override: bool | None = None,
     ) -> None:
         self.n_docs = len(turns)
         self.k1 = float(k1)
+        self.nonoverlap_dual_asst = bool(nonoverlap_dual_asst)
+        self.asst_head_tfs: list[Mapping[str, int]] = []
+        self.asst_tail_tfs: list[Mapping[str, int]] = []
+        self.asst_tail_nums: list[frozenset[str]] = []
 
         doc_tfs = []
         flat_fields: list[tuple[str, str]] = []
@@ -203,10 +320,77 @@ class FieldedBM25FClean:
         from ._p0b1_tracks import is_fix4_lex_graph_enabled
 
         use_dual_asst = is_fix4_lex_graph_enabled()
+        eff_cjk_stop = (
+            bool(use_cjk_stop_override)
+            if use_cjk_stop_override is not None
+            else (True if nonoverlap_dual_asst else use_dual_asst)
+        )
         use_fast_cache = (tokenize_lexical is _ORIG_TOKENIZE_LEXICAL) and (
             _extract_head_tokens is _ORIG_EXTRACT_HEAD_TOKENS
         )
-        if use_fast_cache:
+        if nonoverlap_dual_asst and use_fast_cache:
+            for idx, t in enumerate(turns):
+                user = _safe_str(t.get("user"))
+                a_raw = _safe_str(t.get("assistant"))
+                d = _safe_str(t.get("date") or _safe_str(t.get("time"))[:10])
+                (
+                    assistant,
+                    lu,
+                    lh,
+                    la,
+                    cu,
+                    ch,
+                    ca,
+                    terms,
+                    head_tf,
+                    tail_tf,
+                    tail_nums,
+                ) = _bm25f_turn_stats_nonoverlap_cached(
+                    user, a_raw, d, asst_char_cap, asst_tail_cap, eff_cjk_stop
+                )
+                flat_fields.append((user, assistant))
+                len_u[idx] = lu
+                len_h[idx] = lh
+                len_a[idx] = la
+                df_counter.update(terms)
+                doc_tfs.append((cu, ch, ca))
+                self.asst_head_tfs.append(head_tf)
+                self.asst_tail_tfs.append(tail_tf)
+                self.asst_tail_nums.append(tail_nums)
+        elif nonoverlap_dual_asst:
+            for idx, t in enumerate(turns):
+                user = _safe_str(t.get("user"))
+                u_toks = tokenize_lexical(user)
+                h_toks = _extract_head_tokens(t)
+                a_raw = _safe_str(t.get("assistant"))
+                a_head, a_tail = _split_nonoverlap_asst_windows(
+                    a_raw, head_cap=asst_char_cap, tail_cap=asst_tail_cap
+                )
+                assistant = f"{a_head}\n{a_tail}" if a_tail else a_head
+                h_a_toks = tokenize_lexical(a_head) if a_head else []
+                t_a_toks = tokenize_lexical(a_tail) if a_tail else []
+                flat_fields.append((user, assistant))
+
+                cu = Counter(u_toks)
+                ch = Counter(h_toks)
+                head_tf = MappingProxyType(Counter(h_a_toks))
+                tail_tf = MappingProxyType(Counter(t_a_toks))
+                ca_c = Counter(head_tf)
+                ca_c.update(tail_tf)
+                ca = MappingProxyType(ca_c)
+                tail_nums = frozenset(_ASST_TAIL_NUM_RE.findall(a_tail)) if a_tail else frozenset()
+
+                len_u[idx] = float(len(u_toks))
+                len_h[idx] = float(len(h_toks))
+                len_a[idx] = float(len(h_a_toks) + len(t_a_toks))
+
+                terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
+                df_counter.update(terms)
+                doc_tfs.append((cu, ch, ca))
+                self.asst_head_tfs.append(head_tf)
+                self.asst_tail_tfs.append(tail_tf)
+                self.asst_tail_nums.append(tail_nums)
+        elif use_fast_cache:
             for idx, t in enumerate(turns):
                 user = _safe_str(t.get("user"))
                 a_raw = _safe_str(t.get("assistant"))
@@ -1150,6 +1334,8 @@ class SessionBroadTrackClean:
         turns: Sequence[Mapping[str, Any]],
         turn_vecs: Any,
         turn_sessions: Sequence[str],
+        *,
+        session_aux: Any = None,
     ) -> None:
         self.n_docs = len(turns)
         self.turn_sessions = list(turn_sessions)
@@ -1171,12 +1357,39 @@ class SessionBroadTrackClean:
             (_safe_str(t.get("user")), _safe_str(t.get("assistant"))[:300]) for t in turns
         ]
         self._build_lock = Lock()
+        self._shared_session_aux: Any = session_aux
+        self._reused_shared_centroids: bool = False
         self._sess_vecs_val: Any = None
         self._sess_bm25_ready = False
         self._sess_lens_val: list[float] = []
         self._sess_postings_val: dict[str, list[tuple[int, int]]] = {}
         self._sess_idfs_val: dict[str, float] = {}
         self._avg_slen_val: float = 1.0
+
+    def bind_session_aux(self, session_aux: Any) -> None:
+        """Bind a precomputed `SessionAuxData` to reuse its single canonical session centroids."""
+        if session_aux is None:
+            return
+        with self._build_lock:
+            self._shared_session_aux = session_aux
+            if self._sess_vecs_val is None and getattr(session_aux, "centroids", None) is not None:
+                self._sess_vecs_val = self._materialize_from_session_aux(session_aux)
+                if self._sess_vecs_val is not None:
+                    self._reused_shared_centroids = True
+
+    def _materialize_from_session_aux(self, session_aux: Any) -> Any:
+        cents = getattr(session_aux, "centroids", None)
+        s2sid = getattr(session_aux, "sess_to_sid", None)
+        if cents is None or not isinstance(s2sid, Mapping):
+            return None
+        if not all(s in s2sid for s in self.sessions):
+            return None
+        if _HAS_NUMPY and isinstance(cents, np.ndarray):
+            if self.n_sessions == 0:
+                return np.zeros((0, cents.shape[1]), dtype=np.float64)
+            order = [int(s2sid[s]) for s in self.sessions]
+            return np.asarray(cents[order], dtype=np.float64)
+        return [list(cents[int(s2sid[s])]) for s in self.sessions]
 
     def _ensure_sess_vecs(self) -> Any:
         sv = self._sess_vecs_val
@@ -1185,6 +1398,12 @@ class SessionBroadTrackClean:
         with self._build_lock:
             if self._sess_vecs_val is not None:
                 return self._sess_vecs_val
+            if self._shared_session_aux is not None:
+                reused = self._materialize_from_session_aux(self._shared_session_aux)
+                if reused is not None:
+                    self._sess_vecs_val = reused
+                    self._reused_shared_centroids = True
+                    return self._sess_vecs_val
             clean_vecs = self._clean_vecs
             dim = _vec_dim(clean_vecs)
             if _HAS_NUMPY and isinstance(clean_vecs, np.ndarray):

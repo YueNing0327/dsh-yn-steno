@@ -187,8 +187,12 @@ def score_evidence_with_r4(
         _can_use_r5_d2,
         get_default_d2_h2_scorer,
         get_default_r4_scorer,
+        get_default_single_pool_prior_scorer,
         is_downstream_v2_enabled,
+        is_prior_available,
         is_r5_d2_enabled,
+        is_single_pool_prior_enabled,
+        is_unified_index_enabled,
         latest_authorized_evidence_id,
     )
 
@@ -218,6 +222,44 @@ def score_evidence_with_r4(
             "r4_reranker_active": False,
             "r4_model_version": scorer.model_version,
             "r4_scored_count": 0,
+        }
+
+    if is_single_pool_prior_enabled(env):
+        # Strict opt-in single-pool prior.pt path: NEVER silently fall back to R4.
+        if not is_prior_available():
+            raise RuntimeError("STENO_354_SINGLE_POOL_PRIOR=1 requested but torch or prior.pt is unavailable")
+        pool_mode = "unified5" if is_unified_index_enabled(env) else "rc2"
+        sp_scorer = get_default_single_pool_prior_scorer()
+        last_id = (
+            latest_authorized_evidence_id(eff_evidence_map)
+            if is_downstream_v2_enabled(env)
+            else None
+        )
+        sp_trace: dict[str, Any] = {}
+        scores = sp_scorer.score_evidence_map(
+            evidence_map=eff_evidence_map,
+            query=query,
+            q_vec=q_vec,
+            now=now,
+            pool_mode=pool_mode,
+            cutoff_turn=cutoff_turn,
+            top_k=top_k,
+            correction_protect=True,
+            trace=sp_trace,
+            preserve_last_id=last_id,
+        )
+        return scores, {
+            "r4_reranker_active": bool(scores),
+            "r4_model_version": sp_trace.get("executed_model", sp_scorer.model_version),
+            "r4_scored_count": len(scores),
+            "single_pool_prior_active": True,
+            "requested_model": sp_trace.get("requested_model"),
+            "executed_model": sp_trace.get("executed_model"),
+            "fallback_reason": sp_trace.get("fallback_reason"),
+            "feature_schema_hash": sp_trace.get("feature_schema_hash"),
+            "pool_hash": sp_trace.get("pool_hash"),
+            "ref_stat_k": sp_trace.get("ref_stat_k"),
+            "pool_mode": sp_trace.get("pool_mode"),
         }
 
     if is_r5_d2_enabled(env) and _can_use_r5_d2(eff_evidence_map, q_vec):

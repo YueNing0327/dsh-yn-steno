@@ -1,0 +1,1184 @@
+"""Comprehensive 0-LLM Unit Tests for Steno 3.5.4 Unified 5-Track Orthogonal Index & Single-Pool Prior Adapter.
+
+Strictly 100% synthetic scenarios (zero benchmark plaintext, zero network/LLM calls).
+Covers:
+  1. Default-OFF (`0`) 100% byte-exact zero-diff parity (pipeline, recall, reranker, lazy torch).
+  2. Deliverable 1 deterministic optimizations:
+     - Single `build_v4_event_index` per request reused across `due_runtime`, `l1_channels`, `l2_adjudicator`
+       (both single-query and multi-query).
+     - Merged single session centroid calculation (`SessionBroadTrackClean` + `SessionAuxData`).
+     - Non-overlapping dual assistant window (`<1500` full coverage, `>=1500` front 900 + back 600) +
+       `asst_head_tf / asst_tail_tf / asst_tail_nums` + intact `TrustedTokCache` 6-tuple contract.
+  3. Deliverable 2 `UnifiedRecallIndex` v2 (`STENO_354_UNIFIED_INDEX=1`):
+     - Exact closed-form quota accounting (`@120/@180/@240`, explicit time, ordering cue, ablations,
+       `drop_tracks` Equal-Seat Core-2 & single-track drop+refill).
+     - T1 `sem_rsa` on fixed Stage-1 Top-64/80 pure dialogue (excludes notes, `@120/@180/@240` scale
+       invariance, hub suppression lift, `<8 ms/q`).
+     - T3 `entity_event_2hop` dual-track DF (colloquial verb filter, strong anchors up to 120,
+       small-corpus `max(6,...)` floor, out-edge Top-24 truncation + `df^-0.85`), v4 `ev`/`ot`
+       virtual edges with L0 causality, `publish_seq <= cutoff_turn`, `max(ot) <= cutoff_turn`,
+       unique `(session_id, orig_turn)` mapping, zero unsigned note nodes in graph, and snapshot
+       signature invalidation on v4/`cutoff_turn` changes.
+     - T4B bypass reserved slot (`L0->L2->L3`) disabling BOTH `due_time_index.py` (`+0.50`) and
+       `v4_index.py` (`+0.30`) global score overwrites while delivering due items cleanly.
+     - T5 single `SessionAuxData`, high-entropy `>=0.92` / explicit broad `<=8`, independent sub-track
+       accounting, and same-family `<=1` consensus vote (`channel_consensus <= 5`).
+     - Three-layer safe cache `<1e-12` numerical parity across prefix append, revocation, edit/reschedule,
+       out-of-order insertion, and DF threshold crossing.
+  4. Deliverable 3 Single-Pool `prior.pt` Adapter (`STENO_354_SINGLE_POOL_PRIOR=1`):
+     - Explicit anchor `b_i^{prior} == background_scores(relevance, strength, kind, f, base)`.
+     - Arm B (single RC2 pool, zero dual-pool build) & Arm C (Unified 5-track single pool).
+     - `ref_stat_k=120` reference slicing eliminates `@120 -> @240` distribution shift on top-120 slice.
+     - Strict trace telemetry (`requested_model / executed_model / fallback_reason / feature_schema_hash /
+       pool_hash`) and ZERO silent fallback to R4.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import math
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from reme.twinwake.nextgen_v12 import (
+    ENV_DROP_TRACKS,
+    ENV_FIX4_LEX_GRAPH,
+    ENV_FRONTIER_ENABLED,
+    ENV_FRONTIER_RECENCY_K,
+    ENV_GA_ENABLED,
+    ENV_P0B1_ENABLED,
+    ENV_R5_D2_ENABLED,
+    ENV_RC2_ENABLED,
+    ENV_T5_QUOTA_240,
+    ENV_TEMP_QUOTA_240,
+    ENV_UNIFIED_INDEX,
+    MultiPathConfig,
+    MultiPathRecallIndex,
+    SessionAuxData,
+    SnapshotEpisodeAux,
+    UnifiedEntityEventGraph2Hop,
+    UnifiedRecallConfig,
+    UnifiedRecallIndex,
+    compute_sem_rsa,
+    compute_unified_quotas,
+    is_trusted_tok_cache,
+    is_unified_index_enabled,
+)
+from reme.twinwake.nextgen_v12._recall_tracks import (
+    FieldedBM25FClean,
+    SessionBroadTrackClean,
+    _asst_dual_window_stats_cached,
+    _split_nonoverlap_asst_windows,
+)
+from reme.twinwake.steno_v3 import (
+    PipelineProfile,
+    StenoV3Pipeline,
+    l1_channels,
+    l2_adjudicator,
+    pipeline as pipeline_mod,
+    score_evidence_with_r4,
+)
+from reme.twinwake.steno_v3 import due_runtime as due_runtime_mod
+from reme.twinwake.steno_v3 import v4_index as v4_mod
+from reme.twinwake.steno_v3.due_runtime import DueRequest, DueSnapshotCache
+from reme.twinwake.steno_v3.due_time_index import DueTimeIndex, apply_due_time_boost
+from reme.twinwake.steno_v3.r5_d2 import (
+    ENV_SINGLE_POOL_PRIOR,
+    SinglePoolPriorScorer,
+    is_prior_available,
+    is_single_pool_prior_enabled,
+    reset_single_pool_prior_scorer_cache,
+)
+from reme.twinwake.steno_v3.r5_d2.models import background_scores
+from reme.twinwake.steno_v3.v4_index import (
+    ENV_V4_DUE_INDEX,
+    ENV_V4_EVENT_BRIDGE,
+    apply_v4_due_incremental,
+    build_v4_event_index,
+)
+
+ALL_354_ENV_KEYS = (
+    ENV_UNIFIED_INDEX,
+    ENV_DROP_TRACKS,
+    ENV_TEMP_QUOTA_240,
+    ENV_T5_QUOTA_240,
+    ENV_SINGLE_POOL_PRIOR,
+    ENV_GA_ENABLED,
+    ENV_R5_D2_ENABLED,
+    ENV_RC2_ENABLED,
+    ENV_FRONTIER_ENABLED,
+    ENV_P0B1_ENABLED,
+    ENV_FIX4_LEX_GRAPH,
+    ENV_FRONTIER_RECENCY_K,
+    ENV_V4_DUE_INDEX,
+    ENV_V4_EVENT_BRIDGE,
+    "STENO_353_STAGE1_BUGFIX",
+    "STENO_351_CLOCK_GATE",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_354_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ALL_354_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    reset_single_pool_prior_scorer_cache()
+
+
+def _unit_vec(seed: int, dim: int = 1024) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal(dim).astype(np.float64)
+    return v / np.linalg.norm(v)
+
+
+def _make_turn(
+    tid: int,
+    *,
+    session: str = "s1",
+    ts: str = "2026-05-01T10:00:00Z",
+    known_at: str | None = None,
+    user: str = "Synthetic topic update",
+    assistant: str = "Noted and logged.",
+    authorized: bool = True,
+    orig_turn: int | None = None,
+    **extra,
+) -> dict:
+    t = {
+        "id": tid,
+        "authorized": authorized,
+        "session": session,
+        "session_id": session,
+        "date": ts[:10],
+        "time": ts,
+        "spoken_at": ts,
+        "known_at": known_at or ts,
+        "user": user,
+        "assistant": assistant,
+        "path": f"sessions/{session}.jsonl",
+        "start_line": orig_turn if orig_turn is not None else tid,
+        "end_line": orig_turn if orig_turn is not None else tid,
+        "turn": orig_turn if orig_turn is not None else tid,
+        "orig_turn": orig_turn if orig_turn is not None else tid,
+    }
+    t.update(extra)
+    return t
+
+
+def _make_synthetic_corpus(
+    n: int,
+    *,
+    dim: int = 64,
+    n_sessions: int = 10,
+    base_dt: datetime | None = None,
+) -> tuple[list[dict], np.ndarray, np.ndarray, str]:
+    dt0 = base_dt or datetime(2026, 4, 1, 9, 0, 0, tzinfo=timezone.utc)
+    q_vec = _unit_vec(777, dim)
+    topics = [
+        ("AtlasCluster AlphaNode latency budget reached 420ms in April.", "Logged AtlasCluster latency report."),
+        ("OrionPipeline BetaKey deployment scheduled on 2026-04-15.", "Scheduled OrionPipeline deployment."),
+        ("KestrelRouter GammaTag firmware patched with code KR902.", "Updated KestrelRouter firmware record."),
+        ("VegaStorage DeltaPod migration moved to 2026-04-22.", "Recorded VegaStorage migration date."),
+        ("PolarisCache EpsilonBox memory cap set to 64gb.", "Saved PolarisCache memory cap."),
+        ("ZephyrQueue ZetaNode throughput reached 8500qps.", "Noted ZephyrQueue throughput metric."),
+    ]
+    turns: list[dict] = []
+    vecs = np.zeros((n, dim), dtype=np.float64)
+    for i in range(1, n + 1):
+        dt = dt0 + timedelta(hours=i * 6)
+        ts = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        sess = f"sess_{(i - 1) % n_sessions + 1}"
+        u_base, a_base = topics[(i - 1) % len(topics)]
+        turns.append(
+            _make_turn(
+                i,
+                session=sess,
+                ts=ts,
+                user=f"Entry {i}: {u_base}",
+                assistant=f"{a_base} Reference ID M{i:04d}.",
+            )
+        )
+        v = _unit_vec(1000 + i, dim)
+        if i % 6 == 1:
+            v = 0.65 * q_vec + 0.35 * v
+            v = v / np.linalg.norm(v)
+        vecs[i - 1] = v
+    now_str = (dt0 + timedelta(hours=(n + 4) * 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return turns, vecs, q_vec, now_str
+
+
+def _make_evidence_map(n: int = 24, dim: int = 1024) -> tuple[dict[str, SimpleNamespace], np.ndarray, datetime]:
+    base_dt = datetime(2025, 3, 1, 9, 0, 0, tzinfo=timezone.utc)
+    q_vec = _unit_vec(9001, dim).astype(np.float32)
+    topics = [
+        ("Atlas budget plan was updated to 4200 dollars for Q2.", "Noted, the Atlas Q2 budget is now 4200 dollars."),
+        ("Orion migration deadline moved from April 3 to April 18.", "Updated Orion migration deadline to April 18."),
+        ("Kestrel deployment cluster uses region east-2.", "Recorded Kestrel region east-2."),
+        ("Vega storage archive rotates every 14 days.", "Logged Vega rotation schedule."),
+        ("Polaris cache latency audit completed on March 10.", "Saved Polaris latency audit notes."),
+        ("Zephyr queue worker pool expanded to 32 threads.", "Confirmed Zephyr worker count 32."),
+    ]
+    ev_map: dict[str, SimpleNamespace] = {}
+    for i in range(1, n + 1):
+        dt = base_dt + timedelta(hours=i * 3)
+        u_txt, a_txt = topics[(i - 1) % len(topics)]
+        u_full = f"[Turn {i}] {u_txt}"
+        a_full = f"{a_txt} Ref code R{i:03d}."
+        sess = f"sess_{(i - 1) // 4 + 1}"
+        v = _unit_vec(100 + i, dim).astype(np.float32)
+        if (i - 1) % len(topics) in (0, 1):
+            v = (0.65 * q_vec + 0.35 * v).astype(np.float32)
+            v = v / np.linalg.norm(v)
+        src = {
+            "source_id": f"c{i}",
+            "path": f"sessions/{sess}.jsonl",
+            "session": sess,
+            "session_id": sess,
+            "turn": i,
+            "time": dt.isoformat(),
+            "start_line": i,
+            "end_line": i,
+            "utterances": [
+                {"speaker": "user", "text": u_full},
+                {"speaker": "assistant", "text": a_full},
+            ],
+        }
+        ev_map[f"c{i}"] = SimpleNamespace(
+            source=src,
+            body=u_full,
+            chunk=SimpleNamespace(id=f"c{i}", path=src["path"], embedding=v, metadata={}),
+            first_time=dt,
+            last_time=dt,
+        )
+    now = base_dt + timedelta(hours=(n + 2) * 3)
+    return ev_map, q_vec, now
+
+
+# ---------------------------------------------------------------------------
+# 1. Default-OFF (`0`) Zero-Diff Compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_default_off_zero_diff(monkeypatch: pytest.MonkeyPatch):
+    assert not is_unified_index_enabled()
+    assert not is_single_pool_prior_enabled()
+
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(40, dim=32, n_sessions=6)
+    idx_unset = MultiPathRecallIndex(turns, vecs)
+    res_unset = idx_unset.retrieve("AtlasCluster latency", q_vec, now_str, cfg=MultiPathConfig.for_pool(120))
+
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "0")
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "0")
+    idx_zero = MultiPathRecallIndex(turns, vecs)
+    res_zero = idx_zero.retrieve("AtlasCluster latency", q_vec, now_str, cfg=MultiPathConfig.for_pool(120))
+
+    assert res_unset.turn_ids == res_zero.turn_ids
+    assert dict(res_unset.track_counts) == dict(res_zero.track_counts)
+    for c1, c2 in zip(res_unset.candidates, res_zero.candidates, strict=True):
+        assert dict(c1.features) == dict(c2.features)
+
+    # Pipeline zero-diff check (single-query and multi-query)
+    raw_recs = [
+        {
+            "id": f"t{i}",
+            "turn": i,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": i,
+            "end_line": i,
+            "timestamp": f"2026-05-01T{10 + i:02d}:00:00+08:00",
+            "known_at": f"2026-05-01T{10 + i:02d}:00:00+08:00",
+            "user": f"项目条目 {i}：AtlasCluster 第 {i} 次同步",
+            "assistant": f"已记录项目条目 {i}。",
+            "text": f"项目条目 {i}",
+        }
+        for i in range(1, 7)
+    ]
+    ext = {f"t{i}": 1.0 - 0.1 * i for i in range(1, 7)}
+    now_dt = datetime.fromisoformat("2026-05-02T09:00:00+08:00")
+    prof = PipelineProfile(max_primary=6, total_budget=2500)
+
+    monkeypatch.delenv(ENV_UNIFIED_INDEX, raising=False)
+    monkeypatch.delenv(ENV_SINGLE_POOL_PRIOR, raising=False)
+    r1 = StenoV3Pipeline(profile=prof).run(
+        query="AtlasCluster 同步情况",
+        raw_records=raw_recs,
+        now=now_dt,
+        external_rank_scores=ext,
+        request_id="req_fixed",
+    )
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "0")
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "0")
+    r2 = StenoV3Pipeline(profile=prof).run(
+        query="AtlasCluster 同步情况",
+        raw_records=raw_recs,
+        now=now_dt,
+        external_rank_scores=ext,
+        request_id="req_fixed",
+    )
+    assert r1.text == r2.text
+    assert r1.final_tokens == r2.final_tokens
+    assert r1.trace.l2_primary_ids == r2.trace.l2_primary_ids
+
+
+# ---------------------------------------------------------------------------
+# 2. Deliverable 1: Single V4EventIndex Build, Merged Centroids, Non-Overlap Dual Window
+# ---------------------------------------------------------------------------
+
+
+def test_v4_event_index_built_once_per_request_single_and_multi(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(ENV_V4_DUE_INDEX, "1")
+    monkeypatch.setenv(ENV_V4_EVENT_BRIDGE, "1")
+
+    today_iso = "2026-05-06"
+    now_dt = datetime.fromisoformat("2026-05-06T09:30:00+08:00")
+    records = [
+        {
+            "id": "t1",
+            "turn": 1,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T10:00:00+08:00",
+            "known_at": "2026-05-01T10:00:00+08:00",
+            "user": "2026年5月6日记得提醒我去口腔诊所复查。",
+            "assistant": "好的，记下了。",
+            "text": "2026年5月6日记得提醒我去口腔诊所复查。",
+        },
+        {
+            "id": "t2",
+            "turn": 2,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 2,
+            "end_line": 2,
+            "timestamp": "2026-05-02T10:00:00+08:00",
+            "known_at": "2026-05-02T10:00:00+08:00",
+            "user": "把口腔诊所复查改成上午10点。",
+            "assistant": "已更新。",
+            "text": "把口腔诊所复查改成上午10点。",
+        },
+        {
+            "id": "n1",
+            "turn": 2,
+            "path": "digest/direct/2026-05-02/n1.md",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-02T10:00:00+08:00",
+            "known_at": "2026-05-02T10:00:00+08:00",
+            "user": "",
+            "assistant": "",
+            "text": "口腔复查：2026-05-06上午10点。",
+            "ev": "dental_check",
+            "fc": "due",
+            "ot": [1, 2],
+            "due": {"d": today_iso, "s": "active"},
+            "publish_seq": 2,
+            "five4_op": "edit",
+            "extra": {
+                "_note_body": True,
+                "ev": "dental_check",
+                "fc": "due",
+                "ot": [1, 2],
+                "due": {"d": today_iso, "s": "active"},
+                "publish_seq": 2,
+                "five4_op": "edit",
+                "status": "active",
+            },
+        },
+    ]
+
+    call_count = 0
+    orig_build = v4_mod.build_v4_event_index
+
+    def spy_build(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(v4_mod, "build_v4_event_index", spy_build)
+
+    # Single query with DueRequest (same clock -> exactly 1 build across due + L1 dialogue + L1 verbatim + L2!)
+    call_count = 0
+    pipe = StenoV3Pipeline(
+        profile=PipelineProfile(max_primary=8, total_budget=3000),
+        due_request=DueRequest(DueSnapshotCache(), now_dt, "daily"),
+    )
+    res_sq = pipe.run(
+        query="口腔复查怎么安排的？",
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores={"t1": 0.9, "t2": 0.4},
+    )
+    assert res_sq.commit_ok
+    assert call_count == 1, f"Expected 1 build_v4_event_index call per single-query request, got {call_count}"
+
+    # Multi-query (2 queries) -> still exactly 1 build!
+    call_count = 0
+    res_mq = pipe.run_multi_query(
+        queries=["口腔复查怎么安排的？", "今天有什么提醒？"],
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores_list=[{"t1": 0.9, "t2": 0.4}, {"t1": 0.8, "t2": 0.5}],
+    )
+    assert res_mq.commit_ok
+    assert call_count == 1, f"Expected 1 build_v4_event_index call per multi-query request, got {call_count}"
+
+
+def test_merged_session_centroids_and_nonoverlap_dual_asst_window():
+    # 1. Non-overlapping dual assistant windows
+    short_a = "A" * 500
+    h0, t0 = _split_nonoverlap_asst_windows(short_a, 900, 600)
+    assert h0 == short_a and t0 == ""
+
+    mid_a = ("H" * 900) + ("M" * 400)  # len = 1300 < 1500 -> full coverage, ZERO overlap!
+    h1, t1 = _split_nonoverlap_asst_windows(mid_a, 900, 600)
+    assert len(h1) == 900 and len(t1) == 400
+    assert h1 + t1 == mid_a
+
+    long_a = ("H" * 900) + ("X" * 500) + ("T" * 590) + "9876543210"  # len = 2000 >= 1500 -> front 900 + back 600 disjoint!
+    h2, t2 = _split_nonoverlap_asst_windows(long_a, 900, 600)
+    assert len(h2) == 900 and len(t2) == 600
+    assert "X" not in h2 and "X" not in t2
+    assert t2.endswith("9876543210")
+
+    _, _, n_h, n_t, head_tf, tail_tf, tail_nums = _asst_dual_window_stats_cached(
+        "HeadAlpha " * 120 + "MiddleSkip " * 120 + "TailBeta 2026 4200", 900, 600, True
+    )
+    assert n_h > 0 and n_t > 0
+    assert "headalpha" in head_tf and "tailbeta" not in head_tf
+    assert "tailbeta" in tail_tf and "headalpha" not in tail_tf
+    assert "2026" in tail_nums and "4200" in tail_nums
+
+    # FieldedBM25FClean with nonoverlap_dual_asst=True exposes head/tail TFs and nums without breaking TrustedTokCache
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(16, dim=32, n_sessions=4)
+    turns[0]["assistant"] = "HeadMarker " * 100 + "MidIgnored " * 120 + "TailMarker 778899"
+    bm = FieldedBM25FClean(turns, nonoverlap_dual_asst=True)
+    assert "headmarker" in bm.asst_head_tfs[0]
+    assert "tailmarker" in bm.asst_tail_tfs[0]
+    assert "778899" in bm.asst_tail_nums[0]
+    assert bm.score_all("TailMarker 778899")[0] > 0.0
+
+    # TrustedTokCache remains strict 6-tuple contract
+    u_idx = UnifiedRecallIndex(turns, vecs)
+    res = u_idx.retrieve("HeadMarker", q_vec, now_str)
+    assert is_trusted_tok_cache(res.visible_tok_cache)
+    sample_row = res.visible_tok_cache[1]
+    assert isinstance(sample_row, tuple) and len(sample_row) == 6
+
+    # 2. Merged session centroids: SessionBroadTrackClean reuses SessionAuxData without recomputing
+    aux = SnapshotEpisodeAux(turns, [t["session"] for t in turns], [t["id"] for t in turns], vecs)
+    sc_aux = aux.get_session_aux()
+    sb = SessionBroadTrackClean(turns, vecs, [t["session"] for t in turns], session_aux=sc_aux)
+    sv = sb.sess_vecs
+    assert sb._reused_shared_centroids is True
+    assert sv.shape == (4, 32)
+    # Check centroid numerical parity
+    for s_id, s_name in enumerate(sb.sessions):
+        np.testing.assert_allclose(sv[s_id], sc_aux.centroids[sc_aux.sess_to_sid[s_name]], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 3. Deliverable 2: Unified 5-Track Orthogonal Index v2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target_pool", [120, 180, 240])
+@pytest.mark.parametrize("has_explicit_time", [False, True])
+@pytest.mark.parametrize("has_ordering", [False, True])
+def test_unified_quota_exact_closure_and_core2_floor(
+    target_pool: int, has_explicit_time: bool, has_ordering: bool
+):
+    q = compute_unified_quotas(
+        target_pool,
+        target_pool,
+        has_explicit_q_time=has_explicit_time,
+        has_ordering_cue=has_ordering,
+        has_broad_eligible=True,
+    )
+    assert q["core_base_cap"] + q["t3"] + q["t4a"] + q["t5"] == target_pool
+    assert q["core_base_cap"] >= math.ceil(0.55 * target_pool)
+    assert q["recency_tail"] + q["ctx_episode"] + q["episode_spine"] + q["session_broad"] <= q["t5"]
+    if not has_explicit_time and not has_ordering:
+        assert q["t4a"] == 0
+    if not has_explicit_time and has_ordering:
+        assert q["t4a"] <= 10
+
+
+def test_unified_quota_ablations_and_equal_seat_core2():
+    # Equal-Seat Core-2 ablation (drop T3, T4, T5 -> 100% seats returned to Core-2)
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(260, dim=32, n_sessions=12)
+    u_idx = UnifiedRecallIndex(turns, vecs)
+
+    cfg_core2 = UnifiedRecallConfig.for_pool(240, drop_tracks=frozenset({"T3", "T4", "T5"}))
+    res_core2 = u_idx.retrieve("AtlasCluster latency 2026-04-15", q_vec, now_str, cfg=cfg_core2)
+    assert res_core2.pool_size == 240
+    assert sum(res_core2.track_counts.values()) == 240
+    assert res_core2.track_counts["base_core"] + res_core2.track_counts["base_backfill"] == 240
+    assert res_core2.track_counts["entity_event_2hop"] == 0
+    assert res_core2.track_counts["temporal_due"] == 0
+    assert res_core2.track_counts["recency_tail"] == 0
+    assert res_core2.track_counts["episode_spine"] == 0
+
+    # Explicit-time ablation levels 36 / 64 / 101 and T5 ablation levels 22 / 32 / 50
+    for temp_q in (36, 64, 101):
+        q_exp = compute_unified_quotas(
+            240, 240, has_explicit_q_time=True, has_ordering_cue=False, has_broad_eligible=False,
+            explicit_temp_quota_240=temp_q,
+        )
+        assert q_exp["t4a"] == temp_q
+        assert q_exp["core_base_cap"] + q_exp["t3"] + q_exp["t4a"] + q_exp["t5"] == 240
+
+    for t5_q in (22, 32, 50):
+        q_noexp = compute_unified_quotas(
+            240, 240, has_explicit_q_time=False, has_ordering_cue=False, has_broad_eligible=False,
+            t5_quota_240=t5_q,
+        )
+        assert q_noexp["t5"] == t5_q
+        assert q_noexp["core_base_cap"] + q_noexp["t3"] + q_noexp["t4a"] + q_noexp["t5"] == 240
+
+    # Runtime exact closure: unused aux seats returned 100% to Core-2
+    res_full = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, cfg=UnifiedRecallConfig.for_pool(240))
+    assert res_full.pool_size == 240
+    assert sum(res_full.track_counts.values()) == 240
+    # Same-family consensus strictly bounded in [0, 5]
+    for c in res_full.candidates:
+        assert 0.0 <= c.features["channel_consensus"] <= 5.0
+
+
+def test_t1_sem_rsa_scale_invariance_note_exclusion_and_latency():
+    dim = 1024
+    n = 260
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(n, dim=dim, n_sessions=12)
+
+    # Inject 5 unsigned notes with very high dense cosine to q_vec: must be EXCLUDED from sem_rsa competition!
+    for k in range(5):
+        turns[k]["_note_body"] = True
+        turns[k]["path"] = f"digest/direct/2026-04-01/n{k}.md"
+        vecs[k] = q_vec
+
+    # Construct a generic hub (aligned with centroid of 30 peers) vs specific match (aligned with q_vec)
+    hub_dir = _unit_vec(5555, dim)
+    spec_dir = _unit_vec(6666, dim)
+    # Orthogonalize spec_dir against hub_dir
+    spec_dir = spec_dir - np.dot(spec_dir, hub_dir) * hub_dir
+    spec_dir /= np.linalg.norm(spec_dir)
+    q_custom = 0.72 * spec_dir + 0.69397 * hub_dir
+    q_custom /= np.linalg.norm(q_custom)
+
+    # 30 peer turns cluster around hub_dir
+    for i in range(10, 40):
+        v = 0.90 * hub_dir + 0.10 * _unit_vec(8000 + i, dim)
+        vecs[i] = v / np.linalg.norm(v)
+    # Turn 6 is a generic hub with same cosine to q as Turn 7 (specific)
+    vecs[6] = hub_dir.copy()
+    vecs[7] = (0.69397 * spec_dir + 0.72 * _unit_vec(9999, dim))
+    vecs[7] = vecs[7] / np.linalg.norm(vecs[7])
+    # Ensure exact similar raw dense cosine for hub (idx 6) vs specific (idx 7)
+    vecs[7] = (0.72 * q_custom + 0.69397 * _unit_vec(9123, dim))
+    vecs[7] = vecs[7] / np.linalg.norm(vecs[7])
+    vecs[6] = (0.72 * q_custom + 0.69397 * hub_dir)
+    vecs[6] = vecs[6] / np.linalg.norm(vecs[6])
+
+    u_idx = UnifiedRecallIndex(turns, vecs)
+
+    # Verify scale invariance across @120 / @180 / @240 for candidates in RSA Top-80
+    res_120 = u_idx.retrieve("AtlasCluster", q_custom, now_str, cfg=UnifiedRecallConfig.for_pool(120, rsa_top_k=80))
+    res_180 = u_idx.retrieve("AtlasCluster", q_custom, now_str, cfg=UnifiedRecallConfig.for_pool(180, rsa_top_k=80))
+    res_240 = u_idx.retrieve("AtlasCluster", q_custom, now_str, cfg=UnifiedRecallConfig.for_pool(240, rsa_top_k=80))
+
+    map_120 = {c.turn_id: c.features for c in res_120.candidates}
+    map_180 = {c.turn_id: c.features for c in res_180.candidates}
+    map_240 = {c.turn_id: c.features for c in res_240.candidates}
+
+    # Unsigned notes (tid 1..5) must NEVER be in_rsa_top80
+    for note_tid in range(1, 6):
+        if note_tid in map_240:
+            assert map_240[note_tid]["in_rsa_top80"] == 0.0
+            assert map_240[note_tid]["sem_rsa_score"] == 0.0
+
+    # Any dialogue turn in RSA Top-80 has IDENTICAL sem_rsa_score / z / lift across @120, @180, @240!
+    rsa_tids_120 = [tid for tid, f in map_120.items() if f["in_rsa_top80"] == 1.0]
+    assert len(rsa_tids_120) == 80
+    for tid in rsa_tids_120:
+        assert abs(map_120[tid]["sem_rsa_score"] - map_180[tid]["sem_rsa_score"]) < 1e-12
+        assert abs(map_120[tid]["sem_rsa_score"] - map_240[tid]["sem_rsa_score"]) < 1e-12
+        assert abs(map_120[tid]["sem_rsa_lift"] - map_240[tid]["sem_rsa_lift"]) < 1e-12
+
+    # Specific turn (tid=8, idx=7) gets higher RSA lift than generic hub (tid=7, idx=6)
+    assert map_240[8]["sem_rsa_lift"] > map_240[7]["sem_rsa_lift"]
+
+    # Latency check on 80 pure dialogue x 1024-d: must be < 8 ms/q (median of 5 warm runs)
+    unit_v32 = vecs.astype(np.float32)
+    is_note = [bool(t.get("_note_body")) for t in turns]
+    is_daily = [False] * n
+    order = list(range(n))
+    # Warmup once
+    compute_sem_rsa(q_custom, unit_v32, order, is_note, is_daily, top_k=80, tau=0.08, iters=2)
+    lat_ms = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        compute_sem_rsa(q_custom, unit_v32, order, is_note, is_daily, top_k=80, tau=0.08, iters=2)
+        lat_ms.append((time.perf_counter() - t0) * 1000.0)
+    assert sorted(lat_ms)[2] < 8.0, f"sem_rsa too slow: {lat_ms}"
+
+
+def test_t3_dual_df_small_corpus_out_edge_cap_and_v4_virtual_edges():
+    # 1. Small corpus (N=12) MUST keep graph connectivity via max(6, ...) floor
+    small_turns = []
+    for i in range(1, 13):
+        sess = f"s{(i - 1) % 4 + 1}"
+        # Share proper entity "ProjectNimbus" across 4 turns in different sessions (df=4 <= floor 6)
+        # Share colloquial Chinese verb "觉得" across all 12 turns -> must be filtered!
+        body = "我觉得 ProjectNimbus 需要推进" if i <= 4 else "我觉得今天天气普通"
+        small_turns.append(_make_turn(i, session=sess, user=body, ts=f"2026-04-{i:02d}T10:00:00Z"))
+    g_small = UnifiedEntityEventGraph2Hop(
+        small_turns, [t["session"] for t in small_turns], [False] * 12, [False] * 12
+    )
+    assert g_small.max_df_plain == 6
+    assert g_small.max_df_strong == 6
+    assert "projectnimbus" in g_small.e2p
+    assert "觉得" not in g_small.e2p
+
+    # 2. Out-edge Top-24 truncation + df^-0.85 damping (strong anchor df=40 survives, out-edges capped at 24)
+    big_turns = []
+    for i in range(1, 201):
+        sess = f"s{(i - 1) % 10 + 1}"
+        txt = "CoreSystemX99 checkpoint passed" if i <= 40 else f"Unrelated filler item {i}"
+        big_turns.append(_make_turn(i, session=sess, user=txt, ts="2026-04-01T10:00:00Z"))
+    g_big = UnifiedEntityEventGraph2Hop(
+        big_turns, [t["session"] for t in big_turns], [False] * 200, [False] * 200, out_edge_cap=24, degree_gamma=0.85
+    )
+    assert "coresystemx99" in g_big.e2p
+    assert len(g_big.e2p["coresystemx99"]) == 24
+    assert abs(g_big.e_deg_penalty["coresystemx99"] - (40 ** -0.85)) < 1e-12
+
+    # 3. V4 virtual edges: L0 causality, publish_seq/max(ot) <= cutoff_turn, unique (sess, orig_turn), ZERO note nodes!
+    v4_turns = [
+        _make_turn(1, session="s1", orig_turn=1, ts="2026-04-01T10:00:00Z", user="最初预约在周二体检。"),
+        _make_turn(2, session="s1", orig_turn=2, ts="2026-04-02T10:00:00Z", user="后来改到了周五上午体检。"),
+        _make_turn(3, session="s1", orig_turn=3, ts="2026-04-03T10:00:00Z", user="未来轮次：取消体检。"),
+        # Ambiguous duplicate (session="s2", orig_turn=10) -> MUST NOT be linked!
+        _make_turn(4, session="s2", orig_turn=10, ts="2026-04-01T11:00:00Z", user="重复编号轮次A"),
+        _make_turn(5, session="s2", orig_turn=10, ts="2026-04-01T12:00:00Z", user="重复编号轮次B"),
+        # Valid v4 note linking ot=[1, 2], publish_seq=2 (<= cutoff_turn=2)
+        _make_turn(
+            6,
+            session="s1",
+            orig_turn=2,
+            ts="2026-04-02T10:00:00Z",
+            user="",
+            assistant="",
+            path="digest/direct/2026-04-02/n_valid.md",
+            _note_body=True,
+            ev="medical_exam",
+            ot=[1, 2],
+            publish_seq=2,
+        ),
+        # Future-publish_seq v4 note (publish_seq=3 > cutoff_turn=2) -> MUST NOT leak!
+        _make_turn(
+            7,
+            session="s1",
+            orig_turn=3,
+            ts="2026-04-02T10:00:00Z",
+            user="",
+            assistant="",
+            path="digest/direct/2026-04-02/n_future_pub.md",
+            _note_body=True,
+            ev="future_secret_ev",
+            ot=[1, 2],
+            publish_seq=3,
+        ),
+        # Future-ot v4 note (max(ot)=3 > cutoff_turn=2) -> MUST NOT leak!
+        _make_turn(
+            8,
+            session="s1",
+            orig_turn=2,
+            ts="2026-04-02T10:00:00Z",
+            user="",
+            assistant="",
+            path="digest/direct/2026-04-02/n_future_ot.md",
+            _note_body=True,
+            ev="future_ot_ev",
+            ot=[1, 3],
+            publish_seq=2,
+        ),
+        # Note targeting ambiguous (s2, 10) -> must not resolve
+        _make_turn(
+            9,
+            session="s2",
+            orig_turn=10,
+            ts="2026-04-02T10:00:00Z",
+            user="",
+            assistant="",
+            path="digest/direct/2026-04-02/n_ambig.md",
+            _note_body=True,
+            ev="ambig_ev",
+            ot=[10],
+            publish_seq=2,
+        ),
+    ]
+    note_flags = [bool(t.get("_note_body")) for t in v4_turns]
+    g_v4 = UnifiedEntityEventGraph2Hop(
+        v4_turns,
+        [t["session"] for t in v4_turns],
+        note_flags,
+        [False] * len(v4_turns),
+        cutoff_turn=2,
+    )
+    assert "__v4_ev__:medical_exam" in g_v4.e2p
+    assert "__v4_ev__:future_secret_ev" not in g_v4.e2p
+    assert "__v4_ev__:future_ot_ev" not in g_v4.e2p
+    assert "__v4_ev__:ambig_ev" not in g_v4.e2p
+    # Strictly ZERO unsigned note nodes in graph!
+    for e_key, edges in g_v4.e2p.items():
+        for local_i, _w in edges:
+            assert not note_flags[local_i], f"Unsigned note index {local_i} leaked into graph edge {e_key}"
+    # Linked turns for medical_exam are strictly dialogue turns 0 (tid=1) and 1 (tid=2)
+    assert {idx for idx, _ in g_v4.e2p["__v4_ev__:medical_exam"]} == {0, 1}
+
+    # Snapshot signature invalidates when v4 field or cutoff_turn changes
+    u_idx = UnifiedRecallIndex(v4_turns, None)
+    r_cut2 = u_idx.retrieve("体检", None, "2026-04-05T00:00:00Z", cutoff_turn=2)
+    r_cut3 = u_idx.retrieve("体检", None, "2026-04-05T00:00:00Z", cutoff_turn=3)
+    assert len(r_cut2.elig_global_indices) < len(r_cut3.elig_global_indices)
+    # Mutate v4 ev field in place -> Layer 2 cache MUST miss and rebuild!
+    stats_before = u_idx.get_cache_stats()
+    v4_turns[5]["ev"] = "medical_exam_renamed"
+    u_idx.retrieve("体检", None, "2026-04-05T00:00:00Z", cutoff_turn=2)
+    assert u_idx.get_cache_stats()["layer2_misses"] == stats_before["layer2_misses"] + 1
+
+
+def test_t4b_bypass_reserved_slot_disables_global_score_overwrites(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    monkeypatch.setenv(ENV_V4_DUE_INDEX, "1")
+
+    today_iso = "2026-05-06"
+    now_dt = datetime.fromisoformat("2026-05-06T09:30:00+08:00")
+
+    # 1. Direct unit check on due_time_index.apply_due_time_boost(bypass_score_overwrite=True)
+    dti = DueTimeIndex()
+    dti.ingest_records(
+        [
+            {
+                "id": "t_due_native",
+                "path": "sessions/s1.jsonl",
+                "session_id": "s1",
+                "timestamp": "2026-05-01T10:00:00+08:00",
+                "turn": 1,
+                "start_line": 1,
+                "user": "2026年5月6日记得提醒我交物业费。",
+                "assistant": "好的。",
+                "text": "2026年5月6日记得提醒我交物业费。",
+            }
+        ]
+    )
+    base_scores = {"t_top": 10.0, "t_due_native": 1.0}
+    ranked_bypass, clues_bypass = apply_due_time_boost(
+        dti, "早上好，聊点别的", now_dt, base_scores, bypass_score_overwrite=True
+    )
+    assert "t_due_native" in clues_bypass
+    assert ranked_bypass["t_due_native"] == 1.0  # NO +0.50 overwrite!
+
+    # 2. Direct unit check on v4_index.apply_v4_due_incremental(bypass_score_overwrite=True)
+    records = [
+        {
+            "id": "t_top",
+            "turn": 1,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T08:00:00+08:00",
+            "known_at": "2026-05-01T08:00:00+08:00",
+            "user": "平时每天早上都会喝一杯无糖美式。",
+            "assistant": "好的。",
+            "text": "平时每天早上都会喝一杯无糖美式。",
+        },
+        {
+            "id": "t_due_v4",
+            "turn": 2,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 2,
+            "end_line": 2,
+            "timestamp": "2026-05-01T09:00:00+08:00",
+            "known_at": "2026-05-01T09:00:00+08:00",
+            "user": "2026年5月6日记得提醒我去拿体检报告。",
+            "assistant": "记下了。",
+            "text": "2026年5月6日记得提醒我去拿体检报告。",
+        },
+        {
+            "id": "n_due_v4",
+            "turn": 2,
+            "path": "digest/direct/2026-05-01/n_due_v4.md",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T09:00:00+08:00",
+            "known_at": "2026-05-01T09:00:00+08:00",
+            "user": "",
+            "assistant": "",
+            "text": "体检报告：2026-05-06领取。",
+            "ev": "health_report",
+            "fc": "due",
+            "ot": [2],
+            "due": {"d": today_iso, "s": "active"},
+            "publish_seq": 2,
+            "extra": {
+                "_note_body": True,
+                "ev": "health_report",
+                "fc": "due",
+                "ot": [2],
+                "due": {"d": today_iso, "s": "active"},
+                "publish_seq": 2,
+                "status": "active",
+            },
+        },
+    ]
+
+    # End-to-end pipeline test: external_rank_scores stays UNMODIFIED, primary top-1 stays t_top,
+    # yet t_due_v4 is still delivered via L0->L2->L3 bypass reserved slot + date clue!
+    ext = {"t_top": 10.0}
+    due_req = DueRequest(DueSnapshotCache(), now_dt, "daily")
+    res = StenoV3Pipeline(
+        profile=PipelineProfile(max_primary=1, dynamic_primary_k=False, total_budget=3000),
+        due_request=due_req,
+    ).run(
+        query="早上好，今天状态如何？",
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores=ext,
+    )
+    assert res.commit_ok
+    assert res.trace.l2_primary_ids[0] == "t_top"  # Primary ranking NOT hijacked by +0.50/+0.30!
+    assert "t_due_v4" in due_req.reserved_clues
+    assert "体检报告" in res.text
+    assert len(res.plan.p2_date_clues) >= 1
+
+
+def test_t5_high_entropy_broad_and_same_family_consensus_cap():
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(150, dim=32, n_sessions=15)
+    u_idx = UnifiedRecallIndex(turns, vecs)
+
+    # Explicit summary query triggers session_broad <= 8
+    res_broad = u_idx.retrieve(
+        "Please summarize our conversations over time",
+        q_vec,
+        now_str,
+        cfg=UnifiedRecallConfig.for_pool(180),
+    )
+    assert res_broad.track_counts["session_broad"] <= 8
+    assert res_broad.session_broad_triggered is True
+    for c in res_broad.candidates:
+        assert c.features["channel_consensus"] <= 5.0
+
+    # Non-summary focused query with low entropy does NOT trigger session_broad
+    focused_vec = vecs[0].copy()
+    for i in range(1, 150):
+        if turns[i]["session"] == turns[0]["session"]:
+            vecs[i] = focused_vec
+        else:
+            vecs[i] = -focused_vec * 0.1 + _unit_vec(5000 + i, 32)
+            vecs[i] /= np.linalg.norm(vecs[i])
+    u_idx2 = UnifiedRecallIndex(turns, vecs)
+    res_narrow = u_idx2.retrieve("AtlasCluster", focused_vec, now_str, cfg=UnifiedRecallConfig.for_pool(120))
+    assert res_narrow.track_counts["session_broad"] == 0
+    assert res_narrow.session_broad_triggered is False
+
+
+def test_three_layer_cache_parity_under_1e12():
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(50, dim=32, n_sessions=6)
+    # Give tail turns 18..21 disjoint unique tokens so prefix 0..17 -> 0..21 keeps max_df=(6,6) and crosses no DF threshold
+    for idx in range(18, 22):
+        turns[idx]["user"] = f"UniqueAppendTopic{idx} solo{idx} probe{idx}"
+        turns[idx]["assistant"] = f"Ack{idx} ok{idx}."
+    u_idx = UnifiedRecallIndex(turns, vecs)
+
+    # Step 1: initial prefix (0..17, N=18 -> max_df_plain=6, max_df_strong=6)
+    elig_prefix = list(range(18))
+    u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_prefix)
+    assert u_idx.get_cache_stats()["layer3_full_rebuilds"] == 1
+
+    # Step 2: monotonic prefix append within stable DF thresholds (0..21, N=22) -> Layer 3 incremental reuse
+    elig_append = list(range(22))
+    r_inc = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_append)
+    assert u_idx.get_cache_stats()["layer3_incremental_reuses"] >= 1
+
+    # From-scratch reference on exact same visible turns -> strictly < 1e-12 parity
+    fresh_idx = UnifiedRecallIndex(turns, vecs)
+    r_fresh = fresh_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_append)
+    assert r_inc.turn_ids == r_fresh.turn_ids
+    for c_inc, c_fr in zip(r_inc.candidates, r_fresh.candidates, strict=True):
+        assert c_inc.sources == c_fr.sources
+        assert c_inc.entry_source == c_fr.entry_source
+        for fk, fv in c_inc.features.items():
+            assert abs(fv - c_fr.features[fk]) < 1e-12, f"Parity mismatch on {fk}: {fv} vs {c_fr.features[fk]}"
+
+    # Step 2b: prefix append crossing DF threshold (0..40, N=41 -> max_df_strong shifts 6 -> 10) -> auto full rebuild
+    rebuilds_before = u_idx.get_cache_stats()["layer3_full_rebuilds"]
+    elig_wide = list(range(41))
+    r_df_cross = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_wide)
+    assert u_idx.get_cache_stats()["layer3_full_rebuilds"] == rebuilds_before + 1
+    r_df_fresh = UnifiedRecallIndex(turns, vecs).retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_wide)
+    assert r_df_cross.turn_ids == r_df_fresh.turn_ids
+    for c1, c2 in zip(r_df_cross.candidates, r_df_fresh.candidates, strict=True):
+        for fk in c1.features:
+            assert abs(c1.features[fk] - c2.features[fk]) < 1e-12
+
+    # Step 3: Revocation (remove index 5 from elig_wide) -> auto full rebuild & <1e-12 parity
+    rebuilds_before = u_idx.get_cache_stats()["layer3_full_rebuilds"]
+    elig_revoked = [i for i in elig_wide if i != 5]
+    r_rev = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_revoked)
+    assert u_idx.get_cache_stats()["layer3_full_rebuilds"] == rebuilds_before + 1
+    r_rev_fresh = UnifiedRecallIndex(turns, vecs).retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_revoked)
+    assert r_rev.turn_ids == r_rev_fresh.turn_ids
+    for c1, c2 in zip(r_rev.candidates, r_rev_fresh.candidates, strict=True):
+        for fk in c1.features:
+            assert abs(c1.features[fk] - c2.features[fk]) < 1e-12
+
+    # Step 4: Edit/reschedule in place -> auto full rebuild & <1e-12 parity
+    rebuilds_before = u_idx.get_cache_stats()["layer3_full_rebuilds"]
+    turns[10]["user"] = "Rescheduled AtlasCluster BetaKey to 2026-04-28"
+    r_edit = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_wide)
+    assert u_idx.get_cache_stats()["layer3_full_rebuilds"] == rebuilds_before + 1
+    r_edit_fresh = UnifiedRecallIndex(turns, vecs).retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_wide)
+    assert r_edit.turn_ids == r_edit_fresh.turn_ids
+    for c1, c2 in zip(r_edit.candidates, r_edit_fresh.candidates, strict=True):
+        for fk in c1.features:
+            assert abs(c1.features[fk] - c2.features[fk]) < 1e-12
+
+    # Step 5: Out-of-order timestamp append -> auto full rebuild & <1e-12 parity
+    rebuilds_before = u_idx.get_cache_stats()["layer3_full_rebuilds"]
+    turns[42]["spoken_at"] = "2026-04-01T00:00:00Z"
+    turns[42]["time"] = "2026-04-01T00:00:00Z"
+    elig_ooo = elig_wide + [42]
+    r_ooo = u_idx.retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_ooo)
+    assert u_idx.get_cache_stats()["layer3_full_rebuilds"] == rebuilds_before + 1
+    r_ooo_fresh = UnifiedRecallIndex(turns, vecs).retrieve("AtlasCluster latency", q_vec, now_str, elig_indices=elig_ooo)
+    assert r_ooo.turn_ids == r_ooo_fresh.turn_ids
+
+
+# ---------------------------------------------------------------------------
+# 4. Deliverable 3: Single-Pool `prior.pt` Adapter (NumPy + PyTorch)
+# ---------------------------------------------------------------------------
+
+
+def test_ref_stat_k_120_numpy_feature_invariance_and_no_silent_r4_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Verify ref_stat_k=120 invariance in pure NumPy (always runs even without torch) + fail-closed R4 check."""
+    from reme.twinwake.nextgen_v12 import _reranker_features as rf
+    from reme.twinwake.nextgen_v12 import v12_bridge
+    from reme.twinwake.steno_v3.r5_d2.features import Pool, context_features, matching_features, term_features
+
+    ev_map, q_vec, now = _make_evidence_map(n=160, dim=1024)
+    snap, eff_q, now_str = v12_bridge._build_unified_v12_snapshot(ev_map, now=now, q_vec=q_vec)
+    mp_160 = snap.mp_index.retrieve(
+        "Atlas budget plan Q2", eff_q, now_str, cfg=UnifiedRecallConfig.for_pool(160)
+    )
+    mp_120 = replace(
+        mp_160,
+        candidates=mp_160.candidates[:120],
+        turn_ids=mp_160.turn_ids[:120],
+        pool_size=120,
+    )
+
+    rows_120 = rf.build_reranker_candidates(mp_120, None, mp_120.elig_global_indices)
+    rows_160 = rf.build_reranker_candidates(mp_160, None, mp_160.elig_global_indices)
+    keys_120 = [snap.tid_to_cid[int(c["tid"])] for c in rows_120]
+    keys_160 = [snap.tid_to_cid[int(c["tid"])] for c in rows_160]
+    vecs = np.asarray(snap.mp_index.turn_vecs)
+
+    j120, _ = rf.extract_joint_pool_features(
+        "Atlas budget plan Q2", rows_120, mp_120.visible_idfs, len(mp_120.elig_global_indices),
+        feature_names=rf.FEATURE_NAMES_V3_FULL, ref_stat_k=120,
+    )
+    j160, _ = rf.extract_joint_pool_features(
+        "Atlas budget plan Q2", rows_160, mp_160.visible_idfs, len(mp_160.elig_global_indices),
+        feature_names=rf.FEATURE_NAMES_V3_FULL, ref_stat_k=120,
+    )
+
+    # Matching, context, and term features on top-120 prefix are strictly invariant under ref_stat_k=120
+    m120 = matching_features("Atlas budget plan Q2", rows_120, keys=keys_120, ref_stat_k=120)
+    m160 = matching_features("Atlas budget plan Q2", rows_160, keys=keys_160, ref_stat_k=120)
+    np.testing.assert_allclose(m120, m160[:120], atol=1e-6)
+
+    c120 = context_features("Atlas budget plan Q2", rows_120, vecs, keys=keys_120, ref_stat_k=120)
+    c160 = context_features("Atlas budget plan Q2", rows_160, vecs, keys=keys_160, ref_stat_k=120)
+    np.testing.assert_allclose(c120, c160[:120], atol=1e-5)
+
+    p120 = Pool(rows_120, keys_120, vecs, j120)
+    p160 = Pool(rows_160, keys_160, vecs, j160)
+    t120 = term_features(p120, "Atlas budget plan Q2", ref_stat_k=120)
+    t160 = term_features(p160, "Atlas budget plan Q2", ref_stat_k=120)
+    np.testing.assert_allclose(t120, t160[:120], atol=1e-6)
+
+    # Feature schema hash determinism & arm differentiation
+    h_rc2 = SinglePoolPriorScorer.feature_schema_hash(ref_stat_k=120, pool_mode="rc2")
+    h_u5 = SinglePoolPriorScorer.feature_schema_hash(ref_stat_k=120, pool_mode="unified5")
+    assert len(h_rc2) == 64 and len(h_u5) == 64 and h_rc2 != h_u5
+
+    # Zero silent fallback to R4: when STENO_354_SINGLE_POOL_PRIOR=1 and prior/torch unavailable or q_vec invalid,
+    # MUST raise explicitly rather than silently falling back to R4 GBDT!
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    with pytest.raises((RuntimeError, ValueError)):
+        score_evidence_with_r4(
+            evidence_map=ev_map,
+            query="Atlas budget plan Q2",
+            q_vec=None,
+            now=now,
+            top_k=12,
+        )
+
+
+@pytest.mark.skipif(not is_prior_available(), reason="torch or bundled prior.pt unavailable")
+def test_single_pool_prior_arm_b_and_arm_c_and_trace(monkeypatch: pytest.MonkeyPatch):
+    ev_map, q_vec, now = _make_evidence_map(n=24, dim=1024)
+    scorer = SinglePoolPriorScorer(ref_stat_k=120)
+
+    # Arm B: Single RC2 pool
+    trace_b: dict = {}
+    scores_b = scorer.score_evidence_map(
+        evidence_map=ev_map,
+        query="Atlas budget plan Q2",
+        q_vec=q_vec,
+        now=now,
+        pool_mode="rc2",
+        top_k=12,
+        trace=trace_b,
+    )
+    assert len(scores_b) == 24
+    assert trace_b["requested_model"] == "single-pool-prior-rc2"
+    assert trace_b["executed_model"].startswith("single-pool-prior-rc2-")
+    assert trace_b["fallback_reason"] is None
+    assert len(trace_b["feature_schema_hash"]) == 64
+    assert len(trace_b["pool_hash"]) == 64
+    assert trace_b["ref_stat_k"] == 120
+
+    # Arm C: Unified 5-Track single pool
+    trace_c: dict = {}
+    scores_c = scorer.score_evidence_map(
+        evidence_map=ev_map,
+        query="Atlas budget plan Q2",
+        q_vec=q_vec,
+        now=now,
+        pool_mode="unified5",
+        top_k=12,
+        trace=trace_c,
+    )
+    assert len(scores_c) == 24
+    assert trace_c["requested_model"] == "single-pool-prior-unified5"
+    assert trace_c["executed_model"].startswith("single-pool-prior-unified5-")
+    assert trace_c["fallback_reason"] is None
+    assert len(trace_c["feature_schema_hash"]) == 64
+    assert len(trace_c["pool_hash"]) == 64
+    assert trace_c["feature_schema_hash"] != trace_b["feature_schema_hash"]
+
+    # Via score_evidence_with_r4 env integration (Arm C)
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    scores_env, meta_env = score_evidence_with_r4(
+        evidence_map=ev_map,
+        query="Atlas budget plan Q2",
+        q_vec=q_vec,
+        now=now,
+        top_k=12,
+    )
+    assert scores_env == scores_c
+    assert meta_env["single_pool_prior_active"] is True
+    assert meta_env["requested_model"] == "single-pool-prior-unified5"
+    assert meta_env["executed_model"] == trace_c["executed_model"]
+    assert meta_env["fallback_reason"] is None
+    assert meta_env["feature_schema_hash"] == trace_c["feature_schema_hash"]
+    assert meta_env["pool_hash"] == trace_c["pool_hash"]
+
+
+@pytest.mark.skipif(not is_prior_available(), reason="torch or bundled prior.pt unavailable")
+def test_single_pool_prior_ref_stat_k_120_eliminates_240_shift():
+    # Construct 160-item corpus; compare exact @120 pool vs @160 pool with identical top-120 prefix!
+    ev_map, q_vec, now = _make_evidence_map(n=160, dim=1024)
+    scorer = SinglePoolPriorScorer(ref_stat_k=120)
+
+    snap, mp_160 = scorer._build_single_pool(
+        ev_map,
+        "Atlas budget plan Q2",
+        q_vec,
+        now,
+        pool_mode="unified5",
+        unified_cfg=UnifiedRecallConfig.for_pool(160),
+    )
+    # Build exact 120-candidate prefix pool sharing identical candidate order for [:120]
+    mp_120 = replace(
+        mp_160,
+        candidates=mp_160.candidates[:120],
+        turn_ids=mp_160.turn_ids[:120],
+        pool_size=120,
+    )
+
+    trace_120: dict = {}
+    trace_160: dict = {}
+    scorer.score_evidence_map(
+        evidence_map=ev_map,
+        query="Atlas budget plan Q2",
+        q_vec=q_vec,
+        now=now,
+        pool=(snap, mp_120),
+        pool_mode="unified5",
+        ref_stat_k=120,
+        trace=trace_120,
+    )
+    scorer.score_evidence_map(
+        evidence_map=ev_map,
+        query="Atlas budget plan Q2",
+        q_vec=q_vec,
+        now=now,
+        pool=(snap, mp_160),
+        pool_mode="unified5",
+        ref_stat_k=120,
+        trace=trace_160,
+    )
+
+    raw_120 = np.asarray(trace_120["raw"], dtype=np.float64)
+    raw_160_head = np.asarray(trace_160["raw"][:120], dtype=np.float64)
+    max_diff = float(np.max(np.abs(raw_120 - raw_160_head)))
+    assert max_diff < 1e-4, f"ref_stat_k=120 failed to eliminate pool-widening shift: max_diff={max_diff}"
+
+
+@pytest.mark.skipif(not is_prior_available(), reason="torch or bundled prior.pt unavailable")
+def test_single_pool_prior_never_silently_falls_back_to_r4(monkeypatch: pytest.MonkeyPatch):
+    ev_map, _q_vec, now = _make_evidence_map(n=12, dim=1024)
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+
+    # Missing q_vec -> MUST fail closed (raise ValueError), NEVER silently return R4 GBDT scores!
+    with pytest.raises(ValueError):
+        score_evidence_with_r4(
+            evidence_map=ev_map,
+            query="Atlas budget plan Q2",
+            q_vec=None,
+            now=now,
+            top_k=12,
+        )
+
+    # Direct scorer call with invalid q_vec populates fail-closed trace before raising
+    scorer = SinglePoolPriorScorer(ref_stat_k=120)
+    bad_trace: dict = {}
+    with pytest.raises(ValueError):
+        scorer.score_evidence_map(
+            evidence_map=ev_map,
+            query="Atlas budget plan Q2",
+            q_vec=np.zeros(16, dtype=np.float32),
+            now=now,
+            pool_mode="unified5",
+            trace=bad_trace,
+        )
+    assert bad_trace["requested_model"] == "single-pool-prior-unified5"
+    assert bad_trace["executed_model"] is None
+    assert bad_trace["fallback_reason"] is not None
+    assert bad_trace["fallback_reason"].startswith("fail_closed:")

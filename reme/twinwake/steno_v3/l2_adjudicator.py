@@ -541,6 +541,8 @@ def adjudicate(
     external_rank_scores: Mapping[str, float] | None = None,
     head_map: Mapping[str, tuple[str, ...]] | None = None,
     on_scored: Callable[[Sequence[EvidenceItem], Mapping[str, float]], None] | None = None,
+    v4_idx: object | None = None,
+    due_reserved_clues: Mapping[str, str] | None = None,
 ) -> AdjudicationPlan:
     """Single deterministic L2 adjudicator producing primary set, anchored deps, and supplements."""
     profile = view.profile
@@ -562,15 +564,16 @@ def adjudicate(
     )
 
     v4_bridge_on = v4_event_bridge_enabled()
-    v4_idx = None
+    eff_v4_idx = v4_idx
     l2_top3: list[EvidenceItem] = []
     if v4_bridge_on:
-        v4_idx = build_v4_event_index(view, now_dt=view.now)
+        if eff_v4_idx is None:
+            eff_v4_idx = build_v4_event_index(view, now_dt=view.now)
         l2_top3 = sorted(
             base_scored,
             key=lambda it: (-adj_scores.get(it.item_id, it.score), it.turn if it.turn is not None else 0, it.item_id),
         )[:3]
-        base_scored = annotate_v4_item_features(base_scored, v4_idx, top3_items=l2_top3)
+        base_scored = annotate_v4_item_features(base_scored, eff_v4_idx, top3_items=l2_top3)
 
     # Budget-aware dynamic K: short-utterance corpora (e.g. ~50 tok/row) expand primary K up to max_primary_cap
     # while long-turn corpora (e.g. BEAM ~800 tok/turn) stay cleanly at profile.max_primary (12).
@@ -688,7 +691,7 @@ def adjudicate(
             base_scored,
             adj_scores,
             eff_top_k=eff_top_k,
-            v4_idx=v4_idx,
+            v4_idx=eff_v4_idx,
             top3_items=l2_top3,
         )
         for bid in v4_bridged_ids:
@@ -817,6 +820,41 @@ def adjudicate(
         ranking_notes["head_cliff_k"] = active_cliff_k
     if v4_bridged_ids:
         ranking_notes["v4_event_bridged_ids"] = tuple(v4_bridged_ids)
+    if due_reserved_clues:
+        from .l1_channels import _format_dialogue_text, _make_span
+
+        rec_by_id = {r.record_id: r for r in view.records}
+        reserved_items: list[EvidenceItem] = []
+        for rid, clue_txt in list(due_reserved_clues.items())[:3]:
+            rec = rec_by_id.get(rid)
+            if rec is None:
+                continue
+            eff_clue = clue_txt or str(rec.extra.get("date_clue_text") or "")
+            reserved_items.append(
+                EvidenceItem(
+                    item_id=f"due_res:{rec.record_id}",
+                    channel=ChannelKind.VERBATIM,
+                    span=_make_span(rec),
+                    text=_format_dialogue_text(rec, pair_enabled=profile.enable_dialogue_pairing),
+                    user_text=rec.user_text,
+                    assistant_text=rec.assistant_text,
+                    session_id=rec.session_id,
+                    turn=rec.turn,
+                    timestamp=rec.timestamp,
+                    known_at=rec.known_at,
+                    score=float(adj_scores.get(rec.record_id, 0.0)),
+                    entity_keys=rec.entity_keys,
+                    supersedes_ids=rec.supersedes_ids,
+                    date_clue_text=eff_clue,
+                    date_clue_sources=(f"due_res:{rec.record_id}",) if eff_clue else (),
+                    embedding=rec.embedding,
+                    allow_assistant_compress=False,
+                    is_daily_index=rec.is_daily_index,
+                    metadata={"_due_reserved": True, "_note_body": bool(rec.extra.get("_note_body", False))},
+                )
+            )
+        if reserved_items:
+            ranking_notes["_due_reserved_items"] = tuple(reserved_items)
 
     return AdjudicationPlan(
         primary_items=tuple(primary_list),

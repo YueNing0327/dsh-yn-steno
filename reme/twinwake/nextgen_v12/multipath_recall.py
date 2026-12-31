@@ -1614,7 +1614,17 @@ class MultiPathRecallIndexClean:
         sess_scores_hier: Any = None
         top_sids: list[int] = []
         if rc2_on and aux is not None:
-            sc_aux = aux.get_session_aux()
+            sc_aux = aux.get_session_aux(shared_broad=self.session_broad)
+            if self.session_broad is not None and sc_aux.centroids is not None:
+                can_share = not (
+                    _HAS_NUMPY
+                    and aux.has_vecs
+                    and isinstance(aux.turn_norms, np.ndarray)
+                    and aux.turn_norms.size > 0
+                    and float(np.max(np.abs(aux.turn_norms - 1.0))) > 1e-4
+                )
+                if can_share:
+                    self.session_broad.bind_session_aux(sc_aux)
             doc_sess_cent, sess_scores_hier, top_sids = score_sessions_hierarchical(
                 sc_aux,
                 q_clean,

@@ -617,6 +617,77 @@ def _get_or_build_v12_snapshot(
                 inflight.event.set()
 
 
+def _build_unified_v12_snapshot(
+    evidence: Mapping[str, Any],
+    *,
+    now: datetime,
+    q_vec: Any,
+    cutoff_turn: int | None = None,
+) -> tuple[_CachedV12Snapshot, list[float] | None, str]:
+    """Project L0-authorized `evidence` into a `UnifiedRecallIndex` snapshot carrying v4 & note metadata."""
+    from .unified_recall import UnifiedRecallIndex
+
+    now_utc = _to_utc(now)
+    now_str = _format_utc_iso(now_utc)
+    clean_q_vec = _coerce_finite_vec(q_vec)
+    turns, turn_vecs, eff_q_vec, tid_to_cid, cid_to_tid, built_now_str, has_clamped_time = (
+        _project_evidence_for_snapshot(
+            evidence,
+            now_utc=now_utc,
+            clean_q_vec=clean_q_vec,
+        )
+    )
+    # Enrich projected turns with v4 metadata, orig_turn, and unsigned-note markers for T3/T1 safety
+    for tid, (cid, entry) in enumerate(evidence.items(), start=1):
+        t = turns[tid - 1]
+        source = getattr(entry, "source", None)
+        if not isinstance(source, Mapping):
+            source = {}
+        chunk = getattr(entry, "chunk", None)
+        meta = getattr(chunk, "metadata", None) if chunk is not None else {}
+        if not isinstance(meta, Mapping):
+            meta = {}
+        path = str(source.get("path") or (getattr(chunk, "path", "") if chunk is not None else ""))
+        t["path"] = path
+        if is_daily_index_path(path):
+            t["is_daily_index"] = True
+        utts = source.get("utterances") or ()
+        is_unsigned = bool(
+            path.lower().endswith(".md")
+            and (
+                not utts
+                or all(isinstance(u, Mapping) and u.get("speaker") is None for u in utts)
+            )
+        )
+        if is_unsigned or meta.get("_note_body") or source.get("_note_body"):
+            t["_note_body"] = True
+        orig_t = source.get("turn")
+        if isinstance(orig_t, int) and not isinstance(orig_t, bool):
+            t["orig_turn"] = orig_t
+            t["turn"] = orig_t
+        sl = source.get("start_line")
+        if isinstance(sl, int) and not isinstance(sl, bool):
+            t["start_line"] = sl
+        for v4_k in ("ev", "v4_ev", "ot", "due", "fc", "publish_seq", "origin_turn", "source_turn", "schema_version"):
+            val = meta.get(v4_k) if meta.get(v4_k) is not None else source.get(v4_k)
+            if val is not None:
+                t[v4_k] = val
+
+    u_index = UnifiedRecallIndex(turns, turn_vecs)
+    # Expose `turn_vecs` on the index object for SinglePoolPriorScorer Pool construction
+    u_index.turn_vecs = turn_vecs  # type: ignore[attr-defined]
+    snapshot = _CachedV12Snapshot(
+        mp_index=u_index,  # type: ignore[arg-type]
+        tid_to_cid=tid_to_cid,
+        cid_to_tid=cid_to_tid,
+        has_dense_vecs=turn_vecs is not None,
+        built_now_utc=now_utc,
+        built_now_str=built_now_str,
+        has_clamped_time=has_clamped_time,
+    )
+    return snapshot, eff_q_vec, now_str
+
+
 def _make_trace(
     *,
     v12_enabled: bool,

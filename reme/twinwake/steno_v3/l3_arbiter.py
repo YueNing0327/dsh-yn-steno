@@ -1188,6 +1188,12 @@ def _arbitrate_and_pack_once(
     deferred_anchored_deps = [d for d in adj.anchored_dependencies if d.span.root_id in expanded_primary_roots]
     _pack_anchored_deps(core_anchored_deps)
 
+    # T4B bypass reserved due items (Unified 5-Track mode): delivered directly via L0->L2->L3
+    # reserved slot without distorting primary ranking scores or consuming the 240 recall pool.
+    due_reserved_items = adj.ranking_notes.get("_due_reserved_items")
+    if due_reserved_items:
+        _pack_anchored_deps(due_reserved_items)
+
     tokens_after_p1 = measure()
     p1_tokens_total = tokens_after_p1
 

@@ -1541,11 +1541,14 @@ def apply_due_time_boost(
     *,
     exclude_ids: set[str] | frozenset[str] = frozenset(),
     gate=None,
+    bypass_score_overwrite: bool = False,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Add up to three due records to the primary query's scores and date clues.
 
     Preserve the input map. Never substitute the machine clock when replaying
-    history without a valid timestamp.
+    history without a valid timestamp. When `bypass_score_overwrite=True` (Unified
+    5-Track T4B bypass mode), computes exact `clues` without overwriting `ranked`
+    with `peak + 0.50`.
     """
     ranked = dict(scores)
     clues: dict[str, str] = {}
@@ -1573,7 +1576,8 @@ def apply_due_time_boost(
                     continue
                 seen.add(key)
         rank = len(clues)
-        ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
+        if not bypass_score_overwrite:
+            ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
         clues[rid] = clue
         if full and len(clues) >= gate.limit:
             break

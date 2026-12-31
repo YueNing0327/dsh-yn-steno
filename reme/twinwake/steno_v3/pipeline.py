@@ -319,6 +319,8 @@ class StenoV3Pipeline:
         refill_vectors: Mapping[str, Sequence[float]] | None,
         vec_scores_map: Mapping[str, float] | None = None,
         request_bm25: tuple[AuthorizedView, Sequence[float]] | None = None,
+        v4_idx: Any = None,
+        due_reserved_clues: Mapping[str, str] | None = None,
     ) -> RenderReceipt:
         """Share one native arbitration and commit for both single and fused queries."""
         enabled = os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"}
@@ -358,6 +360,8 @@ class StenoV3Pipeline:
             external_rank_scores=external_rank_scores,
             on_scored=observe_scores if eligible else None,
             head_map=head_map,
+            v4_idx=v4_idx,
+            due_reserved_clues=due_reserved_clues,
         )
 
         if vec_scores_map:
@@ -478,16 +482,46 @@ class StenoV3Pipeline:
         # explicit empty iterable denotes native (non-R4) fallback scores.
         if r4_ids is None:
             r4_ids = external_rank_scores or ()
-        v4_invalidated: frozenset[str] = frozenset()
-        if self.due_request is not None:
-            view, external_rank_scores = self.due_request.apply(view, view.query, external_rank_scores, status_map)
-        else:
-            from .v4_index import apply_v4_due_standalone, v4_due_index_enabled
+        from ..nextgen_v12.unified_recall import is_unified_index_enabled
+        from .v4_index import (
+            apply_v4_due_standalone,
+            build_v4_event_index,
+            v4_due_index_enabled,
+            v4_event_bridge_enabled,
+        )
 
-            if v4_due_index_enabled():
-                view, external_rank_scores, v4_invalidated, _ = apply_v4_due_standalone(
+        unified_on = is_unified_index_enabled()
+        need_v4_idx = v4_due_index_enabled() or v4_event_bridge_enabled()
+        request_v4_idx = build_v4_event_index(view, now_dt=view.now) if need_v4_idx else None
+
+        v4_invalidated: frozenset[str] = frozenset()
+        due_reserved_clues: dict[str, str] | None = None
+        if self.due_request is not None:
+            if isinstance(self.due_request, DueRequest) and request_v4_idx is not None and self.due_request.now == view.now:
+                view, external_rank_scores = self.due_request.apply(
+                    view, view.query, external_rank_scores, status_map, v4_idx=request_v4_idx
+                )
+            else:
+                view, external_rank_scores = self.due_request.apply(
                     view, view.query, external_rank_scores, status_map
                 )
+            if unified_on and isinstance(self.due_request, DueRequest) and self.due_request.reserved_clues:
+                due_reserved_clues = dict(self.due_request.reserved_clues)
+        elif v4_due_index_enabled():
+            view, external_rank_scores, v4_invalidated, v4_hit_ids = apply_v4_due_standalone(
+                view,
+                view.query,
+                external_rank_scores,
+                status_map,
+                v4_idx=request_v4_idx,
+                bypass_score_overwrite=unified_on,
+            )
+            if unified_on and v4_hit_ids:
+                due_reserved_clues = {
+                    r.record_id: str(r.extra.get("date_clue_text") or "")
+                    for r in view.records
+                    if r.record_id in v4_hit_ids
+                }
 
         # L1: Four orthogonal channels consuming only L0 AuthorizedView
         # Track A3: Optional Missing-Only bilingual temporal/sub-event score enhancement
@@ -527,6 +561,7 @@ class StenoV3Pipeline:
             status_map=status_map,
             include_record_ids=ext_ids,
             external_scores=eff_ext_scores,
+            v4_idx=request_v4_idx,
         )
         verbatim_items = build_verbatim_channel(
             view,
@@ -535,6 +570,7 @@ class StenoV3Pipeline:
             head_map=head_map,
             status_map=status_map,
             invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_invalidated,
+            v4_idx=request_v4_idx,
         )
         event_items = build_enhanced_event_channel(
             view,
@@ -574,6 +610,8 @@ class StenoV3Pipeline:
             refill_vectors=refill_vectors,
             vec_scores_map=vec_scores_map,
             request_bm25=request_bm25,
+            v4_idx=request_v4_idx,
+            due_reserved_clues=due_reserved_clues,
         )
 
     def run(
@@ -684,14 +722,21 @@ class StenoV3Pipeline:
         all_neighbors: list[list[EvidenceItem]] = []
         all_recent: list[list[EvidenceItem]] = []
         active_queries: list[str] = []
-        v4_mq_idx = None
-        v4_mq_invalidated: frozenset[str] = frozenset()
-        if self.due_request is None:
-            from .v4_index import build_v4_event_index, v4_due_index_enabled
+        from ..nextgen_v12.unified_recall import is_unified_index_enabled
+        from .v4_index import (
+            apply_v4_due_standalone,
+            build_v4_event_index,
+            v4_due_index_enabled,
+            v4_event_bridge_enabled,
+        )
 
-            if v4_due_index_enabled():
-                v4_mq_idx = build_v4_event_index(view, now_dt=view.now)
-                v4_mq_invalidated = v4_mq_idx.retracted_ids
+        unified_on = is_unified_index_enabled()
+        need_v4_mq = v4_due_index_enabled() or v4_event_bridge_enabled()
+        v4_mq_idx = build_v4_event_index(view, now_dt=view.now) if need_v4_mq else None
+        v4_mq_invalidated: frozenset[str] = (
+            v4_mq_idx.retracted_ids if (v4_mq_idx is not None and v4_due_index_enabled()) else frozenset()
+        )
+        mq_due_reserved_clues: dict[str, str] | None = None
 
         for idx in active_indices:
             q_i = queries[idx]
@@ -710,13 +755,29 @@ class StenoV3Pipeline:
             )
 
             if idx == active_indices[0] and self.due_request is not None:
-                sub_view, ext_map_i = self.due_request.apply(sub_view, q_i, ext_map_i, status_map)
-            elif idx == active_indices[0] and v4_mq_idx is not None:
-                from .v4_index import apply_v4_due_standalone
-
-                sub_view, ext_map_i, v4_mq_invalidated, _ = apply_v4_due_standalone(
-                    sub_view, q_i, ext_map_i, status_map, v4_idx=v4_mq_idx
+                if isinstance(self.due_request, DueRequest) and v4_mq_idx is not None and self.due_request.now == view.now:
+                    sub_view, ext_map_i = self.due_request.apply(
+                        sub_view, q_i, ext_map_i, status_map, v4_idx=v4_mq_idx
+                    )
+                else:
+                    sub_view, ext_map_i = self.due_request.apply(sub_view, q_i, ext_map_i, status_map)
+                if unified_on and isinstance(self.due_request, DueRequest) and self.due_request.reserved_clues:
+                    mq_due_reserved_clues = dict(self.due_request.reserved_clues)
+            elif idx == active_indices[0] and v4_due_index_enabled() and v4_mq_idx is not None:
+                sub_view, ext_map_i, v4_mq_invalidated, mq_hit_ids = apply_v4_due_standalone(
+                    sub_view,
+                    q_i,
+                    ext_map_i,
+                    status_map,
+                    v4_idx=v4_mq_idx,
+                    bypass_score_overwrite=unified_on,
                 )
+                if unified_on and mq_hit_ids:
+                    mq_due_reserved_clues = {
+                        r.record_id: str(r.extra.get("date_clue_text") or "")
+                        for r in sub_view.records
+                        if r.record_id in mq_hit_ids
+                    }
             bm25_i = _bm25f_scores(q_i, view.records)
             if vec_map_i is not None:
                 vec_i = [float(vec_map_i.get(r.record_id, 0.0)) for r in view.records]
@@ -770,6 +831,7 @@ class StenoV3Pipeline:
                 status_map=status_map,
                 include_record_ids=ext_ids_i,
                 external_scores=eff_ext_i,
+                v4_idx=v4_mq_idx,
             )
             v_i = build_verbatim_channel(
                 sub_view,
@@ -779,6 +841,7 @@ class StenoV3Pipeline:
                 status_map=status_map,
                 # The boost belongs to q0, but all queries share the same visible cancellations.
                 invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_mq_invalidated,
+                v4_idx=v4_mq_idx,
             )
             e_i = build_enhanced_event_channel(
                 sub_view,
@@ -846,6 +909,8 @@ class StenoV3Pipeline:
             r4_ids=r4_ids,
             refill_vectors=refill_vectors,
             vec_scores_map=merged_vec_scores,
+            v4_idx=v4_mq_idx,
+            due_reserved_clues=mq_due_reserved_clues,
         )
 
     def run_multi_query(

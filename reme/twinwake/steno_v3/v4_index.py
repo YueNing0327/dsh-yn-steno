@@ -741,6 +741,40 @@ def build_v4_event_index(
     )
 
 
+@dataclass(frozen=True)
+class RequestContextSnapshot:
+    """Immutable post-L0 request-level read-only snapshot built once per request (RFC v2 §2.1)."""
+
+    visible_dialogue_turns: tuple[AuthorizedRecord, ...]
+    visible_notes: tuple[AuthorizedRecord, ...]
+    v4_event_index: V4EventIndex
+    due_reserved_items: Mapping[str, str]
+
+
+def build_request_context_snapshot(
+    view: AuthorizedView,
+    *,
+    now_dt: datetime | None = None,
+    v4_idx: V4EventIndex | None = None,
+    due_reserved_items: Mapping[str, str] | None = None,
+) -> RequestContextSnapshot:
+    """Construct one immutable request-level snapshot reusing a single `V4EventIndex`."""
+    idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=now_dt or view.now)
+    dialogues: list[AuthorizedRecord] = []
+    notes: list[AuthorizedRecord] = []
+    for rec in view.records:
+        if _is_real_dialogue_record(rec):
+            dialogues.append(rec)
+        elif rec.extra.get("_note_body"):
+            notes.append(rec)
+    return RequestContextSnapshot(
+        visible_dialogue_turns=tuple(dialogues),
+        visible_notes=tuple(notes),
+        v4_event_index=idx,
+        due_reserved_items=dict(due_reserved_items or {}),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Feature 2: Strict Incremental + Precise Retraction v4 Due Overlay
 # ---------------------------------------------------------------------------
@@ -755,11 +789,14 @@ def apply_v4_due_incremental(
     exclude_ids: frozenset[str] = frozenset(),
     gate=None,
     max_events: int = MAX_V4_DUE_EVENTS_PER_DAY,
+    bypass_score_overwrite: bool = False,
 ) -> tuple[dict[str, float], dict[str, str], set[str]]:
     """Incrementally add v4 active-today turns without replacing/deleting native hits.
 
     Returns `(out_ranked, out_clues, aux_due_hit_ids)` where `aux_due_hit_ids` are
     secondary `ot` turns boosted into `ranked` without duplicating `date_clue_text`.
+    When `bypass_score_overwrite=True` (Unified 5-Track T4B bypass mode), computes exact
+    `out_clues` and `aux_due_hits` without overwriting `out_ranked` with `peak + 0.30`.
     """
     out_ranked = dict(ranked)
     out_clues = dict(clues)
@@ -796,8 +833,9 @@ def apply_v4_due_incremental(
 
         ev_boost = peak_base + V4_DUE_INCREMENTAL_BOOST - 0.01 * added_evs
         for sub_idx, rid in enumerate(eligible_targets):
-            sc = ev_boost - 0.002 * sub_idx
-            out_ranked[rid] = max(out_ranked.get(rid, 0.0), sc)
+            if not bypass_score_overwrite:
+                sc = ev_boost - 0.002 * sub_idx
+                out_ranked[rid] = max(out_ranked.get(rid, 0.0), sc)
             if sub_idx == 0:
                 if rid not in out_clues:
                     out_clues[rid] = act.clue_text
@@ -815,8 +853,12 @@ def apply_v4_due_standalone(
     statuses: Mapping[str, str] | None,
     *,
     v4_idx: V4EventIndex | None = None,
+    bypass_score_overwrite: bool | None = None,
 ) -> tuple[AuthorizedView, Mapping[str, float] | None, frozenset[str], set[str]]:
     """Apply v4 due engine directly on `AuthorizedView` when `DueRequest` is not attached."""
+    from ..nextgen_v12.unified_recall import is_unified_index_enabled
+
+    eff_bypass = is_unified_index_enabled() if bypass_score_overwrite is None else bool(bypass_score_overwrite)
     idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=view.now)
     excluded = frozenset(rid for rid, st in (statuses or {}).items() if st in ("cancelled", "superseded"))
     from .clockwork_gate import ClockGate
@@ -836,6 +878,7 @@ def apply_v4_due_standalone(
         clues={},
         exclude_ids=excluded,
         gate=gate,
+        bypass_score_overwrite=eff_bypass,
     )
     if not clues and not aux_hits:
         return view, scores, idx.retracted_ids, set()
@@ -854,7 +897,8 @@ def apply_v4_due_standalone(
         else r
         for r in view.records
     )
-    return replace(view, records=records), ranked, idx.retracted_ids, hit_ids
+    out_scores = scores if eff_bypass else ranked
+    return replace(view, records=records), out_scores, idx.retracted_ids, hit_ids
 
 
 # ---------------------------------------------------------------------------

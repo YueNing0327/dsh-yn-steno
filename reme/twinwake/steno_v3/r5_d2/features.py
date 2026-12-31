@@ -445,6 +445,7 @@ def matching_features(
     *,
     keys: Sequence[str] | None = None,
     cache: QueryFeatureCache | None = None,
+    ref_stat_k: int | None = None,
 ) -> np.ndarray:
     if cache is not None and keys is not None:
         rows = [cache.get_row_cf(k, c) for k, c in zip(keys, candidates)]
@@ -457,6 +458,7 @@ def matching_features(
             for n in (1, 2, 3)
         }
     n_rows = len(rows)
+    n_ref = min(n_rows, int(ref_stat_k)) if (ref_stat_k is not None and int(ref_stat_k) > 0 and n_rows > int(ref_stat_k)) else n_rows
     result = []
     for n in (1, 2, 3):
         grams = grams_by_n[n]
@@ -473,13 +475,13 @@ def matching_features(
             hit = np.asarray(hit_list, dtype=np.float32)
         else:
             hit = np.asarray([[g in s for g in grams] for s in rows], dtype=np.float32)
-        df = hit.sum(axis=0)
-        idf = np.log1p(n_rows / (df + 1.0))
+        df = hit[:n_ref].sum(axis=0)
+        idf = np.log1p(n_ref / (df + 1.0))
         for weight in (
             np.ones_like(df),
             idf * (df > 0),
             idf * (df >= 2),
-            idf * ((df >= 2) & (df <= 0.45 * n_rows)),
+            idf * ((df >= 2) & (df <= 0.45 * n_ref)),
         ):
             result.append((hit @ weight) / max(float(weight.sum()), 1e-6))
     return np.stack(result, axis=1)
@@ -492,6 +494,7 @@ def context_features(
     *,
     keys: Sequence[str] | None = None,
     cache: QueryFeatureCache | None = None,
+    ref_stat_k: int | None = None,
 ) -> np.ndarray:
     if cache is not None and keys is not None:
         rows = [cache.get_row_cf(k, c) for k, c in zip(keys, candidates)]
@@ -511,9 +514,11 @@ def context_features(
         )
         q_neg = _match_neg_ctx(query.casefold())
     n_rows = len(rows)
+    use_ref = ref_stat_k is not None and int(ref_stat_k) > 0 and n_rows > int(ref_stat_k)
+    n_ref = min(n_rows, int(ref_stat_k)) if use_ref else n_rows
     keep: list[str] = []
     indicators: list[np.ndarray] = []
-    max_df = 0.85 * n_rows
+    max_df = 0.85 * n_ref
     for token in atoms:
         if any(token in longer for longer in keep):
             continue
@@ -532,35 +537,55 @@ def context_features(
             match = np.asarray(vals_b, dtype=bool)
         else:
             match = np.array([token in s for s in rows])
-        cnt = int(match.sum())
+        cnt = int(match[:n_ref].sum())
         if 2 <= cnt <= max_df:
             keep.append(token)
             indicators.append(match)
     hit = np.array(indicators, dtype=np.float64).reshape(len(keep), n_rows).T
-    df = hit.sum(axis=0)
+    df = hit[:n_ref].sum(axis=0)
     z = np.zeros((n_rows, EXTRA_CONTEXT), dtype=np.float32)
     z[:, 0] = hit.sum(axis=1)
     z[:, 1] = z[:, 0] / max(len(keep), 1)
-    z[:, 2] = hit @ (df >= 0.08 * n_rows)
-    z[:, 3] = hit @ (df >= 0.22 * n_rows)
+    z[:, 2] = hit @ (df >= 0.08 * n_ref)
+    z[:, 3] = hit @ (df >= 0.22 * n_ref)
     z[:, 4] = hit @ np.log1p(df)
     z[:, 5] = hit @ np.array([len(t) >= 3 for t in keep], dtype=np.float64)
 
     idx = [int(c["tid"]) - 1 for c in candidates]
     vec = np.asarray(vectors[idx] if vectors is not None else np.zeros((len(idx), 1)), dtype=np.float64)
-    vec = vec - vec.mean(0)
-    affinity = vec @ vec.T
-    y = np.array([c["dense_score"] for c in candidates])
-    y -= y.mean()
-    for col, values in enumerate(
-        (
-            affinity @ y,
-            np.linalg.solve(affinity + 0.15 * np.eye(len(y)), y),
-            y / np.maximum(0.01, np.sqrt(np.diag(affinity))),
-        ),
-        start=6,
-    ):
-        z[:, col] = (values - values.mean()) / max(1.0e-6, values.std())
+    y = np.array([c["dense_score"] for c in candidates], dtype=np.float64)
+    if not use_ref:
+        vec = vec - vec.mean(0)
+        affinity = vec @ vec.T
+        y -= y.mean()
+        for col, values in enumerate(
+            (
+                affinity @ y,
+                np.linalg.solve(affinity + 0.15 * np.eye(len(y)), y),
+                y / np.maximum(0.01, np.sqrt(np.diag(affinity))),
+            ),
+            start=6,
+        ):
+            z[:, col] = (values - values.mean()) / max(1.0e-6, values.std())
+    else:
+        vec_mean = vec[:n_ref].mean(0)
+        vec = vec - vec_mean
+        y_mean = y[:n_ref].mean()
+        y = y - y_mean
+        vec_ref = vec[:n_ref]
+        y_ref = y[:n_ref]
+        aff_rr = vec_ref @ vec_ref.T
+        aff_all_r = vec @ vec_ref.T
+        w_rr = np.linalg.solve(aff_rr + 0.15 * np.eye(n_ref), y_ref)
+        u_proj = vec_ref.T @ w_rr
+        col6 = aff_all_r @ y_ref
+        col7 = (y - vec @ u_proj) / 0.15
+        col8 = y / np.maximum(0.01, np.sqrt(np.maximum(0.0, np.sum(vec * vec, axis=1))))
+        for col, values in enumerate((col6, col7, col8), start=6):
+            ref_vals = values[:n_ref]
+            mu_r = float(ref_vals.mean())
+            sd_r = max(1.0e-6, float(ref_vals.std()))
+            z[:, col] = (values - mu_r) / sd_r
 
     if cache is not None and keys is not None:
         neg_list = []
@@ -855,7 +880,13 @@ def tokens(text: str) -> list[str]:
     return answer
 
 
-def term_features(pool: "Pool", query: str, *, cache: QueryFeatureCache | None = None) -> np.ndarray:
+def term_features(
+    pool: "Pool",
+    query: str,
+    *,
+    cache: QueryFeatureCache | None = None,
+    ref_stat_k: int | None = None,
+) -> np.ndarray:
     if cache is not None:
         words = cache.q_words
         word_to_col = cache.q_word_to_col
@@ -927,8 +958,9 @@ def term_features(pool: "Pool", query: str, *, cache: QueryFeatureCache | None =
         features[i, :12] = f12
         if trows is not None:
             trows[key] = (f12, m_row)
-    df = m.sum(0)
-    idf = np.log1p(n / (df + 1.0))
+    n_ref = min(n, int(ref_stat_k)) if (ref_stat_k is not None and int(ref_stat_k) > 0 and n > int(ref_stat_k)) else n
+    df = m[:n_ref].sum(0)
+    idf = np.log1p(n_ref / (df + 1.0))
     for j, w in enumerate(
         (
             np.ones_like(df),
@@ -936,8 +968,8 @@ def term_features(pool: "Pool", query: str, *, cache: QueryFeatureCache | None =
             idf * idf,
             idf * (df >= 1),
             idf * (df >= 2),
-            idf * (df <= 0.15 * n),
-            idf * ((df >= 2) & (df < 0.40 * n)),
+            idf * (df <= 0.15 * n_ref),
+            idf * ((df >= 2) & (df < 0.40 * n_ref)),
         )
     ):
         features[:, 12 + j] = (m @ w) / max(1.0, float(w.sum()))
@@ -958,11 +990,16 @@ class Pool:
         q_vec: Any,
         *,
         cache: QueryFeatureCache | None = None,
+        ref_stat_k: int | None = None,
     ) -> np.ndarray:
         basic = self.joint[:, [FEATURE_NAMES_V3_FULL.index(k) for k in REGULAR]]
-        context = context_features(query, self.candidates, self.vectors, keys=self.ids, cache=cache)
+        context = context_features(
+            query, self.candidates, self.vectors, keys=self.ids, cache=cache, ref_stat_k=ref_stat_k
+        )
         cos = np.array([c["dense_score"] for c in self.candidates])[:, None]
-        lexical = matching_features(query, self.candidates, keys=self.ids, cache=cache)
+        lexical = matching_features(
+            query, self.candidates, keys=self.ids, cache=cache, ref_stat_k=ref_stat_k
+        )
         cross = discourse(query, evidence_map, q_vec, self.ids, cache=cache)
         x = np.concatenate([basic, cos, lexical, context, cross], axis=1).astype(np.float32)
         if x.shape != (len(self.ids), INPUT_DIM) or not np.isfinite(x).all():

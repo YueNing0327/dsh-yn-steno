@@ -266,6 +266,7 @@ def build_dialogue_channel(
     include_record_ids: set[str] | None = None,
     external_scores: Mapping[str, float] | None = None,
     max_pool: int = 120,
+    v4_idx: Any = None,
 ) -> tuple[list[EvidenceItem], list[EvidenceItem], list[EvidenceItem], float]:
     """L1-Ch1: Paired User+Assistant dialogue channel with 2-hop cross-session entity expansion.
 
@@ -533,8 +534,8 @@ def build_dialogue_channel(
     from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
 
     if v4_event_bridge_enabled() and dialogue_items:
-        v4_idx = build_v4_event_index(view, now_dt=view.now)
-        dialogue_items = annotate_v4_item_features(dialogue_items, v4_idx)
+        eff_v4_idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=view.now)
+        dialogue_items = annotate_v4_item_features(dialogue_items, eff_v4_idx)
     return dialogue_items, neighbor_items, recent_items, norm_entropy
 
 
@@ -546,6 +547,7 @@ def build_verbatim_channel(
     head_map: Mapping[str, tuple[str, ...]] | None = None,
     status_map: Mapping[str, str] | None = None,
     invalidated_due_ids: frozenset[str] = frozenset(),
+    v4_idx: Any = None,
 ) -> list[EvidenceItem]:
     """L1-Ch2: Five4 authorized user verbatim, Clockwork (due/cancel-mute), and Links head resolution.
 
@@ -766,7 +768,8 @@ def build_verbatim_channel(
     from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
 
     if v4_event_bridge_enabled() and items:
-        items = annotate_v4_item_features(items, build_v4_event_index(view, now_dt=view.now))
+        eff_v4_idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=view.now)
+        items = annotate_v4_item_features(items, eff_v4_idx)
     return items
 
 

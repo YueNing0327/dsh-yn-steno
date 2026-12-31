@@ -85,10 +85,19 @@ DEFAULT_RC2_HP = RC2HyperParams()
 class SessionAuxData:
     """Lazy zero-cost session centroid & mapping cache built strictly inside `_VerifiedVisibleSnapshot`."""
 
-    def __init__(self, aux: "SnapshotEpisodeAux") -> None:
+    def __init__(self, aux: "SnapshotEpisodeAux", *, shared_broad: Any = None) -> None:
         self.sess_names: tuple[str, ...] = tuple(sorted(aux.sess_turns.keys()))
         self.n_sessions: int = len(self.sess_names)
         self.sess_to_sid: dict[str, int] = {s: i for i, s in enumerate(self.sess_names)}
+        self.reused_from_broad: bool = False
+
+        broad_sv = getattr(shared_broad, "_sess_vecs_val", None) if shared_broad is not None else None
+        broad_s2id = getattr(shared_broad, "sess_to_id", None) if shared_broad is not None else None
+        can_reuse_broad = (
+            broad_sv is not None
+            and isinstance(broad_s2id, Mapping)
+            and all(s in broad_s2id for s in self.sess_names)
+        )
 
         if _HAS_NUMPY:
             self.doc_sid: Any = np.array(
@@ -99,14 +108,19 @@ class SessionAuxData:
             )
             self.sess_lens: Any = np.array([len(a) for a in self.sess_idx_arrays], dtype=np.float64)
             if aux.has_vecs and aux.unit_vecs is not None and self.n_sessions > 0:
-                dim = aux.unit_vecs.shape[1]
-                cents = np.zeros((self.n_sessions, dim), dtype=np.float32)
-                for sid, arr in enumerate(self.sess_idx_arrays):
-                    mv = aux.unit_vecs[arr].mean(axis=0)
-                    nrm = float(np.linalg.norm(mv))
-                    if nrm > 1e-9:
-                        cents[sid] = mv / nrm
-                self.centroids: Any = cents
+                if can_reuse_broad and isinstance(broad_sv, np.ndarray):
+                    order = [int(broad_s2id[s]) for s in self.sess_names]
+                    self.centroids: Any = np.asarray(broad_sv[order], dtype=np.float32)
+                    self.reused_from_broad = True
+                else:
+                    dim = aux.unit_vecs.shape[1]
+                    cents = np.zeros((self.n_sessions, dim), dtype=np.float32)
+                    for sid, arr in enumerate(self.sess_idx_arrays):
+                        mv = aux.unit_vecs[arr].mean(axis=0)
+                        nrm = float(np.linalg.norm(mv))
+                        if nrm > 1e-9:
+                            cents[sid] = mv / nrm
+                    self.centroids = cents
             else:
                 self.centroids = None
         else:
@@ -114,12 +128,16 @@ class SessionAuxData:
             self.sess_idx_arrays = tuple(tuple(aux.sess_turns[s]) for s in self.sess_names)
             self.sess_lens = tuple(float(len(a)) for a in self.sess_idx_arrays)
             if aux.py_unit_vecs is not None and self.n_sessions > 0 and len(aux.py_unit_vecs) > 0:
-                dim = len(aux.py_unit_vecs[0])
-                cents_py: list[tuple[float, ...]] = []
-                for arr in self.sess_idx_arrays:
-                    mv = _py_mean_vec([aux.py_unit_vecs[idx] for idx in arr], dim)
-                    cents_py.append(tuple(_py_unit_vec(mv)))
-                self.centroids = tuple(cents_py)
+                if can_reuse_broad and isinstance(broad_sv, (list, tuple)):
+                    self.centroids = tuple(tuple(broad_sv[int(broad_s2id[s])]) for s in self.sess_names)
+                    self.reused_from_broad = True
+                else:
+                    dim = len(aux.py_unit_vecs[0])
+                    cents_py: list[tuple[float, ...]] = []
+                    for arr in self.sess_idx_arrays:
+                        mv = _py_mean_vec([aux.py_unit_vecs[idx] for idx in arr], dim)
+                        cents_py.append(tuple(_py_unit_vec(mv)))
+                    self.centroids = tuple(cents_py)
             else:
                 self.centroids = None
 
@@ -258,7 +276,7 @@ class SnapshotEpisodeAux:
         c9 = np.sum(self.ctx9_w * d32[self.ctx9_idx], axis=0, dtype=np.float64)
         return c5, c9
 
-    def get_session_aux(self) -> SessionAuxData:
+    def get_session_aux(self, *, shared_broad: Any = None) -> SessionAuxData:
         """Lazily build session centroids strictly over this snapshot's verified visible turns."""
         sc = self._sess_aux
         if sc is not None:
@@ -266,7 +284,7 @@ class SnapshotEpisodeAux:
         with self._sess_aux_lock:
             sc = self._sess_aux
             if sc is None:
-                sc = SessionAuxData(self)
+                sc = SessionAuxData(self, shared_broad=shared_broad)
                 self._sess_aux = sc
             return sc
 
