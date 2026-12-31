@@ -321,6 +321,8 @@ class StenoV3Pipeline:
         request_bm25: tuple[AuthorizedView, Sequence[float]] | None = None,
         v4_idx: Any = None,
         due_reserved_clues: Mapping[str, str] | None = None,
+        invalidated_due_ids: frozenset[str] = frozenset(),
+        status_map: Mapping[str, str] | None = None,
     ) -> RenderReceipt:
         """Share one native arbitration and commit for both single and fused queries."""
         enabled = os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"}
@@ -362,6 +364,8 @@ class StenoV3Pipeline:
             head_map=head_map,
             v4_idx=v4_idx,
             due_reserved_clues=due_reserved_clues,
+            invalidated_due_ids=invalidated_due_ids,
+            status_map=status_map,
         )
 
         if vec_scores_map:
@@ -612,6 +616,8 @@ class StenoV3Pipeline:
             request_bm25=request_bm25,
             v4_idx=request_v4_idx,
             due_reserved_clues=due_reserved_clues,
+            invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_invalidated,
+            status_map=status_map,
         )
 
     def run(
@@ -911,6 +917,8 @@ class StenoV3Pipeline:
             vec_scores_map=merged_vec_scores,
             v4_idx=v4_mq_idx,
             due_reserved_clues=mq_due_reserved_clues,
+            invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_mq_invalidated,
+            status_map=status_map,
         )
 
     def run_multi_query(

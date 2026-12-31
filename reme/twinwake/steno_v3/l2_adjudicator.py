@@ -543,6 +543,8 @@ def adjudicate(
     on_scored: Callable[[Sequence[EvidenceItem], Mapping[str, float]], None] | None = None,
     v4_idx: object | None = None,
     due_reserved_clues: Mapping[str, str] | None = None,
+    invalidated_due_ids: frozenset[str] = frozenset(),
+    status_map: Mapping[str, str] | None = None,
 ) -> AdjudicationPlan:
     """Single deterministic L2 adjudicator producing primary set, anchored deps, and supplements."""
     profile = view.profile
@@ -821,40 +823,80 @@ def adjudicate(
     if v4_bridged_ids:
         ranking_notes["v4_event_bridged_ids"] = tuple(v4_bridged_ids)
     if due_reserved_clues:
+        from .clockwork_gate import ClockGate
+        from .five4_engine import is_distress_or_venting
         from .l1_channels import _format_dialogue_text, _make_span
 
-        rec_by_id = {r.record_id: r for r in view.records}
-        reserved_items: list[EvidenceItem] = []
-        for rid, clue_txt in list(due_reserved_clues.items())[:3]:
-            rec = rec_by_id.get(rid)
-            if rec is None:
-                continue
-            eff_clue = clue_txt or str(rec.extra.get("date_clue_text") or "")
-            reserved_items.append(
-                EvidenceItem(
-                    item_id=f"due_res:{rec.record_id}",
-                    channel=ChannelKind.VERBATIM,
-                    span=_make_span(rec),
-                    text=_format_dialogue_text(rec, pair_enabled=profile.enable_dialogue_pairing),
-                    user_text=rec.user_text,
-                    assistant_text=rec.assistant_text,
-                    session_id=rec.session_id,
-                    turn=rec.turn,
-                    timestamp=rec.timestamp,
-                    known_at=rec.known_at,
-                    score=float(adj_scores.get(rec.record_id, 0.0)),
-                    entity_keys=rec.entity_keys,
-                    supersedes_ids=rec.supersedes_ids,
-                    date_clue_text=eff_clue,
-                    date_clue_sources=(f"due_res:{rec.record_id}",) if eff_clue else (),
-                    embedding=rec.embedding,
-                    allow_assistant_compress=False,
-                    is_daily_index=rec.is_daily_index,
-                    metadata={"_due_reserved": True, "_note_body": bool(rec.extra.get("_note_body", False))},
-                )
+        due_gate = ClockGate.create(view.query, view.now, view.records)
+        if is_distress_or_venting(view.query or "") or (due_gate is not None and due_gate.muted):
+            for rid in due_reserved_clues:
+                dropped[f"due_res:{rid}"] = "due_reserved_muted"
+        else:
+            retracted_due = set(invalidated_due_ids)
+            if eff_v4_idx is not None and getattr(eff_v4_idx, "retracted_ids", None):
+                retracted_due.update(eff_v4_idx.retracted_ids)
+            # Supersedes / retraction closure: any record explicitly superseded by a newer visible record
+            # or carrying a cancelled/superseded/done/revoked status is strictly rejected from T4B bypass.
+            superseded_roots: set[str] = set()
+            for r in view.records:
+                superseded_roots.update(r.supersedes_ids)
+                f54_op = str(r.extra.get("five4_op") or "").strip().lower()
+                f54_tgt = str(r.extra.get("five4_target") or "").strip()
+                if f54_tgt and f54_op in ("cancel", "retract", "drop", "replace", "edit", "update"):
+                    superseded_roots.add(f54_tgt)
+            if head_map:
+                for old_root, heads in head_map.items():
+                    if heads and old_root not in heads:
+                        superseded_roots.add(old_root)
+            for it in base_scored:
+                superseded_roots.update(it.supersedes_ids)
+
+            inactive_statuses = frozenset(
+                {"cancelled", "canceled", "superseded", "retracted", "dropped", "done", "completed", "revoked", "withdrawn"}
             )
-        if reserved_items:
-            ranking_notes["_due_reserved_items"] = tuple(reserved_items)
+            rec_by_id = {r.record_id: r for r in view.records}
+            reserved_items: list[EvidenceItem] = []
+            for rid, clue_txt in list(due_reserved_clues.items())[:3]:
+                st_v = str((status_map or {}).get(rid, "") or "").strip().lower()
+                if rid in retracted_due or rid in superseded_roots or st_v in inactive_statuses:
+                    dropped[f"due_res:{rid}"] = "due_reserved_retracted_or_superseded"
+                    continue
+                rec = rec_by_id.get(rid)
+                if rec is None:
+                    continue
+                rec_st = str(rec.extra.get("status") or "").strip().lower()
+                if rec_st in inactive_statuses:
+                    dropped[f"due_res:{rid}"] = "due_reserved_retracted_or_superseded"
+                    continue
+                eff_clue = clue_txt or str(rec.extra.get("date_clue_text") or "")
+                reserved_items.append(
+                    EvidenceItem(
+                        item_id=f"due_res:{rec.record_id}",
+                        channel=ChannelKind.VERBATIM,
+                        span=_make_span(rec),
+                        text=_format_dialogue_text(rec, pair_enabled=profile.enable_dialogue_pairing),
+                        user_text=rec.user_text,
+                        assistant_text=rec.assistant_text,
+                        session_id=rec.session_id,
+                        turn=rec.turn,
+                        timestamp=rec.timestamp,
+                        known_at=rec.known_at,
+                        score=float(adj_scores.get(rec.record_id, 0.0)),
+                        entity_keys=rec.entity_keys,
+                        supersedes_ids=rec.supersedes_ids,
+                        date_clue_text=eff_clue,
+                        date_clue_sources=(f"due_res:{rec.record_id}",) if eff_clue else (),
+                        embedding=rec.embedding,
+                        allow_assistant_compress=False,
+                        is_daily_index=rec.is_daily_index,
+                        metadata={"_due_reserved": True, "_note_body": bool(rec.extra.get("_note_body", False))},
+                    )
+                )
+            if reserved_items:
+                # Apply supersedes monotonicity ordering among reserved items too
+                res_scores = _enforce_supersedes_monotonicity(reserved_items)
+                reserved_items.sort(key=lambda it: (-res_scores.get(it.item_id, it.score), it.item_id))
+                ranking_notes["_due_reserved_items"] = tuple(reserved_items)
 
     return AdjudicationPlan(
         primary_items=tuple(primary_list),

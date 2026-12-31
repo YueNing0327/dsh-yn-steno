@@ -219,7 +219,14 @@ class DueRequest:
             excluded = excluded.union(rid for rid, status in (statuses or {}).items()
                                       if status in {"completed", "revoked", "withdrawn"})
         from ..nextgen_v12.unified_recall import is_unified_index_enabled
-        from .v4_index import apply_v4_due_incremental, build_v4_event_index, v4_due_index_enabled
+        from .five4_engine import is_distress_or_venting
+        from .v4_index import (
+            MAX_COMBINED_DUE_HITS,
+            apply_v4_due_incremental,
+            arbitrate_due_reserved_clues,
+            build_v4_event_index,
+            v4_due_index_enabled,
+        )
 
         bypass_due = is_unified_index_enabled()
         eff_v4_idx = (
@@ -230,6 +237,61 @@ class DueRequest:
         if eff_v4_idx is not None and eff_v4_idx.retracted_ids:
             self.invalidated_ids = self.invalidated_ids | eff_v4_idx.retracted_ids
             excluded = excluded | eff_v4_idx.retracted_ids
+
+        if bypass_due:
+            # Strict T4B bypass contract: inherit distress/venting & ClockGate.muted gates,
+            # evaluate native and v4 independently on the same frozen snapshot (zero cascaded peak),
+            # and merge via order-independent arbiter `f(A, B) == f(B, A)`.
+            if is_distress_or_venting(query or "") or (gate is not None and gate.muted):
+                return view, scores
+            _, native_clues = apply_due_time_boost(
+                index,
+                query,
+                self.now,
+                scores or {},
+                exclude_ids=excluded,
+                gate=gate,
+                bypass_score_overwrite=True,
+            )
+            v4_clues: dict[str, str] = {}
+            if eff_v4_idx is not None:
+                _, v4_clues, _ = apply_v4_due_incremental(
+                    eff_v4_idx,
+                    query=query,
+                    base_scores=scores,
+                    ranked={},
+                    clues={},
+                    exclude_ids=excluded,
+                    gate=gate,
+                    bypass_score_overwrite=True,
+                )
+            due_lim = gate.limit if (gate is not None and gate.arm == "full") else MAX_COMBINED_DUE_HITS
+            unified_clues = arbitrate_due_reserved_clues(
+                native_clues,
+                v4_clues,
+                view=view,
+                v4_idx=eff_v4_idx,
+                exclude_ids=excluded,
+                limit=due_lim,
+            )
+            if not unified_clues:
+                return view, scores
+            hit_ids = set(unified_clues.keys())
+            self.hits = hit_ids
+            self.reserved_clues = dict(unified_clues)
+            records = tuple(
+                replace(
+                    r,
+                    extra={
+                        **r.extra,
+                        "date_clue_text": unified_clues.get(r.record_id, r.extra.get("date_clue_text", "")),
+                        "_due_hit": True,
+                    },
+                )
+                if r.record_id in hit_ids else r for r in view.records
+            )
+            return replace(view, records=records), scores
+
         ranked, clues = apply_due_time_boost(
             index,
             query,
@@ -237,7 +299,7 @@ class DueRequest:
             scores or {},
             exclude_ids=excluded,
             gate=gate,
-            bypass_score_overwrite=bypass_due,
+            bypass_score_overwrite=False,
         )
         aux_hits: set[str] = set()
         if eff_v4_idx is not None:
@@ -249,14 +311,12 @@ class DueRequest:
                 clues=clues,
                 exclude_ids=excluded,
                 gate=gate,
-                bypass_score_overwrite=bypass_due,
+                bypass_score_overwrite=False,
             )
         if not clues and not aux_hits:
             return view, scores
         hit_ids = set(clues) | aux_hits
         self.hits = hit_ids
-        if bypass_due:
-            self.reserved_clues = {rid: clues.get(rid, "") for rid in hit_ids}
         records = tuple(
             replace(
                 r,
@@ -268,4 +328,4 @@ class DueRequest:
             )
             if r.record_id in hit_ids else r for r in view.records
         )
-        return replace(view, records=records), (scores if bypass_due else ranked)
+        return replace(view, records=records), ranked

@@ -14,10 +14,12 @@ from .features import (
 )
 from .scorer import (
     ENV_SINGLE_POOL_PRIOR,
+    ENV_SINGLE_POOL_REF_K,
     D2H2Scorer,
     SinglePoolPriorScorer,
     get_default_d2_h2_scorer,
     get_default_single_pool_prior_scorer,
+    get_single_pool_ref_k,
     is_single_pool_prior_enabled,
     reset_d2_h2_scorer_cache,
     reset_single_pool_prior_scorer_cache,
@@ -47,6 +49,7 @@ __all__ = [
     "DELTA_SHA256",
     "EMBED_DIM",
     "ENV_SINGLE_POOL_PRIOR",
+    "ENV_SINGLE_POOL_REF_K",
     "EXPECTED_WEIGHT_SHA256",
     "EXPECTED_WEIGHT_SIZES",
     "FULL_SHA256",
@@ -55,6 +58,7 @@ __all__ = [
     "SinglePoolPriorScorer",
     "get_default_d2_h2_scorer",
     "get_default_single_pool_prior_scorer",
+    "get_single_pool_ref_k",
     "is_prior_available",
     "is_r5_d2_available",
     "is_single_pool_prior_enabled",

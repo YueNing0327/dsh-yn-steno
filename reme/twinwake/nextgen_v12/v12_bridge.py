@@ -237,29 +237,68 @@ def _compute_evidence_snapshot_key(
     *,
     now_utc: datetime,
     q_dim: int | None,
+    cutoff_turn: int | None = None,
 ) -> tuple[str, int | None, str, bool, bool, bool, bool]:
-    """Build a strict content+scope+vector+date+mode fingerprint for visible `evidence`."""
+    """Build a strict content+scope+vector+date+mode+cutoff+session-tail+v4 fingerprint for visible `evidence`."""
     from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_frontier_enabled, is_p0b1_enabled, is_rc2_enabled
 
     h = blake2b(digest_size=24)
-    h.update(f"{len(evidence)}|{q_dim}|".encode("ascii"))
+    h.update(f"{len(evidence)}|{q_dim}|{cutoff_turn}|".encode("ascii"))
     include_vecs = q_dim is not None
+    # Track per-session last visible turn coordinate to prevent mid-session cutoff centroid cross-talk
+    sess_last_coord: dict[str, tuple[int, str, str]] = {}
+
     for cid, entry in evidence.items():
         h.update(b"\x1e")
-        h.update(str(cid).encode("utf-8", errors="replace"))
+        cid_s = str(cid)
+        h.update(cid_s.encode("utf-8", errors="replace"))
         source = getattr(entry, "source", None)
-        path = str(source.get("path", "")) if isinstance(source, Mapping) else ""
+        is_src_map = isinstance(source, Mapping)
+        path = str(source.get("path", "")) if is_src_map else ""
         h.update(b"\x1f")
         h.update(path.encode("utf-8", errors="replace"))
         first_time = getattr(entry, "first_time", None)
         last_time = getattr(entry, "last_time", None)
+        ft_iso = _format_utc_iso(first_time) if isinstance(first_time, datetime) else ""
+        lt_iso = _format_utc_iso(last_time) if isinstance(last_time, datetime) else ""
         h.update(b"\x1f")
-        if isinstance(first_time, datetime):
-            h.update(_format_utc_iso(first_time).encode("ascii"))
+        if ft_iso:
+            h.update(ft_iso.encode("ascii"))
         h.update(b"\x1f")
-        if isinstance(last_time, datetime):
-            h.update(_format_utc_iso(last_time).encode("ascii"))
-        utterances = source.get("utterances") if isinstance(source, Mapping) else None
+        if lt_iso:
+            h.update(lt_iso.encode("ascii"))
+
+        # Resolve session & turn coordinate + hash v4 metadata fields
+        sess_val = ""
+        turn_val = -1
+        if is_src_map:
+            for _sk in ("session", "session_id", "conversation_id"):
+                _sv = source.get(_sk)
+                if isinstance(_sv, str) and _sv.strip():
+                    sess_val = _sv.strip()
+                    break
+            raw_t = source.get("turn")
+            if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+                turn_val = raw_t
+        if not sess_val:
+            sess_val = path.strip() or cid_s
+        coord = (turn_val, lt_iso or ft_iso, cid_s)
+        prev_coord = sess_last_coord.get(sess_val)
+        if prev_coord is None or coord > prev_coord:
+            sess_last_coord[sess_val] = coord
+
+        chunk = getattr(entry, "chunk", None)
+        meta = getattr(chunk, "metadata", None) if chunk is not None else None
+        is_meta_map = isinstance(meta, Mapping)
+        for v4_k in ("ev", "v4_ev", "ot", "due", "fc", "publish_seq", "origin_turn", "source_turn", "_note_body", "turn"):
+            mv = meta.get(v4_k) if is_meta_map else None
+            sv = source.get(v4_k) if is_src_map else None
+            val = mv if mv is not None else sv
+            if val is not None:
+                h.update(b"\x1b")
+                h.update(f"{v4_k}={val!r}".encode("utf-8", errors="replace"))
+
+        utterances = source.get("utterances") if is_src_map else None
         if isinstance(utterances, Sequence):
             for utt in utterances:
                 if not isinstance(utt, Mapping):
@@ -272,8 +311,13 @@ def _compute_evidence_snapshot_key(
             h.update(b"\x1c")
             h.update(str(getattr(entry, "body", "") or "").encode("utf-8", errors="replace"))
         if include_vecs:
-            chunk = getattr(entry, "chunk", None)
             _hash_embedding(h, getattr(chunk, "embedding", None))
+
+    # Hash per-session last visible turn summary
+    for sess_k in sorted(sess_last_coord.keys()):
+        h.update(b"\x1a")
+        h.update(f"{sess_k}:{sess_last_coord[sess_k]!r}".encode("utf-8", errors="replace"))
+
     return (
         h.hexdigest(),
         q_dim,
@@ -541,12 +585,15 @@ def _get_or_build_v12_snapshot(
     *,
     now: datetime,
     q_vec: Any,
+    cutoff_turn: int | None = None,
 ) -> tuple[_CachedV12Snapshot, list[float] | None, str, bool]:
     now_utc = _to_utc(now)
     now_str = _format_utc_iso(now_utc)
     clean_q_vec = _coerce_finite_vec(q_vec)
     q_dim = len(clean_q_vec) if clean_q_vec is not None else None
-    cache_key = _compute_evidence_snapshot_key(evidence, now_utc=now_utc, q_dim=q_dim)
+    cache_key = _compute_evidence_snapshot_key(
+        evidence, now_utc=now_utc, q_dim=q_dim, cutoff_turn=cutoff_turn
+    )
 
     # Singleflight per cache_key: different snapshots never block each other,
     # concurrent identical-snapshot misses share one build, and failures/cancellations

@@ -91,6 +91,7 @@ from .weights import (
 )
 
 ENV_SINGLE_POOL_PRIOR = "STENO_354_SINGLE_POOL_PRIOR"
+ENV_SINGLE_POOL_REF_K = "STENO_354_SINGLE_POOL_REF_K"
 _TRUTHY_ENV = frozenset({"1", "true", "on", "yes"})
 
 
@@ -98,6 +99,18 @@ def is_single_pool_prior_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True iff `STENO_354_SINGLE_POOL_PRIOR` is explicitly enabled (default False)."""
     src = _resolve_steno_35_env(env)
     return str(src.get(ENV_SINGLE_POOL_PRIOR, "0")).strip().lower() in _TRUTHY_ENV
+
+
+def get_single_pool_ref_k(env: Mapping[str, str] | None = None) -> int:
+    """Resolve `STENO_354_SINGLE_POOL_REF_K` (default 120 = Arm B1; 0 = Arm B0 full-pool stats)."""
+    src = _resolve_steno_35_env(env)
+    raw = src.get(ENV_SINGLE_POOL_REF_K)
+    if raw is None or not str(raw).strip():
+        return 120
+    try:
+        return max(0, min(240, int(str(raw).strip())))
+    except ValueError:
+        return 120
 
 _BASELINE_341_OVERRIDE: dict[str, str] = {
     ENV_GA_ENABLED: "0",
@@ -512,12 +525,13 @@ class SinglePoolPriorScorer:
         self,
         weights_dir: str | Path | None = None,
         *,
-        ref_stat_k: int = 120,
+        ref_stat_k: int | None = None,
     ) -> None:
         torch, _nn = _import_torch()
         self.weights_dir = resolve_weights_dir(weights_dir).resolve()
         self.prior_sha = verify_prior_weight(self.weights_dir)
-        self.ref_stat_k = max(1, int(ref_stat_k))
+        eff_init_k = get_single_pool_ref_k() if ref_stat_k is None else int(ref_stat_k)
+        self.ref_stat_k = max(0, eff_init_k)
 
         prior_rec = torch.load(self.weights_dir / "prior.pt", map_location="cpu", weights_only=True)
         require(
@@ -587,7 +601,7 @@ class SinglePoolPriorScorer:
         # Arm B: single RC2 pool (no legacy 3.4.1 old_pool build)
         with steno_35_mode_override(_RC2_CLEAN_OVERRIDE):
             snap_new, eff_q_new, now_str_new, _ = v12_bridge._get_or_build_v12_snapshot(
-                evidence_map, now=now, q_vec=q_vec
+                evidence_map, now=now, q_vec=q_vec, cutoff_turn=cutoff_turn
             )
             cap = adaptive_pool_size(len(evidence_map))
             mp_new = snap_new.mp_index.retrieve(
@@ -625,7 +639,9 @@ class SinglePoolPriorScorer:
             if pool_mode == "auto"
             else str(pool_mode).strip().lower()
         )
-        eff_ref_k = self.ref_stat_k if ref_stat_k is None else max(1, int(ref_stat_k))
+        eff_ref_k = self.ref_stat_k if ref_stat_k is None else max(0, int(ref_stat_k))
+        model_ref_k = eff_ref_k if eff_ref_k > 0 else None
+        arm_label = ("C" if eff_ref_k > 0 else "C0") if resolved_mode == "unified5" else ("B1" if eff_ref_k > 0 else "B0")
         requested_model = f"single-pool-prior-{resolved_mode}"
         schema_hash = self.feature_schema_hash(ref_stat_k=eff_ref_k, pool_mode=resolved_mode)
         executed_model = f"{requested_model}-{self.prior_sha[:12]}"
@@ -723,7 +739,7 @@ class SinglePoolPriorScorer:
                     q_vec,
                     eff_now,
                     cache=shared_cache,
-                    ref_stat_k=eff_ref_k,
+                    ref_stat_k=model_ref_k,
                 )
                 require(feat_t is not None, "no dense path for single-pool prior")
 
@@ -756,7 +772,7 @@ class SinglePoolPriorScorer:
                         model=executed_model,
                         weight_sha=self.prior_sha,
                         mode=f"SINGLE_POOL_PRIOR_{resolved_mode.upper()}",
-                        arm="C" if resolved_mode == "unified5" else "B",
+                        arm=arm_label,
                         pool_ids=list(pool_obj.ids),
                         raw=raw.tolist(),
                         base_raw=base_t[0].numpy().tolist(),
@@ -785,15 +801,16 @@ class SinglePoolPriorScorer:
 def get_default_single_pool_prior_scorer(
     weights_dir: str | Path | None = None,
     *,
-    ref_stat_k: int = 120,
+    ref_stat_k: int | None = None,
 ) -> SinglePoolPriorScorer:
     """Return a process-wide cached `SinglePoolPriorScorer` for bundled `prior.pt`."""
     resolved = resolve_weights_dir(weights_dir).resolve()
-    key = (resolved, int(ref_stat_k))
+    eff_k = get_single_pool_ref_k() if ref_stat_k is None else max(0, int(ref_stat_k))
+    key = (resolved, eff_k)
     with _SINGLE_POOL_CACHE_LOCK:
         scorer = _SINGLE_POOL_SCORER_CACHE.get(key)
         if scorer is None:
-            scorer = SinglePoolPriorScorer(resolved, ref_stat_k=int(ref_stat_k))
+            scorer = SinglePoolPriorScorer(resolved, ref_stat_k=eff_k)
             _SINGLE_POOL_SCORER_CACHE[key] = scorer
         return scorer
 

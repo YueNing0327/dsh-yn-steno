@@ -1564,6 +1564,11 @@ def apply_due_time_boost(
     # In full mode skip weak/duplicate hits before filling the active quota.
     if full and gate.muted:
         return ranked, clues
+    if bypass_score_overwrite:
+        from .five4_engine import is_distress_or_venting
+
+        if is_distress_or_venting(query or "") or (gate is not None and gate.muted):
+            return ranked, clues
     for entry, clue in index.query(clock, query_text=query, top_k=None if full else 3, exclude_ids=exclude_ids):
         rid = entry.record_id
         if gate:

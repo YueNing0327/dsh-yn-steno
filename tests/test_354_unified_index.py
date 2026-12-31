@@ -87,7 +87,9 @@ from reme.twinwake.steno_v3.due_runtime import DueRequest, DueSnapshotCache
 from reme.twinwake.steno_v3.due_time_index import DueTimeIndex, apply_due_time_boost
 from reme.twinwake.steno_v3.r5_d2 import (
     ENV_SINGLE_POOL_PRIOR,
+    ENV_SINGLE_POOL_REF_K,
     SinglePoolPriorScorer,
+    get_single_pool_ref_k,
     is_prior_available,
     is_single_pool_prior_enabled,
     reset_single_pool_prior_scorer_cache,
@@ -97,6 +99,7 @@ from reme.twinwake.steno_v3.v4_index import (
     ENV_V4_DUE_INDEX,
     ENV_V4_EVENT_BRIDGE,
     apply_v4_due_incremental,
+    arbitrate_due_reserved_clues,
     build_v4_event_index,
 )
 
@@ -106,6 +109,7 @@ ALL_354_ENV_KEYS = (
     ENV_TEMP_QUOTA_240,
     ENV_T5_QUOTA_240,
     ENV_SINGLE_POOL_PRIOR,
+    ENV_SINGLE_POOL_REF_K,
     ENV_GA_ENABLED,
     ENV_R5_D2_ENABLED,
     ENV_RC2_ENABLED,
@@ -1182,3 +1186,350 @@ def test_single_pool_prior_never_silently_falls_back_to_r4(monkeypatch: pytest.M
     assert bad_trace["executed_model"] is None
     assert bad_trace["fallback_reason"] is not None
     assert bad_trace["fallback_reason"].startswith("fail_closed:")
+
+
+# ---------------------------------------------------------------------------
+# 5. Four-Party Review Patches: L0 Cross-Session No-Guess, Snapshot Key,
+#    T4B Mute/Supersedes/Commutative Arbiter, T3 ev<=12 & Bilingual Filter,
+#    Runtime Quota Conservation & Arm B0 vs B1
+# ---------------------------------------------------------------------------
+
+
+def test_patch1_v4_no_cross_session_ot_guess_and_v12_snapshot_key():
+    from reme.twinwake.nextgen_v12.v12_bridge import _compute_evidence_snapshot_key
+    from reme.twinwake.steno_v3.l0_auth import build_authorized_view
+
+    now_dt = datetime.fromisoformat("2026-05-06T09:30:00+08:00")
+    records = [
+        {
+            "id": "t_s1_1",
+            "turn": 1,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T10:00:00+08:00",
+            "known_at": "2026-05-01T10:00:00+08:00",
+            "user": "2026年5月6日记得提醒我去诊所复查。",
+            "assistant": "好的。",
+            "text": "2026年5月6日记得提醒我去诊所复查。",
+        },
+        # Note explicitly in session "s2" referencing ot=[1]: MUST NOT guess across to s1's turn 1!
+        {
+            "id": "n_s2_cross",
+            "turn": 2,
+            "path": "digest/direct/2026-05-01/n_s2_cross.md",
+            "session_id": "s2",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T11:00:00+08:00",
+            "known_at": "2026-05-01T11:00:00+08:00",
+            "user": "",
+            "assistant": "",
+            "text": "复查事项",
+            "ev": "cross_sess_test",
+            "fc": "due",
+            "ot": [1],
+            "due": {"d": "2026-05-06", "s": "active"},
+            "publish_seq": 2,
+            "extra": {
+                "_note_body": True,
+                "ev": "cross_sess_test",
+                "fc": "due",
+                "ot": [1],
+                "due": {"d": "2026-05-06", "s": "active"},
+                "publish_seq": 2,
+                "status": "active",
+            },
+        },
+    ]
+    view = build_authorized_view(query="复查", raw_records=records, now=now_dt, cutoff_turn=5)
+    v4_idx = build_v4_event_index(view, now_dt=now_dt)
+    st = v4_idx.states_by_ev["cross_sess_test"]
+    # s1's t_s1_1 must NEVER be linked by s2's note!
+    assert "t_s1_1" not in st.all_ev_rids
+    assert st.bridge_target_rid is None
+
+    # v12_bridge._compute_evidence_snapshot_key includes cutoff_turn, per-session tail, and v4 metadata
+    ev_map, _q_vec, now = _make_evidence_map(n=6, dim=1024)
+    k_c5 = _compute_evidence_snapshot_key(ev_map, now_utc=now, q_dim=1024, cutoff_turn=5)
+    k_c6 = _compute_evidence_snapshot_key(ev_map, now_utc=now, q_dim=1024, cutoff_turn=6)
+    assert k_c5 != k_c6
+
+    # Mutating v4 metadata on a chunk must change snapshot key
+    ev_map["c1"].chunk.metadata["ev"] = "ev_alpha"
+    k_v4_a = _compute_evidence_snapshot_key(ev_map, now_utc=now, q_dim=1024, cutoff_turn=6)
+    ev_map["c1"].chunk.metadata["ev"] = "ev_beta"
+    k_v4_b = _compute_evidence_snapshot_key(ev_map, now_utc=now, q_dim=1024, cutoff_turn=6)
+    assert k_v4_a != k_v4_b
+
+    # Changing a session's last visible turn coordinate changes snapshot key
+    ev_map_sub = {k: v for k, v in ev_map.items() if k != "c6"}
+    k_sub = _compute_evidence_snapshot_key(ev_map_sub, now_utc=now, q_dim=1024, cutoff_turn=6)
+    assert k_sub != k_v4_b
+
+
+def test_patch2_t4b_mute_retraction_dedup_q0_only_and_commutative_arbiter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    monkeypatch.setenv(ENV_V4_DUE_INDEX, "1")
+
+    today_iso = "2026-05-06"
+    now_dt = datetime.fromisoformat("2026-05-06T09:30:00+08:00")
+
+    # 1. Order-independent arbiter: f(A, B) == f(B, A)
+    clues_a = {"t2": "[2026-05-06 (今日事项)] 拿体检报告", "t3": "[2026-05-06 (今日事项)] 交物业费"}
+    clues_b = {"t2": "[2026-05-06 (今日事项)] 拿体检报告", "t4": "[2026-05-06 (今日事项)] 取快递"}
+    ab = arbitrate_due_reserved_clues(clues_a, clues_b, limit=3)
+    ba = arbitrate_due_reserved_clues(clues_b, clues_a, limit=3)
+    assert list(ab.items()) == list(ba.items())
+    assert len(ab) == 3
+
+    records = [
+        {
+            "id": "t1",
+            "turn": 1,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T08:00:00+08:00",
+            "known_at": "2026-05-01T08:00:00+08:00",
+            "user": "平时每天早上都会喝黑咖啡。",
+            "assistant": "好的。",
+            "text": "平时每天早上都会喝黑咖啡。",
+        },
+        {
+            "id": "t2",
+            "turn": 2,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 2,
+            "end_line": 2,
+            "timestamp": "2026-05-01T09:00:00+08:00",
+            "known_at": "2026-05-01T09:00:00+08:00",
+            "user": "2026年5月6日记得提醒我去拿体检报告。",
+            "assistant": "记下了。",
+            "text": "2026年5月6日记得提醒我去拿体检报告。",
+        },
+        {
+            "id": "n_due",
+            "turn": 2,
+            "path": "digest/direct/2026-05-01/n_due.md",
+            "session_id": "s1",
+            "start_line": 1,
+            "end_line": 1,
+            "timestamp": "2026-05-01T09:00:00+08:00",
+            "known_at": "2026-05-01T09:00:00+08:00",
+            "user": "",
+            "assistant": "",
+            "text": "体检报告：2026-05-06领取。",
+            "ev": "health_report",
+            "fc": "due",
+            "ot": [2],
+            "due": {"d": today_iso, "s": "active"},
+            "publish_seq": 2,
+            "extra": {
+                "_note_body": True,
+                "ev": "health_report",
+                "fc": "due",
+                "ot": [2],
+                "due": {"d": today_iso, "s": "active"},
+                "publish_seq": 2,
+                "status": "active",
+            },
+        },
+    ]
+
+    # 2. Distress / venting query MUST mute 4B bypass reserved slot (single-query & multi-query q0)
+    due_req_vent = DueRequest(DueSnapshotCache(), now_dt, "daily")
+    res_vent = StenoV3Pipeline(
+        profile=PipelineProfile(max_primary=1, dynamic_primary_k=False, total_budget=3000),
+        due_request=due_req_vent,
+    ).run(
+        query="我今天真的崩溃了，好难受不想说话。",
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores={"t1": 10.0},
+    )
+    assert due_req_vent.reserved_clues == {}
+    assert len(res_vent.plan.p2_date_clues) == 0
+
+    # Multi-query where q0 is venting and q1 is neutral: 4B bypass is q0-only so stays muted!
+    due_req_mq = DueRequest(DueSnapshotCache(), now_dt, "daily")
+    res_mq_vent = StenoV3Pipeline(
+        profile=PipelineProfile(
+            max_primary=1, dynamic_primary_k=False, enable_verbatim_channel=False, total_budget=3000
+        ),
+        due_request=due_req_mq,
+    ).run_multi_query(
+        queries=["我今天真的崩溃了，好难受不想说话。", "早上好，黑咖啡怎么样？"],
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores_list=[{"t1": 10.0}, {"t1": 10.0}],
+    )
+    assert due_req_mq.reserved_clues == {}
+    assert res_mq_vent.plan.p1_anchored == ()
+    assert len(res_mq_vent.plan.p2_date_clues) == 0
+
+    # 3. Retracted/superseded due item MUST be blocked in L2 before packing
+    records_sup = list(records) + [
+        {
+            "id": "t3_cancel",
+            "turn": 3,
+            "path": "sessions/s1.jsonl",
+            "session_id": "s1",
+            "start_line": 3,
+            "end_line": 3,
+            "timestamp": "2026-05-02T09:00:00+08:00",
+            "known_at": "2026-05-02T09:00:00+08:00",
+            "user": "体检报告不用去拿了，医院寄过来了。",
+            "assistant": "好的已取消。",
+            "text": "体检报告不用去拿了。",
+            "supersedes_ids": ("t2",),
+        }
+    ]
+    from reme.twinwake.steno_v3.l0_auth import build_authorized_view
+    from reme.twinwake.steno_v3.l2_adjudicator import adjudicate
+
+    v_sup = build_authorized_view(query="早上好", raw_records=records_sup, now=now_dt, cutoff_turn=5)
+    adj_sup = adjudicate(
+        v_sup,
+        dialogue_items=[],
+        verbatim_items=[],
+        event_items=[],
+        broad_items=[],
+        neighbor_items=[],
+        recent_items=[],
+        due_reserved_clues={"t2": "[2026-05-06 (今日事项)] 拿体检报告"},
+    )
+    assert "_due_reserved_items" not in adj_sup.ranking_notes
+    assert adj_sup.dropped_reasons.get("due_res:t2") == "due_reserved_retracted_or_superseded"
+
+    # 4. packed_roots mutual exclusion: when t2 is ALREADY in p1_primary, L3 must NOT duplicate it in p1_anchored
+    due_req_dedup = DueRequest(DueSnapshotCache(), now_dt, "daily")
+    res_dedup = StenoV3Pipeline(
+        profile=PipelineProfile(max_primary=4, dynamic_primary_k=False, total_budget=4500),
+        due_request=due_req_dedup,
+    ).run(
+        query="早上好",
+        raw_records=records,
+        now=now_dt,
+        cutoff_turn=5,
+        external_rank_scores={"t1": 10.0, "t2": 9.0},
+    )
+    assert res_dedup.final_tokens <= 4500
+    assert any(it.span.root_id == "t2" for it in res_dedup.plan.p1_primary)
+    assert not any(it.span.root_id == "t2" for it in res_dedup.plan.p1_anchored)
+    assert len(res_dedup.plan.p2_date_clues) >= 1
+
+
+def test_patch3_t3_ev_degree_cap_12_and_bilingual_generic_filter():
+    # 1. Single `ev` spanning 20 real dialogue turns MUST be capped to <= 12 degree (latest 12 turns)
+    turns = [
+        _make_turn(
+            i,
+            session="s1",
+            orig_turn=i,
+            ts=f"2026-04-{min(28, i):02d}T10:00:00Z",
+            user=f"My project week code thing time work update {i} for AtlasNode{i % 2}",
+            assistant="Ok noted.",
+        )
+        for i in range(1, 21)
+    ]
+    # Add 100 filler dialogue turns so max_df_strong = int(0.25*120) = 30 (>= 20)
+    for j in range(21, 121):
+        turns.append(
+            _make_turn(
+                j,
+                session=f"s{(j % 6) + 2}",
+                orig_turn=j,
+                ts="2026-04-28T10:00:00Z",
+                user=f"Filler turn {j} without target token",
+            )
+        )
+    # Add a generalized v4 note linking ALL 20 turns of s1 under one mega `ev`
+    turns.append(
+        _make_turn(
+            121,
+            session="s1",
+            orig_turn=20,
+            ts="2026-04-28T12:00:00Z",
+            user="",
+            assistant="",
+            path="digest/direct/2026-04-28/n_mega.md",
+            _note_body=True,
+            ev="mega_general_ev",
+            ot=list(range(1, 21)),
+            publish_seq=20,
+        )
+    )
+
+    note_flags = [bool(t.get("_note_body")) for t in turns]
+    g = UnifiedEntityEventGraph2Hop(
+        turns, [t["session"] for t in turns], note_flags, [False] * len(turns)
+    )
+    vkey = "__v4_ev__:mega_general_ev"
+    assert vkey in g.e2p
+    assert len(g.e2p[vkey]) == 12
+    assert len(g.e_sorted_turns[vkey]) == 12
+    # Kept the 12 most recent turns (indices 8..19 -> orig_turn 9..20)
+    assert [idx for idx, _ in g.e2p[vkey]] == list(range(8, 20))
+    assert abs(g.e_deg_penalty[vkey] - (20 ** -0.85)) < 1e-12
+
+    # 2. English generic words (project, week, code, thing, time, work) MUST be filtered out of plain edges
+    for eng_generic in ("project", "week", "code", "thing", "time", "work"):
+        assert eng_generic not in g.e2p, f"English generic word leaked into T3 graph: {eng_generic}"
+
+
+@pytest.mark.parametrize("target_pool", [120, 180, 240])
+@pytest.mark.parametrize(
+    "query_text",
+    [
+        "AtlasCluster latency budget",
+        "What happened on 2026-04-15 with OrionPipeline?",
+        "Which happened first: AtlasCluster or OrionPipeline? What was the order?",
+        "On 2026-04-15 which happened first in chronological order?",
+        "Please summarize our conversations over time",
+    ],
+)
+def test_patch4_runtime_quota_conservation_all_triggers(target_pool: int, query_text: str):
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(260, dim=32, n_sessions=12)
+    u_idx = UnifiedRecallIndex(turns, vecs)
+    res = u_idx.retrieve(query_text, q_vec, now_str, cfg=UnifiedRecallConfig.for_pool(target_pool))
+    expected = min(target_pool, len(turns))
+    assert res.pool_size == expected
+    assert sum(res.track_counts.values()) == expected
+    assert len(res.candidates) == expected
+
+
+@pytest.mark.skipif(not is_prior_available(), reason="torch or bundled prior.pt unavailable")
+def test_patch4_single_pool_prior_arm_b0_vs_b1(monkeypatch: pytest.MonkeyPatch):
+    ev_map, q_vec, now = _make_evidence_map(n=150, dim=1024)
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "0")
+
+    # Arm B0: STENO_354_SINGLE_POOL_REF_K=0 (native full-pool stats)
+    monkeypatch.setenv(ENV_SINGLE_POOL_REF_K, "0")
+    assert get_single_pool_ref_k() == 0
+    scores_b0, meta_b0 = score_evidence_with_r4(
+        evidence_map=ev_map, query="Atlas budget plan Q2", q_vec=q_vec, now=now, top_k=12
+    )
+    assert len(scores_b0) == 120
+    assert meta_b0["arm"] == "B0"
+    assert meta_b0["ref_stat_k"] == 0
+    assert meta_b0["fallback_reason"] is None
+
+    # Arm B1: STENO_354_SINGLE_POOL_REF_K=120 (ref_stat_k=120 slice normalization)
+    monkeypatch.setenv(ENV_SINGLE_POOL_REF_K, "120")
+    assert get_single_pool_ref_k() == 120
+    scores_b1, meta_b1 = score_evidence_with_r4(
+        evidence_map=ev_map, query="Atlas budget plan Q2", q_vec=q_vec, now=now, top_k=12
+    )
+    assert len(scores_b1) == 120
+    assert meta_b1["arm"] == "B1"
+    assert meta_b1["ref_stat_k"] == 120
+    assert meta_b1["fallback_reason"] is None
+    assert meta_b0["feature_schema_hash"] != meta_b1["feature_schema_hash"]
+

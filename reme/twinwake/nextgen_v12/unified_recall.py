@@ -144,21 +144,45 @@ _UNIFIED_STATE_FIELDS: tuple[str, ...] = _SNAPSHOT_STATE_FIELDS + (
     "schema_version",
 )
 
-# Colloquial spoken Chinese verbs & generic conversational fillers filtered from plain T3 edges
-_COLLOQUIAL_VERB_FILTER: frozenset[str] = frozenset(
+MAX_V4_EV_VIRTUAL_DEGREE = 12
+
+# Bilingual generic high-frequency word filter (Chinese colloquial verbs/fillers + English generic nouns/verbs)
+_BILINGUAL_GENERIC_FILTER: frozenset[str] = frozenset(
     {
+        # Chinese colloquial verbs & conversational fillers
         "觉得", "知道", "看到", "想要", "打算", "准备", "开始", "结束", "喜欢", "希望",
         "告诉", "记得", "忘记", "听说", "好像", "感觉", "发现", "认为", "以为", "应该",
         "需要", "说话", "聊天", "讨论", "帮忙", "看看", "问问", "想想", "试试", "弄好",
-        "搞定", "过来", "过去", "回来", "出去", "进去", "起来", "下来", "出来", "进去",
+        "搞定", "过来", "过去", "回来", "出去", "进去", "起来", "下来", "出来",
         "东西", "事情", "问题", "方法", "时候", "地方", "今天", "明天", "昨天", "最近",
         "刚才", "一直", "一起", "一下", "一点", "自己", "我们", "你们", "他们", "大家",
         "怎么", "什么", "为什么", "可以", "不能", "没有", "已经", "还是", "或者", "因为",
         "所以", "如果", "但是", "不过", "虽然", "而且", "然后", "其实", "可能", "大概",
         "确认", "提醒", "安排", "计划", "记录", "联系", "处理", "解决", "完成", "继续",
         "进行", "使用", "了解", "关注", "考虑", "选择", "建议", "推荐", "参加", "举行",
+        # English generic high-frequency nouns/verbs that cause hub explosion in plain 2-hop
+        "project", "projects", "week", "weeks", "month", "months", "year", "years",
+        "day", "days", "code", "codes", "coding", "thing", "things", "time", "times",
+        "work", "works", "working", "worked", "plan", "plans", "planning", "task", "tasks",
+        "item", "items", "file", "files", "data", "info", "list", "update", "updates",
+        "updated", "change", "changes", "changed", "check", "checked", "make", "made",
+        "need", "needs", "needed", "want", "wants", "wanted", "know", "knew", "think",
+        "thought", "look", "looked", "help", "helped", "talk", "talked", "tell", "told",
+        "ask", "asked", "give", "gave", "take", "took", "come", "came", "going", "went",
+        "done", "today", "tomorrow", "yesterday", "later", "soon", "still", "also",
+        "just", "really", "actually", "maybe", "sure", "okay", "thanks", "please",
+        "hello", "great", "good", "nice", "issue", "issues", "problem", "problems",
+        "idea", "ideas", "note", "notes", "meeting", "meetings", "session", "sessions",
+        "chat", "user", "assistant", "system", "report", "reports", "status", "summary",
+        "review", "detail", "details", "record", "records", "entry", "entries", "turn",
+        "line", "text", "page", "part", "step", "point", "place", "home", "life",
+        "people", "person", "friend", "friends", "family", "team", "group", "company",
+        "office", "email", "call", "send", "sent", "read", "write", "wrote", "start",
+        "started", "finish", "finished", "keep", "kept", "move", "moved", "try", "tried",
+        "use", "used", "using", "version", "order", "number", "name", "type", "level",
     }
 )
+_COLLOQUIAL_VERB_FILTER = _BILINGUAL_GENERIC_FILTER
 
 
 def is_unified_index_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -253,6 +277,7 @@ class UnifiedRecallConfig:
     ppr_steps: int = 2
     ppr_alpha: float = 0.25
     out_edge_cap: int = 24
+    max_v4_ev_degree: int = MAX_V4_EV_VIRTUAL_DEGREE
     degree_gamma: float = 0.85
     asst_head_cap: int = 900
     asst_tail_cap: int = 600
@@ -730,6 +755,7 @@ class UnifiedEntityEventGraph2Hop:
         now_ns: int | None = None,
         v4_event_index: Any = None,
         out_edge_cap: int = 24,
+        max_v4_ev_degree: int = MAX_V4_EV_VIRTUAL_DEGREE,
         degree_gamma: float = 0.85,
         passage_norm_beta: float = 0.5,
         asst_head_cap: int = 900,
@@ -741,6 +767,7 @@ class UnifiedEntityEventGraph2Hop:
         self.is_note_flags = tuple(bool(x) for x in is_note_flags)
         self.is_daily_flags = tuple(bool(x) for x in is_daily_flags)
         self.out_edge_cap = max(1, int(out_edge_cap))
+        self.max_v4_ev_degree = max(2, int(max_v4_ev_degree))
         self.degree_gamma = float(degree_gamma)
         self.passage_norm_beta = float(passage_norm_beta)
 
@@ -882,16 +909,21 @@ class UnifiedEntityEventGraph2Hop:
                     if e not in e_cross and sess != e_first_sess[e]:
                         e_cross.add(e)
 
-        # Add v4 virtual edges (require >= 2 distinct REAL dialogue turns, bounded by max_df_strong)
+        # Add v4 virtual edges (require >= 2 distinct REAL dialogue turns, hard-capped to <= max_v4_ev_degree
+        # latest turns per `ev` to prevent over-generalized `ev` from becoming a black-hole hub).
         v4_virtual_keys: set[str] = set()
         v4_linked_turns: set[int] = set()
+        v4_raw_df: dict[str, int] = {}
         for ev_name, loc_set in v4_ev_turns.items():
-            if 2 <= len(loc_set) <= self.max_df_strong:
+            raw_deg = len(loc_set)
+            if 2 <= raw_deg <= self.max_df_strong:
                 vkey = f"__v4_ev__:{ev_name}"
+                capped_locs = sorted(loc_set)[-self.max_v4_ev_degree :]
                 v4_virtual_keys.add(vkey)
-                raw_e2p[vkey] = [(loc, 3.0) for loc in sorted(loc_set)]
+                v4_raw_df[vkey] = raw_deg
+                raw_e2p[vkey] = [(loc, 3.0) for loc in capped_locs]
                 e_cross.add(vkey)
-                v4_linked_turns.update(loc_set)
+                v4_linked_turns.update(capped_locs)
 
         self.v4_virtual_keys: frozenset[str] = frozenset(v4_virtual_keys)
         self.v4_linked_turns: frozenset[int] = frozenset(v4_linked_turns)
@@ -909,15 +941,16 @@ class UnifiedEntityEventGraph2Hop:
         for e, plist in raw_e2p.items():
             if e not in e_cross:
                 continue
-            df = len(plist)
+            df = v4_raw_df.get(e, len(plist))
             idf = math.log(n_docs_p1 / (df + 0.5))
             e_deg_penalty[e] = df**neg_gamma
             e_idf[e] = idf
             weighted_plist = [(idx, w * idf) for idx, w in plist]
             e_sorted_turns[e] = [idx for idx, _ in plist]
-            # Out-edge Top-24 truncation for smooth hub control (keep all inbound p2e for seed lookup)
-            if len(weighted_plist) > cap:
-                out_edges = sorted(weighted_plist, key=lambda kv: (-kv[1], -kv[0]))[:cap]
+            # Out-edge cap: <= max_v4_ev_degree (12) for v4 virtual edges, <= out_edge_cap (24) for lexical/entity
+            eff_cap = self.max_v4_ev_degree if e in v4_virtual_keys else cap
+            if len(weighted_plist) > eff_cap:
+                out_edges = sorted(weighted_plist, key=lambda kv: (-kv[1], -kv[0]))[:eff_cap]
             else:
                 out_edges = weighted_plist
             e2p[e] = out_edges
@@ -1347,6 +1380,7 @@ class _UnifiedVerifiedSnapshot:
             cfg.asst_head_cap,
             cfg.asst_tail_cap,
             cfg.out_edge_cap,
+            cfg.max_v4_ev_degree,
             cfg.degree_gamma,
             "v4_virtual_edge" not in cfg.drop_tracks,
         )
@@ -1392,6 +1426,7 @@ class _UnifiedVerifiedSnapshot:
             now_ns=snapshot_now_ns,
             v4_event_index=v4_event_index,
             out_edge_cap=cfg.out_edge_cap,
+            max_v4_ev_degree=cfg.max_v4_ev_degree,
             degree_gamma=cfg.degree_gamma,
             asst_head_cap=cfg.asst_head_cap,
             asst_tail_cap=cfg.asst_tail_cap,
@@ -1650,6 +1685,7 @@ class UnifiedRecallIndex:
             cfg.asst_head_cap,
             cfg.asst_tail_cap,
             cfg.out_edge_cap,
+            cfg.max_v4_ev_degree,
             cfg.degree_gamma,
             "v4_virtual_edge" not in cfg.drop_tracks,
         )

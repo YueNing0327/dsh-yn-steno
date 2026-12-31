@@ -188,6 +188,7 @@ def score_evidence_with_r4(
         get_default_d2_h2_scorer,
         get_default_r4_scorer,
         get_default_single_pool_prior_scorer,
+        get_single_pool_ref_k,
         is_downstream_v2_enabled,
         is_prior_available,
         is_r5_d2_enabled,
@@ -229,7 +230,8 @@ def score_evidence_with_r4(
         if not is_prior_available():
             raise RuntimeError("STENO_354_SINGLE_POOL_PRIOR=1 requested but torch or prior.pt is unavailable")
         pool_mode = "unified5" if is_unified_index_enabled(env) else "rc2"
-        sp_scorer = get_default_single_pool_prior_scorer()
+        eff_ref_k = get_single_pool_ref_k(env)
+        sp_scorer = get_default_single_pool_prior_scorer(ref_stat_k=eff_ref_k)
         last_id = (
             latest_authorized_evidence_id(eff_evidence_map)
             if is_downstream_v2_enabled(env)
@@ -243,6 +245,7 @@ def score_evidence_with_r4(
             now=now,
             pool_mode=pool_mode,
             cutoff_turn=cutoff_turn,
+            ref_stat_k=eff_ref_k,
             top_k=top_k,
             correction_protect=True,
             trace=sp_trace,
@@ -260,6 +263,7 @@ def score_evidence_with_r4(
             "pool_hash": sp_trace.get("pool_hash"),
             "ref_stat_k": sp_trace.get("ref_stat_k"),
             "pool_mode": sp_trace.get("pool_mode"),
+            "arm": sp_trace.get("arm"),
         }
 
     if is_r5_d2_enabled(env) and _can_use_r5_d2(eff_evidence_map, q_vec):

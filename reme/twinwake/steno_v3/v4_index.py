@@ -466,17 +466,19 @@ def build_v4_event_index(
         linked_rids: list[str] = [rec.record_id]
         sess = rec.session_id or ""
 
-        # Resolve ot turns newest-first (ot[-1] is the final confirmed turn)
+        # Resolve ot turns newest-first (ot[-1] is the final confirmed turn).
+        # Strict L0 causality: when a note carries an explicit `session_id`, NEVER fall back
+        # to guessing across another session by global turn number; require a unique visible
+        # `(session_id, orig_turn)` match within `cutoff_turn`.
         for t in reversed(ot):
             if cutoff is not None and t > cutoff:
                 continue
-            cand = _pick_best_dialogue(dialogue_by_sess_turn.get((sess, t), ()))
-            if cand is None and not sess:
-                cand = _pick_best_dialogue(dialogue_by_turn.get(t, ()))
-            elif cand is None:
+            if sess:
+                sess_cands = dialogue_by_sess_turn.get((sess, t), ())
+                cand = sess_cands[0] if len(sess_cands) == 1 else None
+            else:
                 by_t = dialogue_by_turn.get(t, ())
-                if len(by_t) == 1:
-                    cand = by_t[0]
+                cand = by_t[0] if len(by_t) == 1 else None
             if cand is not None:
                 if cand.record_id not in user_rids:
                     user_rids.append(cand.record_id)
@@ -773,6 +775,79 @@ def build_request_context_snapshot(
         v4_event_index=idx,
         due_reserved_items=dict(due_reserved_items or {}),
     )
+
+
+def arbitrate_due_reserved_clues(
+    clues_a: Mapping[str, str],
+    clues_b: Mapping[str, str],
+    *,
+    view: AuthorizedView | None = None,
+    v4_idx: V4EventIndex | None = None,
+    exclude_ids: frozenset[str] = frozenset(),
+    limit: int = MAX_COMBINED_DUE_HITS,
+) -> dict[str, str]:
+    """Order-independent unified T4B due arbiter: `f(A, B) == f(B, A)` with zero cascaded peak.
+
+    Deduplicates native and v4 due candidates on the same frozen snapshot by canonical event key,
+    drops any retracted/excluded IDs, prefers real dialogue turns over unsigned notes, and caps
+    at `<= limit` deterministically regardless of input ordering.
+    """
+    from .clockwork_gate import event_key
+
+    blocked = set(exclude_ids)
+    if v4_idx is not None and v4_idx.retracted_ids:
+        blocked.update(v4_idx.retracted_ids)
+
+    rec_by_id: dict[str, AuthorizedRecord] = (
+        {r.record_id: r for r in view.records} if view is not None else {}
+    )
+    dlg_ids = set(v4_idx.dialogue_records_by_id.keys()) if v4_idx is not None else set()
+
+    # Merge (rid -> best deterministic clue) symmetrically: f(A, B) == f(B, A)
+    merged: dict[str, str] = {}
+    for src in (clues_a, clues_b):
+        for rid, clue in src.items():
+            if not rid or rid in blocked:
+                continue
+            prev = merged.get(rid)
+            if prev is None:
+                merged[rid] = clue or ""
+            else:
+                # Symmetric deterministic choice: prefer non-empty, longer, lexicographically smaller clue
+                cand_c = clue or ""
+                if (bool(cand_c), len(cand_c), prev) > (bool(prev), len(prev), cand_c):
+                    merged[rid] = cand_c
+
+    if not merged or limit <= 0:
+        return {}
+
+    def _sort_key(item: tuple[str, str]) -> tuple[int, int, int, str]:
+        rid, clue = item
+        rec = rec_by_id.get(rid)
+        is_dlg = 1 if (
+            rid in dlg_ids
+            or (rec is not None and _is_real_dialogue_record(rec))
+        ) else 0
+        is_today = 1 if "今日事项" in clue else 0
+        turn_v = rec.turn if (rec is not None and rec.turn is not None) else -1
+        return (-is_today, -is_dlg, -turn_v, rid)
+
+    ordered = sorted(merged.items(), key=_sort_key)
+    selected: dict[str, str] = {}
+    seen_ev_keys: set[str] = set()
+    for rid, clue in ordered:
+        if len(selected) >= limit:
+            break
+        ev_k = (
+            f"ev:{v4_idx.rid_primary_ev[rid]}"
+            if (v4_idx is not None and rid in v4_idx.rid_primary_ev)
+            else (f"ck:{event_key(clue)}" if clue else f"rid:{rid}")
+        )
+        if ev_k in seen_ev_keys:
+            continue
+        seen_ev_keys.add(ev_k)
+        selected[rid] = clue
+    return selected
 
 
 # ---------------------------------------------------------------------------

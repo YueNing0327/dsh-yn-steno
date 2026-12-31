@@ -42,7 +42,7 @@ from .r5_d2.features import (
     protect_latest_authorized_in_handoff,
 )
 from .r5_d2.weights import is_prior_available, is_r5_d2_available
-from .r5_d2.scorer import ENV_SINGLE_POOL_PRIOR, is_single_pool_prior_enabled
+from .r5_d2.scorer import ENV_SINGLE_POOL_PRIOR, ENV_SINGLE_POOL_REF_K, get_single_pool_ref_k, is_single_pool_prior_enabled
 from reme.twinwake.nextgen_v12.unified_recall import is_unified_index_enabled
 
 _LOG = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ def get_default_d2_h2_scorer(weights_dir: str | Path | None = None):
     return _get_d2(weights_dir)
 
 
-def get_default_single_pool_prior_scorer(weights_dir: str | Path | None = None, *, ref_stat_k: int = 120):
+def get_default_single_pool_prior_scorer(weights_dir: str | Path | None = None, *, ref_stat_k: int | None = None):
     """Return a process-wide cached pure-PyTorch `SinglePoolPriorScorer` (lazy torch import)."""
     from .r5_d2.scorer import get_default_single_pool_prior_scorer as _get_sp
 
