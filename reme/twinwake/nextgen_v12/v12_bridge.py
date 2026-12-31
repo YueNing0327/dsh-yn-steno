@@ -772,6 +772,44 @@ def _resolve_adagres_alpha(env: Mapping[str, str] | None = None) -> float:
         return 0.20
 
 
+_AGG_INTENT_QUERY_RE = re.compile(
+    r"(?:所有|全部|一共|总共|合计|总计|几次|多少次|多少|哪些|分别|汇总|总结|列出|清单|盘点|"
+    r"每次|历次|各次|都有哪些|都做过|都买过|都去过|统计|"
+    r"\b(?:how\s+many|all\s+the|every\s+time|list\s+all|total|sum\s+up|count|each\s+time|aggregate|summarize\s+all)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_aggregate_query_intent(query: str | None) -> bool:
+    return bool(query and _AGG_INTENT_QUERY_RE.search(query))
+
+
+def _is_upstream_cross_day_enabled(query: str | None = None) -> bool:
+    raw_up = os.getenv("STENO_354_ADAGRES_CROSS_DAY_UPSTREAM")
+    if raw_up is not None and raw_up.strip():
+        on = raw_up.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        on = os.getenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0").strip().lower() in {"1", "true", "yes", "on"}
+    if not on:
+        return False
+    agg_only = os.getenv("STENO_354_ADAGRES_AGG_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}
+    if agg_only:
+        return _is_aggregate_query_intent(query)
+    return True
+
+
+def _is_cand_correction_pair(ca: Mapping[str, Any], cb: Mapping[str, Any]) -> bool:
+    sa = ca.get("supersedes_ids") or ()
+    sb = cb.get("supersedes_ids") or ()
+    if not sa and not sb:
+        return False
+    id_a = {str(x) for x in (ca.get("id"), ca.get("root_id"), ca.get("tid"), f"t{ca.get('tid')}") if x is not None}
+    id_b = {str(x) for x in (cb.get("id"), cb.get("root_id"), cb.get("tid"), f"t{cb.get('tid')}") if x is not None}
+    if any(str(x) in id_b for x in sa) or any(str(x) in id_a for x in sb):
+        return True
+    return False
+
+
 def _apply_adagres_dedup(
     candidates: Sequence[Mapping[str, Any]] | None,
     scores: Sequence[float] | None,
@@ -779,6 +817,8 @@ def _apply_adagres_dedup(
     *,
     top_k: int,
     alpha: float,
+    correction_protect: bool = False,
+    query: str = "",
 ) -> list[int] | None:
     """Apply closed-form AdaGReS semantic redundancy penalty over V12 candidates (pure CPU, O(KN))."""
     if alpha <= 0.0 or top_k <= 1 or candidates is None or scores is None:
@@ -825,6 +865,38 @@ def _apply_adagres_dedup(
         if beta <= 1e-9:
             return tids[:top_k]
 
+        cross_day_on = _is_upstream_cross_day_enabled(query)
+        cross_day_scale = 0.35
+        ord_cands = [candidates[int(i)] for i in order] if (cross_day_on or correction_protect) else []
+        if cross_day_on:
+            raw_sc = os.getenv("STENO_354_ADAGRES_CROSS_DAY_SCALE")
+            if raw_sc is not None and raw_sc.strip():
+                try:
+                    sc_v = float(raw_sc.strip())
+                    if math.isfinite(sc_v):
+                        cross_day_scale = max(0.0, min(1.0, sc_v))
+                except ValueError:
+                    pass
+            sess_list = [str(c.get("session") or c.get("session_id") or "").strip() for c in ord_cands]
+            day_list: list[str] = []
+            for c in ord_cands:
+                raw_d = str(c.get("date") or c.get("timestamp") or c.get("time") or "").strip()[:10]
+                if len(raw_d) == 10 and raw_d[4] == "-" and raw_d[7] == "-":
+                    try:
+                        date.fromisoformat(raw_d)
+                        day_list.append(raw_d)
+                    except ValueError:
+                        day_list.append("")
+                else:
+                    day_list.append("")
+            text_list = [str(c.get("user") or c.get("text") or "").strip() for c in ord_cands]
+            compact_list = ["".join(t.casefold().split()) for t in text_list]
+            tok_list = [
+                set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", t.casefold()))
+                for t in text_list
+            ]
+
+        has_any_supersedes = bool(correction_protect and any(c.get("supersedes_ids") for c in ord_cands))
         limit = min(int(top_k), n)
         used = np.zeros(n, dtype=bool)
         max_sim = np.zeros(n, dtype=np.float32)
@@ -838,7 +910,37 @@ def _apply_adagres_dedup(
                 best = int(np.argmax(vals))
             chosen.append(tids[best])
             used[best] = True
-            np.maximum(max_sim, sim_mat[:, best], out=max_sim)
+            if (not cross_day_on or cross_day_scale >= 1.0) and not has_any_supersedes:
+                np.maximum(max_sim, sim_mat[:, best], out=max_sim)
+            else:
+                col = sim_mat[:, best].copy()
+                if has_any_supersedes:
+                    cb_obj = ord_cands[best]
+                    for ci in range(n):
+                        if not used[ci] and _is_cand_correction_pair(ord_cands[ci], cb_obj):
+                            col[ci] = np.float32(0.0)
+                if cross_day_on and cross_day_scale < 1.0:
+                    sb = sess_list[best]
+                    db = day_list[best]
+                    cb = compact_list[best]
+                    tb = tok_list[best]
+                    if sb and db:
+                        for ci in range(n):
+                            if used[ci] or col[ci] <= 0.0:
+                                continue
+                            sc = sess_list[ci]
+                            dc = day_list[ci]
+                            if sc and dc and sc != sb and dc != db:
+                                s_val = float(col[ci])
+                                near_dup = s_val >= 0.985 or (bool(cb) and compact_list[ci] == cb)
+                                if not near_dup and tb and tok_list[ci]:
+                                    inter = len(tb & tok_list[ci])
+                                    union = len(tb | tok_list[ci])
+                                    if union > 0 and (inter / union) >= 0.80:
+                                        near_dup = True
+                                if not near_dup:
+                                    col[ci] = np.float32(s_val * cross_day_scale)
+                np.maximum(max_sim, col, out=max_sim)
         return chosen
     except Exception:
         return None
@@ -956,6 +1058,7 @@ def run_v12_retrieval_bridge(
                 getattr(snapshot.mp_index, "_raw_turn_vecs", None),
                 top_k=retrieve_top_k,
                 alpha=adagres_alpha,
+                query=query,
             )
             if deduped_tids:
                 raw_top_tids = deduped_tids

@@ -13,8 +13,10 @@ from __future__ import annotations
 
 from .diagnostic_events import Stage, observed
 
+from datetime import date
 import math
 import os
+import re
 from typing import Callable, Mapping, Sequence
 
 try:
@@ -34,7 +36,19 @@ from .l1_channels import bilingual_tokens, cosine_sim
 _ENV_ISOLATE_UNRANKED_NOTES = "STENO_351_L2_ISOLATE_UNRANKED_NOTES"
 _ENV_TAIL_MODE = "STENO_351_L2_TAIL_MODE"
 _ENV_TAIL_MMR_LAMBDA = "STENO_351_TAIL_MMR_LAMBDA"
+ENV_ADAGRES_CROSS_DAY_EXEMPT = "STENO_354_ADAGRES_CROSS_DAY_EXEMPT"
+ENV_ADAGRES_CROSS_DAY_L2 = "STENO_354_ADAGRES_CROSS_DAY_L2"
+ENV_ADAGRES_CROSS_DAY_SCALE = "STENO_354_ADAGRES_CROSS_DAY_SCALE"
+ENV_ADAGRES_AGG_ONLY = "STENO_354_ADAGRES_AGG_ONLY"
+DEFAULT_ADAGRES_CROSS_DAY_SCALE = 0.35
 _HEAD_CLIFF_GAP = 50.0
+_ISO_DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_AGG_INTENT_QUERY_RE = re.compile(
+    r"(?:所有|全部|一共|总共|合计|总计|几次|多少次|多少|哪些|分别|汇总|总结|列出|清单|盘点|"
+    r"每次|历次|各次|都有哪些|都做过|都买过|都去过|统计|"
+    r"\b(?:how\s+many|all\s+the|every\s+time|list\s+all|total|sum\s+up|count|each\s+time|aggregate|summarize\s+all)\b)",
+    re.IGNORECASE,
+)
 
 
 def _is_env_truthy(name: str, default: str = "0") -> bool:
@@ -57,6 +71,83 @@ def _parse_clamped_float_env(name: str, default: float, lo: float = 0.0, hi: flo
     if not math.isfinite(val):
         return default
     return max(lo, min(hi, val))
+
+
+def is_aggregate_query_intent(query: str | None) -> bool:
+    return bool(query and _AGG_INTENT_QUERY_RE.search(query))
+
+
+def adagres_cross_day_exempt_enabled(query: str | None = None) -> bool:
+    raw_l2 = os.getenv(ENV_ADAGRES_CROSS_DAY_L2)
+    if raw_l2 is not None and raw_l2.strip():
+        on = raw_l2.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        on = _is_env_truthy(ENV_ADAGRES_CROSS_DAY_EXEMPT, "0")
+    if not on:
+        return False
+    if _is_env_truthy(ENV_ADAGRES_AGG_ONLY, "0"):
+        return is_aggregate_query_intent(query)
+    return True
+
+
+def get_adagres_cross_day_scale() -> float:
+    return _parse_clamped_float_env(
+        ENV_ADAGRES_CROSS_DAY_SCALE,
+        DEFAULT_ADAGRES_CROSS_DAY_SCALE,
+        0.0,
+        1.0,
+    )
+
+
+def _extract_iso_day(ts: str | None) -> str | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    m = _ISO_DAY_PREFIX_RE.match(ts.strip())
+    if not m:
+        return None
+    day_str = m.group(1)
+    try:
+        date.fromisoformat(day_str)
+    except ValueError:
+        return None
+    return day_str
+
+
+def _is_cross_session_cross_day(
+    sess_a: str | None,
+    day_a: str | None,
+    sess_b: str | None,
+    day_b: str | None,
+) -> bool:
+    return bool(
+        sess_a
+        and sess_b
+        and sess_a != sess_b
+        and day_a
+        and day_b
+        and day_a != day_b
+    )
+
+
+def _is_near_literal_copy(
+    text_a: str,
+    text_b: str,
+    tok_a: set[str],
+    tok_b: set[str],
+    sim: float,
+) -> bool:
+    if sim >= 0.985:
+        return True
+    ca = "".join((text_a or "").casefold().split())
+    cb = "".join((text_b or "").casefold().split())
+    if ca and cb and ca == cb:
+        return True
+    if tok_a and tok_b:
+        inter = len(tok_a & tok_b)
+        union = len(tok_a | tok_b)
+        if union > 0 and (inter / union) >= 0.80:
+            return True
+    return False
 
 
 def _is_unsigned_note(item: EvidenceItem) -> bool:
@@ -150,10 +241,23 @@ def _tail_smooth_relevance(
     return out
 
 
-def _build_sim_engine(items: Sequence[EvidenceItem]):
+def _build_sim_engine(
+    items: Sequence[EvidenceItem],
+    *,
+    cross_day_exempt: bool | None = None,
+    cross_day_scale: float | None = None,
+):
     """Precompute unit float32 embedding matrix + cached token sets for O(K*N) similarity updates."""
     n = len(items)
     has_emb = [_has_embedding(it.embedding) for it in items]
+    eff_cross_day = adagres_cross_day_exempt_enabled() if cross_day_exempt is None else bool(cross_day_exempt)
+    eff_cross_scale = (
+        get_adagres_cross_day_scale()
+        if cross_day_scale is None
+        else max(0.0, min(1.0, float(cross_day_scale)))
+    )
+    sess_arr = [(it.session_id or "").strip() for it in items] if eff_cross_day else None
+    day_arr = [_extract_iso_day(it.timestamp) for it in items] if eff_cross_day else None
     unit_vecs = None
     if _np is not None:
         dims = {len(it.embedding) for it, ok in zip(items, has_emb) if ok and it.embedding is not None}
@@ -191,6 +295,21 @@ def _build_sim_engine(items: Sequence[EvidenceItem]):
         union = len(ta | tb)
         return inter / union if union > 0 else 0.0
 
+    def _maybe_scale_cross_day(ci: int, anchor_idx: int, sim: float) -> float:
+        if not eff_cross_day or eff_cross_scale >= 1.0 or sim <= 0.0:
+            return sim
+        assert sess_arr is not None and day_arr is not None
+        if _is_cross_session_cross_day(sess_arr[ci], day_arr[ci], sess_arr[anchor_idx], day_arr[anchor_idx]):
+            if not _is_near_literal_copy(
+                items[ci].user_text or items[ci].text,
+                items[anchor_idx].user_text or items[anchor_idx].text,
+                _get_tok(ci),
+                _get_tok(anchor_idx),
+                sim,
+            ):
+                return sim * eff_cross_scale
+        return sim
+
     def update_max_sim(
         anchor_idx: int,
         target_idxs: Sequence[int],
@@ -215,6 +334,7 @@ def _build_sim_engine(items: Sequence[EvidenceItem]):
                         sim = 0.0
                 else:
                     sim = _pair_sim(ci, anchor_idx)
+                sim = _maybe_scale_cross_day(ci, anchor_idx, sim)
                 if sim > running_max_sim[ci]:
                     running_max_sim[ci] = sim
         else:
@@ -222,6 +342,7 @@ def _build_sim_engine(items: Sequence[EvidenceItem]):
                 if correction_exempt and _is_correction_pair(items[ci], anchor_item):
                     continue
                 sim = _pair_sim(ci, anchor_idx)
+                sim = _maybe_scale_cross_day(ci, anchor_idx, sim)
                 if sim > running_max_sim[ci]:
                     running_max_sim[ci] = sim
 
@@ -236,6 +357,7 @@ def _hc_mmr_select(
     top_k: int,
     correction_exempt: bool,
     lam: float,
+    query: str = "",
 ) -> tuple[list[EvidenceItem], dict[str, str]]:
     """Head-Conditioned Scale-Invariant Tail MMR.
 
@@ -257,7 +379,10 @@ def _hc_mmr_select(
     tail_rel_list = _tail_smooth_relevance(tail_raw, anchor_mask=tail_anchor_mask)
     rel_by_idx = {idx: r for idx, r in zip(tail_idxs, tail_rel_list)}
 
-    _, update_max_sim = _build_sim_engine(ordered)
+    _, update_max_sim = _build_sim_engine(
+        ordered,
+        cross_day_exempt=adagres_cross_day_exempt_enabled(query),
+    )
     running_max_sim = [0.0] * n
     for h_idx in range(head_n):
         update_max_sim(h_idx, tail_idxs, running_max_sim, correction_exempt)
@@ -364,6 +489,7 @@ def _adagres_select(
     top_k: int,
     alpha: float,
     correction_exempt: bool,
+    query: str = "",
 ) -> tuple[list[EvidenceItem], dict[str, str]]:
     """AdaGReS diversity selection with correction-chain exemption (fixes RouteB E3 double-kill)."""
     if not candidates or top_k <= 0:
@@ -446,6 +572,26 @@ def _adagres_select(
     running_max_sim: list[float] = [0.0] * n_cand
     limit = min(top_k, n_cand)
 
+    cross_day_on = adagres_cross_day_exempt_enabled(query)
+    cross_day_scale = get_adagres_cross_day_scale() if cross_day_on else 1.0
+    sess_arr = [(it.session_id or "").strip() for it in ordered] if cross_day_on else None
+    day_arr = [_extract_iso_day(it.timestamp) for it in ordered] if cross_day_on else None
+
+    def _maybe_scale_cross_day(ci: int, last_idx: int, sim: float) -> float:
+        if not cross_day_on or cross_day_scale >= 1.0 or sim <= 0.0:
+            return sim
+        assert sess_arr is not None and day_arr is not None
+        if _is_cross_session_cross_day(sess_arr[ci], day_arr[ci], sess_arr[last_idx], day_arr[last_idx]):
+            if not _is_near_literal_copy(
+                ordered[ci].user_text or ordered[ci].text,
+                ordered[last_idx].user_text or ordered[last_idx].text,
+                _get_tok_set(ci),
+                _get_tok_set(last_idx),
+                sim,
+            ):
+                return sim * cross_day_scale
+        return sim
+
     def _update_max_sim(last_idx: int) -> None:
         last_item = ordered[last_idx]
         if unit_vecs is not None and unit_vecs[1][last_idx]:
@@ -466,6 +612,7 @@ def _adagres_select(
                         sim = 0.0
                 else:
                     sim = _pair_sim(ci, last_idx)
+                sim = _maybe_scale_cross_day(ci, last_idx, sim)
                 if sim > running_max_sim[ci]:
                     running_max_sim[ci] = sim
         else:
@@ -473,6 +620,7 @@ def _adagres_select(
                 if correction_exempt and _is_correction_pair(ordered[ci], last_item):
                     continue
                 sim = _pair_sim(ci, last_idx)
+                sim = _maybe_scale_cross_day(ci, last_idx, sim)
                 if sim > running_max_sim[ci]:
                     running_max_sim[ci] = sim
 
@@ -605,6 +753,7 @@ def adjudicate(
             top_k=eff_top_k,
             alpha=profile.dedup_alpha,
             correction_exempt=profile.enable_correction_exempt_dedup,
+            query=str(getattr(view, "query", "") or ""),
         )
         rem = eff_top_k - len(head_sel)
         if rem > 0 and tail_cands:
@@ -614,6 +763,7 @@ def adjudicate(
                 top_k=rem,
                 alpha=profile.dedup_alpha,
                 correction_exempt=profile.enable_correction_exempt_dedup,
+                query=str(getattr(view, "query", "") or ""),
             )
         else:
             tail_sel = []
@@ -643,6 +793,7 @@ def adjudicate(
                     top_k=eff_top_k,
                     correction_exempt=profile.enable_correction_exempt_dedup,
                     lam=tail_lambda,
+                    query=str(getattr(view, "query", "") or ""),
                 )
                 used_hc_tail = True
                 active_tail_mode = tail_mode
@@ -660,6 +811,7 @@ def adjudicate(
                 top_k=eff_top_k,
                 alpha=profile.dedup_alpha,
                 correction_exempt=profile.enable_correction_exempt_dedup,
+                query=str(getattr(view, "query", "") or ""),
             )
 
     # Observe the complete HC-MMR order before separating the saturated suffix.

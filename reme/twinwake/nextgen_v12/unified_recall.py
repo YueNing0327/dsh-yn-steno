@@ -22,7 +22,7 @@ Implements RFC v2 §2:
         4B (`due_day`) runs through L0->L2/L3 bypass reserved slots outside the 240 pool.
       * T5 `session_ctx`: Single canonical `SessionAuxData` shared with `SessionBroadTrackClean`
         (zero duplicate centroid computation); sub-tracks (`recency_tail K=2`, `ctx_episode`,
-        purified `episode_spine`, high-entropy `>=0.92` or explicit-summary `session_broad <= 8`)
+        purified `episode_spine`, high-entropy `>=0.97` or explicit-summary `session_broad <= 6`)
         individually accounted, casting at most 1 consensus vote for the entire T5 family.
   - Exact quota closure: `sum(track_counts.values()) == len(candidates) == min(target_pool, n_vis)`,
     100% unused auxiliary seats returned to Core-2 (`T1+T2`), plus `drop_tracks` ablation
@@ -251,11 +251,11 @@ def get_unified_t5_quota_240(env: Mapping[str, str] | None = None) -> int:
     src = _resolve_steno_35_env(env)
     raw = src.get(ENV_T5_QUOTA_240)
     if raw is None or not str(raw).strip():
-        return 50
+        return 32
     try:
         return max(0, min(80, int(str(raw).strip())))
     except ValueError:
-        return 50
+        return 32
 
 
 @dataclass(frozen=True)
@@ -270,8 +270,8 @@ class UnifiedRecallConfig:
     rsa_top_k: int = 80
     rsa_tau: float = 0.08
     rsa_iters: int = 2
-    broad_entropy_threshold: float = 0.92
-    broad_max_seats: int = 8
+    broad_entropy_threshold: float = 0.97
+    broad_max_seats: int = 6
     ordering_cue_max_seats: int = 10
     seed_top_k: int = 10
     ppr_steps: int = 2
@@ -322,10 +322,10 @@ def compute_unified_quotas(
     has_broad_eligible: bool,
     drop_tracks: frozenset[str] = frozenset(),
     explicit_temp_quota_240: int = 64,
-    t5_quota_240: int = 50,
+    t5_quota_240: int = 32,
     recency_k: int = 2,
     ordering_cue_max_seats: int = 10,
-    broad_max_seats: int = 8,
+    broad_max_seats: int = 6,
 ) -> dict[str, int]:
     """Compute exact closed-form 5-track quotas strictly summing to `max_pool`.
 
@@ -1998,7 +1998,7 @@ class UnifiedRecallIndex:
         is_ordering_q = has_ordering_cue(q_str)
         has_broad_cue = has_broad_summary_cue(q_str) and not _has_explicit_negated_cue(q_str, BROAD_SUMMARY_RE)
 
-        # Compute Stage-1 Top-30 normalized session entropy (strictly for >=0.92 broad trigger & soft cap)
+        # Compute Stage-1 Top-30 normalized session entropy (strictly for >=0.97 broad trigger & soft cap)
         top30 = stage1_order[:30]
         n_active_sess = len(aux.sess_turns)
         if top30 and n_active_sess > 1:
@@ -2277,7 +2277,7 @@ class UnifiedRecallIndex:
                 )
             ep_spine_indep_hits = ep_ih | sp_ih
 
-        # T5-Sub4: High-entropy (>=0.92) or explicit-summary session_broad (<=8 seats, single SessionAuxData)
+        # T5-Sub4: High-entropy (>=0.97) or explicit-summary session_broad (<=6 seats, single SessionAuxData)
         sess_score_map: dict[int, float] = {}
         sess_triggered = False
         sess_indep_hits: set[int] = set()

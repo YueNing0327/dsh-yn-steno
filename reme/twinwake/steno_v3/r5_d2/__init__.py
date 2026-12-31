@@ -24,6 +24,15 @@ from .scorer import (
     reset_d2_h2_scorer_cache,
     reset_single_pool_prior_scorer_cache,
 )
+from .sem_rsa import (
+    ENV_SEM_RSA_COS_FLOOR_Q,
+    ENV_SEM_RSA_PROTECT_HEAD,
+    ENV_SEM_RSA_RERANK,
+    ENV_SEM_RSA_TOP_N,
+    ENV_SEM_RSA_WEIGHT,
+    apply_sem_rsa_rerank,
+    sem_rsa_rerank_enabled,
+)
 from .weights import (
     D2_H2_SHA256,
     DEFAULT_WEIGHTS_DIR,

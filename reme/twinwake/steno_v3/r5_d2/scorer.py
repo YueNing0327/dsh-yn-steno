@@ -81,6 +81,7 @@ from .models import (
     sides,
     top_cut,
 )
+from .sem_rsa import apply_sem_rsa_rerank, sem_rsa_rerank_enabled
 from .weights import (
     DELTA_SHA256,
     FULL_SHA256,
@@ -102,15 +103,15 @@ def is_single_pool_prior_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def get_single_pool_ref_k(env: Mapping[str, str] | None = None) -> int:
-    """Resolve `STENO_354_SINGLE_POOL_REF_K` (default 120 = Arm B1; 0 = Arm B0 full-pool stats)."""
+    """Resolve `STENO_354_SINGLE_POOL_REF_K` (default 0 = Arm B0 full-pool stats; 120 = Arm B1 slice)."""
     src = _resolve_steno_35_env(env)
     raw = src.get(ENV_SINGLE_POOL_REF_K)
     if raw is None or not str(raw).strip():
-        return 120
+        return 0
     try:
         return max(0, min(240, int(str(raw).strip())))
     except ValueError:
-        return 120
+        return 0
 
 _BASELINE_341_OVERRIDE: dict[str, str] = {
     ENV_GA_ENABLED: "0",
@@ -399,7 +400,20 @@ class D2H2Scorer:
             raw_t = base_anchor + self.amp * self.head(feats_205).squeeze(-1).tanh() * valid
             raw = raw_t[0].numpy().astype(np.float64)
             require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid score")
-            scores = top_cut(current, raw, top_k)
+
+            sem_rsa_meta: dict[str, Any] | None = None
+            if sem_rsa_rerank_enabled():
+                raw, sem_rsa_meta = apply_sem_rsa_rerank(
+                    raw,
+                    current.ids,
+                    current.candidates,
+                    current.vectors,
+                    q_vec,
+                    evidence_map,
+                )
+                require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
+
+            scores = top_cut(current, raw, top_k, query=query)
             require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), 120), "scope")
 
             if preserve_last_id is not None:
@@ -431,6 +445,8 @@ class D2H2Scorer:
                     mv_finite=[0] * 5,
                     inference_ms=(perf_counter() - t0) * 1000.0,
                 )
+                if sem_rsa_meta is not None:
+                    trace["sem_rsa"] = sem_rsa_meta
             trace_scores(current.ids, scores)
             return scores
 
@@ -748,7 +764,19 @@ class SinglePoolPriorScorer:
                 raw = b_prior_t[0].numpy().astype(np.float64)
                 require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid prior score")
 
-                scores = top_cut(pool_obj, raw, top_k)
+                sem_rsa_meta: dict[str, Any] | None = None
+                if sem_rsa_rerank_enabled():
+                    raw, sem_rsa_meta = apply_sem_rsa_rerank(
+                        raw,
+                        pool_obj.ids,
+                        pool_obj.candidates,
+                        pool_obj.vectors,
+                        q_vec,
+                        evidence_map,
+                    )
+                    require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
+
+                scores = top_cut(pool_obj, raw, top_k, query=query)
                 require(set(scores) <= set(pool_obj.ids) and len(scores) == min(len(pool_obj.ids), 120), "scope")
 
                 if preserve_last_id is not None:
@@ -781,6 +809,8 @@ class SinglePoolPriorScorer:
                         rank_sha=hash_items((pool_hash, raw.tolist())),
                         inference_ms=(perf_counter() - t0) * 1000.0,
                     )
+                    if sem_rsa_meta is not None:
+                        trace["sem_rsa"] = sem_rsa_meta
                 trace_scores(pool_obj.ids, scores)
                 return scores
         except Exception as exc:

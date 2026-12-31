@@ -94,7 +94,17 @@ from reme.twinwake.steno_v3.r5_d2 import (
     is_single_pool_prior_enabled,
     reset_single_pool_prior_scorer_cache,
 )
+from reme.twinwake.nextgen_v12.unified_recall import get_unified_t5_quota_240
 from reme.twinwake.steno_v3.r5_d2.models import background_scores
+from reme.twinwake.steno_v3.r5_d2.sem_rsa import (
+    ENV_SEM_RSA_COS_FLOOR_Q,
+    ENV_SEM_RSA_PROTECT_HEAD,
+    ENV_SEM_RSA_RERANK,
+    ENV_SEM_RSA_TOP_N,
+    ENV_SEM_RSA_WEIGHT,
+    apply_sem_rsa_rerank,
+    sem_rsa_rerank_enabled,
+)
 from reme.twinwake.steno_v3.v4_index import (
     ENV_V4_DUE_INDEX,
     ENV_V4_EVENT_BRIDGE,
@@ -121,6 +131,16 @@ ALL_354_ENV_KEYS = (
     ENV_V4_EVENT_BRIDGE,
     "STENO_353_STAGE1_BUGFIX",
     "STENO_351_CLOCK_GATE",
+    ENV_SEM_RSA_RERANK,
+    ENV_SEM_RSA_PROTECT_HEAD,
+    ENV_SEM_RSA_WEIGHT,
+    ENV_SEM_RSA_TOP_N,
+    ENV_SEM_RSA_COS_FLOOR_Q,
+    "STENO_354_ADAGRES_CROSS_DAY_EXEMPT",
+    "STENO_354_ADAGRES_CROSS_DAY_UPSTREAM",
+    "STENO_354_ADAGRES_CROSS_DAY_L2",
+    "STENO_354_ADAGRES_CROSS_DAY_SCALE",
+    "STENO_354_ADAGRES_AGG_ONLY",
 )
 
 
@@ -871,14 +891,14 @@ def test_t5_high_entropy_broad_and_same_family_consensus_cap():
     turns, vecs, q_vec, now_str = _make_synthetic_corpus(150, dim=32, n_sessions=15)
     u_idx = UnifiedRecallIndex(turns, vecs)
 
-    # Explicit summary query triggers session_broad <= 8
+    # Explicit summary query triggers session_broad <= 6
     res_broad = u_idx.retrieve(
         "Please summarize our conversations over time",
         q_vec,
         now_str,
         cfg=UnifiedRecallConfig.for_pool(180),
     )
-    assert res_broad.track_counts["session_broad"] <= 8
+    assert res_broad.track_counts["session_broad"] <= 6
     assert res_broad.session_broad_triggered is True
     for c in res_broad.candidates:
         assert c.features["channel_consensus"] <= 5.0
@@ -1084,9 +1104,10 @@ def test_single_pool_prior_arm_b_and_arm_c_and_trace(monkeypatch: pytest.MonkeyP
     assert len(trace_c["pool_hash"]) == 64
     assert trace_c["feature_schema_hash"] != trace_b["feature_schema_hash"]
 
-    # Via score_evidence_with_r4 env integration (Arm C)
+    # Via score_evidence_with_r4 env integration (Arm C with explicit ref_stat_k=120 matching trace_c)
     monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
     monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    monkeypatch.setenv(ENV_SINGLE_POOL_REF_K, "120")
     scores_env, meta_env = score_evidence_with_r4(
         evidence_map=ev_map,
         query="Atlas budget plan Q2",
@@ -1532,4 +1553,179 @@ def test_patch4_single_pool_prior_arm_b0_vs_b1(monkeypatch: pytest.MonkeyPatch):
     assert meta_b1["ref_stat_k"] == 120
     assert meta_b1["fallback_reason"] is None
     assert meta_b0["feature_schema_hash"] != meta_b1["feature_schema_hash"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Track 2 Convergence: Tightened T5/session_broad, Default B0, f011_xday_rsa
+# ---------------------------------------------------------------------------
+
+
+def test_track2_tightened_session_broad_and_t5_quota_240():
+    # Default config tightened: broad_entropy_threshold=0.97, broad_max_seats=6, t5_quota_240=32
+    cfg = UnifiedRecallConfig.for_pool(240)
+    assert abs(cfg.broad_entropy_threshold - 0.97) < 1e-9
+    assert cfg.broad_max_seats == 6
+    assert get_unified_t5_quota_240() == 32
+    assert get_single_pool_ref_k() == 0  # Default aligned to B0 native full-pool stats
+
+    # At @240 without explicit time, T5=32 frees 18 seats back to Core-2 (240 - 26 - 32 = 182)
+    q240 = compute_unified_quotas(
+        240,
+        240,
+        has_explicit_q_time=False,
+        has_ordering_cue=False,
+        has_broad_eligible=True,
+    )
+    assert q240["t5"] == 32
+    assert q240["t3"] == 26
+    assert q240["t4a"] == 0
+    assert q240["core_base_cap"] == 182
+    assert q240["session_broad"] <= 6
+    assert q240["core_base_cap"] + q240["t3"] + q240["t4a"] + q240["t5"] == 240
+
+    # Moderate-entropy (~0.93-0.95) non-summary query MUST NOT trigger session_broad under >=0.97
+    turns, vecs, q_vec, now_str = _make_synthetic_corpus(150, dim=32, n_sessions=15)
+    # Give sessions 1..10 slightly unequal hit counts in Top-30 so normalized entropy is ~0.93 (<0.97)
+    for i in range(150):
+        s_num = int(turns[i]["session"].split("_")[1])
+        if s_num <= 2:
+            v = 0.88 * q_vec + 0.12 * _unit_vec(7100 + i, 32)
+        elif s_num <= 10:
+            v = 0.72 * q_vec + 0.28 * _unit_vec(7100 + i, 32)
+        else:
+            v = 0.10 * q_vec + 0.90 * _unit_vec(7100 + i, 32)
+        vecs[i] = v / np.linalg.norm(v)
+    u_idx = UnifiedRecallIndex(turns, vecs)
+    res_mod = u_idx.retrieve("AtlasCluster latency update", q_vec, now_str, cfg=UnifiedRecallConfig.for_pool(240))
+    assert res_mod.track_counts["session_broad"] == 0
+    assert res_mod.session_broad_triggered is False
+
+
+def test_track2_f011_cross_day_adagres_dual_sites_and_correction_protect(monkeypatch: pytest.MonkeyPatch):
+    from reme.twinwake.nextgen_v12 import v12_bridge
+    from reme.twinwake.steno_v3.contracts import ChannelKind, EvidenceItem, SpanRef
+
+    # 1. Upstream v12_bridge._apply_adagres_dedup: cross-day exempt + correction_protect
+    v_topic = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_xday = np.array([0.96, 0.28, 0.0, 0.0], dtype=np.float32)
+    v_xday /= np.linalg.norm(v_xday)
+    v_orth = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    v_bg = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    vecs = np.stack([v_topic, v_xday, v_orth, v_xday, v_bg], axis=0)
+    cands = [
+        {"tid": 1, "session": "s1", "date": "2026-04-01", "user": "Bought apples at market A"},
+        {"tid": 2, "session": "s2", "date": "2026-04-10", "user": "Bought oranges at store B"},
+        {"tid": 3, "session": "s3", "date": "2026-04-12", "user": "Checked weather forecast today"},
+        {"tid": 4, "session": "s1", "date": "2026-04-01", "user": "Bought bananas at market A"},
+        {"tid": 5, "session": "s4", "date": "2026-04-15", "user": "Unrelated low score note"},
+    ]
+    scores = [10.0, 9.6, 9.3, 9.5, 8.0]
+
+    # Default OFF: strong cosine penalty pushes tid=2 below orthogonal tid=3
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0")
+    off_tids = v12_bridge._apply_adagres_dedup(
+        cands, scores, vecs, top_k=2, alpha=0.5, correction_protect=True, query="list all purchases"
+    )
+    assert off_tids == [1, 3]
+
+    # Enabled ON (scale=0.35): cross-session cross-day tid=2 beats orthogonal tid=3 while same-day tid=4 stays penalized
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "1")
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_SCALE", "0.35")
+    on_tids = v12_bridge._apply_adagres_dedup(
+        cands, scores, vecs, top_k=2, alpha=0.5, correction_protect=True, query="list all purchases"
+    )
+    assert on_tids == [1, 2]
+
+    # Correction pair protection even when cross-day is OFF
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0")
+    cands_corr = [
+        {"tid": 1, "id": "t1", "session": "s1", "date": "2026-04-01", "user": "Plan is Monday", "supersedes_ids": ("t4",)},
+        {"tid": 2, "id": "t2", "session": "s1", "date": "2026-04-01", "user": "Other note"},
+        {"tid": 3, "id": "t3", "session": "s3", "date": "2026-04-12", "user": "Weather forecast"},
+        {"tid": 4, "id": "t4", "session": "s1", "date": "2026-04-01", "user": "Plan was Tuesday"},
+        {"tid": 5, "id": "t5", "session": "s4", "date": "2026-04-15", "user": "Background note"},
+    ]
+    corr_tids = v12_bridge._apply_adagres_dedup(
+        cands_corr, [10.0, 8.2, 9.3, 9.6, 8.0], vecs, top_k=2, alpha=0.5, correction_protect=True
+    )
+    assert corr_tids == [1, 4]
+
+    # 2. Downstream l2_adjudicator._adagres_select: cross-day exempt vs default OFF
+    def _mk_ev(eid: str, sess: str, ts: str, txt: str, emb: np.ndarray, sc: float) -> EvidenceItem:
+        return EvidenceItem(
+            item_id=eid,
+            span=SpanRef(path=f"sessions/{sess}.jsonl", start_line=1, end_line=1, root_id=eid),
+            channel=ChannelKind.DIALOGUE,
+            text=txt,
+            user_text=txt,
+            score=sc,
+            session_id=sess,
+            timestamp=ts,
+            embedding=tuple(float(x) for x in emb),
+        )
+
+    items = [
+        _mk_ev("e1", "s1", "2026-04-01T10:00:00Z", "Gym run 5km morning", v_topic, 10.0),
+        _mk_ev("e2", "s2", "2026-04-09T10:00:00Z", "Park jog 8km evening", v_xday, 9.6),
+        _mk_ev("e3", "s3", "2026-04-12T10:00:00Z", "Bought ceramic mug", v_orth, 9.3),
+        _mk_ev("e4", "s4", "2026-04-15T10:00:00Z", "Background entry", v_bg, 8.0),
+    ]
+    sc_map = {it.item_id: it.score for it in items}
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0")
+    sel_off, _ = l2_adjudicator._adagres_select(items, sc_map, top_k=2, alpha=0.5, correction_exempt=True)
+    assert [it.item_id for it in sel_off] == ["e1", "e3"]
+
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "1")
+    sel_on, _ = l2_adjudicator._adagres_select(items, sc_map, top_k=2, alpha=0.5, correction_exempt=True)
+    assert [it.item_id for it in sel_on] == ["e1", "e2"]
+
+
+@pytest.mark.skipif(not is_prior_available(), reason="torch or bundled prior.pt unavailable")
+def test_track2_unified5_b0_plus_f011_xday_rsa_end_to_end(monkeypatch: pytest.MonkeyPatch):
+    ev_map, q_vec, now = _make_evidence_map(n=150, dim=1024)
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "1")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "1")
+    # Leave STENO_354_SINGLE_POOL_REF_K unset -> MUST default to 0 (B0/C0 native full-pool stats)
+    monkeypatch.delenv(ENV_SINGLE_POOL_REF_K, raising=False)
+    assert get_single_pool_ref_k() == 0
+
+    # Baseline Unified5 + B0 (f011 OFF)
+    monkeypatch.setenv(ENV_SEM_RSA_RERANK, "0")
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0")
+    scores_base, meta_base = score_evidence_with_r4(
+        evidence_map=ev_map, query="Atlas budget plan Q2", q_vec=q_vec, now=now, top_k=12
+    )
+    assert len(scores_base) == 120
+    assert meta_base["arm"] == "C0"
+    assert meta_base["ref_stat_k"] == 0
+    assert meta_base["pool_mode"] == "unified5"
+    assert meta_base["fallback_reason"] is None
+    assert "sem_rsa" not in meta_base
+
+    # Unified5 + B0 + f011_xday_rsa (sem_rsa pre-top_cut + cross-day AdaGReS)
+    monkeypatch.setenv(ENV_SEM_RSA_RERANK, "1")
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "1")
+    monkeypatch.setenv("STENO_354_ADAGRES_CROSS_DAY_SCALE", "0.35")
+    scores_f011, meta_f011 = score_evidence_with_r4(
+        evidence_map=ev_map, query="Atlas budget plan Q2", q_vec=q_vec, now=now, top_k=12
+    )
+    assert len(scores_f011) == 120
+    assert meta_f011["arm"] == "C0"
+    assert meta_f011["ref_stat_k"] == 0
+    assert meta_f011["fallback_reason"] is None
+    assert meta_f011.get("sem_rsa", {}).get("applied") is True
+    assert all(math.isfinite(v) for v in scores_f011.values())
+
+    # Also verify D2H2Scorer (RC2 + D2_H2 + f011_xday_rsa) pre-top_cut sem_rsa fires cleanly
+    monkeypatch.setenv(ENV_SINGLE_POOL_PRIOR, "0")
+    monkeypatch.setenv(ENV_UNIFIED_INDEX, "0")
+    monkeypatch.setenv(ENV_GA_ENABLED, "1")
+    scores_d2_f011, meta_d2_f011 = score_evidence_with_r4(
+        evidence_map=ev_map, query="Atlas budget plan Q2", q_vec=q_vec, now=now, top_k=12
+    )
+    assert len(scores_d2_f011) == 120
+    assert meta_d2_f011.get("r5_d2_active") is True
+    assert meta_d2_f011.get("sem_rsa", {}).get("applied") is True
+    assert all(math.isfinite(v) for v in scores_d2_f011.values())
+
 

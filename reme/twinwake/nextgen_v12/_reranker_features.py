@@ -741,6 +741,7 @@ def build_reranker_candidates(
             "tid": cid,
             "turn_idx": g_idx,
             "session": _safe_str(c.session),
+            "date": _safe_str(t_rec.get("date") or t_rec.get("time") or t_rec.get("spoken_at"))[:10],
             "sources": srcs,
             "entry_source": _safe_str(getattr(c, "entry_source", "")),
             "dense_score": _safe_float(f.get("dense_cos", 0.0)),

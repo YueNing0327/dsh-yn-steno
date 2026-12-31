@@ -251,7 +251,7 @@ def score_evidence_with_r4(
             trace=sp_trace,
             preserve_last_id=last_id,
         )
-        return scores, {
+        meta_out: dict[str, Any] = {
             "r4_reranker_active": bool(scores),
             "r4_model_version": sp_trace.get("executed_model", sp_scorer.model_version),
             "r4_scored_count": len(scores),
@@ -265,6 +265,9 @@ def score_evidence_with_r4(
             "pool_mode": sp_trace.get("pool_mode"),
             "arm": sp_trace.get("arm"),
         }
+        if "sem_rsa" in sp_trace:
+            meta_out["sem_rsa"] = sp_trace["sem_rsa"]
+        return scores, meta_out
 
     if is_r5_d2_enabled(env) and _can_use_r5_d2(eff_evidence_map, q_vec):
         try:
@@ -274,6 +277,7 @@ def score_evidence_with_r4(
                 if is_downstream_v2_enabled(env)
                 else None
             )
+            d2_trace: dict[str, Any] = {}
             scores = d2_scorer.score_evidence_map(
                 evidence_map=eff_evidence_map,
                 query=query,
@@ -281,14 +285,18 @@ def score_evidence_with_r4(
                 now=now,
                 top_k=top_k,
                 correction_protect=True,
+                trace=d2_trace,
                 preserve_last_id=last_id,
             )
-            return scores, {
+            d2_meta: dict[str, Any] = {
                 "r4_reranker_active": bool(scores),
                 "r4_model_version": d2_scorer.model_version,
                 "r4_scored_count": len(scores),
                 "r5_d2_active": True,
             }
+            if "sem_rsa" in d2_trace:
+                d2_meta["sem_rsa"] = d2_trace["sem_rsa"]
+            return scores, d2_meta
         except Exception:
             pass
 

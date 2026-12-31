@@ -1011,15 +1011,20 @@ class Pool:
         values: Sequence[float] | np.ndarray,
         top_k: int,
         correction_protect: bool = True,
+        *,
+        query: str = "",
     ) -> dict[str, float]:
         cands = self.candidates
         indices = sorted(range(len(cands)), key=lambda i: (-float(values[i]), int(cands[i]["tid"])))
         tids = None
         if self.vectors is not None and len(cands) > 1:
             dedup = v12_bridge._apply_adagres_dedup
+            params = inspect.signature(dedup).parameters
             kwargs: dict[str, Any] = {"top_k": top_k, "alpha": 0.20}
-            if "correction_protect" in inspect.signature(dedup).parameters:
+            if "correction_protect" in params:
                 kwargs["correction_protect"] = correction_protect
+            if "query" in params:
+                kwargs["query"] = query
             tids = dedup(cands, values, self.vectors, **kwargs)
         tids = tids or [int(cands[i]["tid"]) for i in indices[:top_k]]
         index = {int(c["tid"]): cid for c, cid in zip(cands, self.ids)}

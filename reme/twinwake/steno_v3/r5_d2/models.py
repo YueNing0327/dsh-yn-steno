@@ -423,8 +423,8 @@ def align_prior_to_r5(prior, r5, valid):
     return torch.where(valid, mu_r + std_r * ((prior - mu_p) / std_p).clamp(-4.5, 4.5), r5)
 
 
-def top_cut(pool: Pool, raw: Sequence[float] | np.ndarray, top_k: int) -> dict[str, float]:
-    all_scores = pool.ordered_scores(raw, top_k)
+def top_cut(pool: Pool, raw: Sequence[float] | np.ndarray, top_k: int, *, query: str = "") -> dict[str, float]:
+    all_scores = pool.ordered_scores(raw, top_k, query=query)
     if len(all_scores) <= 120:
         return all_scores
     mapping = {cid: int(c["tid"]) for c, cid in zip(pool.candidates, pool.ids, strict=True)}
