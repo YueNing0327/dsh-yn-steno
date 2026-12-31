@@ -208,14 +208,39 @@ class DueRequest:
         if gate and gate.arm == "full":
             excluded = excluded.union(rid for rid, status in (statuses or {}).items()
                                       if status in {"completed", "revoked", "withdrawn"})
+        from .v4_index import apply_v4_due_incremental, build_v4_event_index, v4_due_index_enabled
+
+        v4_idx = build_v4_event_index(view, now_dt=self.now) if v4_due_index_enabled() else None
+        if v4_idx is not None and v4_idx.retracted_ids:
+            self.invalidated_ids = self.invalidated_ids | v4_idx.retracted_ids
+            excluded = excluded | v4_idx.retracted_ids
         ranked, clues = apply_due_time_boost(
             index, query, self.now, scores or {}, exclude_ids=excluded, gate=gate,
         )
-        if not clues:
+        aux_hits: set[str] = set()
+        if v4_idx is not None:
+            ranked, clues, aux_hits = apply_v4_due_incremental(
+                v4_idx,
+                query=query,
+                base_scores=scores,
+                ranked=ranked,
+                clues=clues,
+                exclude_ids=excluded,
+                gate=gate,
+            )
+        if not clues and not aux_hits:
             return view, scores
-        self.hits = set(clues)
+        hit_ids = set(clues) | aux_hits
+        self.hits = hit_ids
         records = tuple(
-            replace(r, extra={**r.extra, "date_clue_text": clues[r.record_id], "_due_hit": True})
-            if r.record_id in clues else r for r in view.records
+            replace(
+                r,
+                extra={
+                    **r.extra,
+                    "date_clue_text": clues.get(r.record_id, r.extra.get("date_clue_text", "")),
+                    "_due_hit": True,
+                },
+            )
+            if r.record_id in hit_ids else r for r in view.records
         )
         return replace(view, records=records), ranked

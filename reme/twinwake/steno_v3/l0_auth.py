@@ -275,11 +275,18 @@ def build_authorized_view(
         for k in ("five4_op", "five4_item", "five4_target", "date_clue_text", "event_type", "channel_hint", "is_recent", "is_neighbor"):
             if k in rec and k not in extra:
                 extra[k] = rec[k]
-        from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+        from .stage1_guards import extract_origin_fields
+        from .v4_index import extract_v4_fields, v4_metadata_passthrough_enabled
 
-        if stage1_bugfix_enabled():
+        if v4_metadata_passthrough_enabled():
             for ok, ov in extract_origin_fields(rec, rec_extra).items():
                 extra.setdefault(ok, ov)
+            for vk, vv in extract_v4_fields(rec, rec_extra).items():
+                extra.setdefault(vk, vv)
+            if "five4_op" not in extra:
+                raw_op = _clean_nonempty_str(rec.get("op") or rec_extra.get("op"))
+                if raw_op is not None:
+                    extra["five4_op"] = raw_op
 
         admitted.append(
             AuthorizedRecord(

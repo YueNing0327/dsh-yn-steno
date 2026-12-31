@@ -554,6 +554,24 @@ def adjudicate(
         profile, dialogue_items, external_rank_scores, isolate_unranked_notes, dropped
     )
 
+    from .v4_index import (
+        annotate_v4_item_features,
+        apply_v4_event_bridge_l2,
+        build_v4_event_index,
+        v4_event_bridge_enabled,
+    )
+
+    v4_bridge_on = v4_event_bridge_enabled()
+    v4_idx = None
+    l2_top3: list[EvidenceItem] = []
+    if v4_bridge_on:
+        v4_idx = build_v4_event_index(view, now_dt=view.now)
+        l2_top3 = sorted(
+            base_scored,
+            key=lambda it: (-adj_scores.get(it.item_id, it.score), it.turn if it.turn is not None else 0, it.item_id),
+        )[:3]
+        base_scored = annotate_v4_item_features(base_scored, v4_idx, top3_items=l2_top3)
+
     # Budget-aware dynamic K: short-utterance corpora (e.g. ~50 tok/row) expand primary K up to max_primary_cap
     # while long-turn corpora (e.g. BEAM ~800 tok/turn) stay cleanly at profile.max_primary (12).
     short = False
@@ -661,6 +679,22 @@ def adjudicate(
         last_id_v2 = latest_authorized_dialogue_id(view.records)
         if last_id_v2 is not None and (external_rank_scores is None or last_id_v2 in external_rank_scores):
             s1_v2_item = next((it for it in base_scored if it.item_id == last_id_v2), None)
+
+    v4_bridged_ids: list[str] = []
+    if v4_bridge_on:
+        primary_list, v4_bridged_ids, v4_displaced_ids = apply_v4_event_bridge_l2(
+            view,
+            primary_list,
+            base_scored,
+            adj_scores,
+            eff_top_k=eff_top_k,
+            v4_idx=v4_idx,
+            top3_items=l2_top3,
+        )
+        for bid in v4_bridged_ids:
+            prim_dropped.pop(bid, None)
+        for did in v4_displaced_ids:
+            prim_dropped[did] = "displaced_by_v4_event_bridge"
 
     dropped.update(prim_dropped)
     if on_scored is not None:
@@ -774,6 +808,8 @@ def adjudicate(
     if active_tail_mode is not None:
         ranking_notes["tail_mode"] = active_tail_mode
         ranking_notes["head_cliff_k"] = active_cliff_k
+    if v4_bridged_ids:
+        ranking_notes["v4_event_bridged_ids"] = tuple(v4_bridged_ids)
 
     return AdjudicationPlan(
         primary_items=tuple(primary_list),

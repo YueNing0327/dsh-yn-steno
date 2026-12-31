@@ -469,6 +469,7 @@ def build_dialogue_channel(
             "_note_body": rec.extra.get("_note_body", False),
         }
         from .stage1_guards import stage1_bugfix_enabled
+        from .v4_index import v4_metadata_passthrough_enabled
 
         if stage1_bugfix_enabled():
             item_meta["vec_score"] = float(vec[idx])
@@ -489,6 +490,16 @@ def build_dialogue_channel(
             )
             if origin_root is not None:
                 item_meta["origin_root_id"] = origin_root
+        if v4_metadata_passthrough_enabled():
+            for v4_k in ("ev", "due", "fc", "ot", "schema_version"):
+                v4_v = rec.extra.get(v4_k)
+                if v4_v is not None:
+                    item_meta[v4_k] = v4_v
+            if not stage1_bugfix_enabled():
+                for orig_k in ("five4_op", "five4_target", "origin_turn", "source_turn", "publish_seq"):
+                    orig_v = rec.extra.get(orig_k)
+                    if orig_v is not None:
+                        item_meta.setdefault(orig_k, orig_v)
         dialogue_items.append(
             EvidenceItem(
                 item_id=rec.record_id,
@@ -519,6 +530,11 @@ def build_dialogue_channel(
             dialogue_items = dual_route(view, dialogue_items, final_scores, supersedes_map, status_map)
             # In both modes display is deferred until after RN. No legacy 3C back door.
             recent_items = []
+    from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
+
+    if v4_event_bridge_enabled() and dialogue_items:
+        v4_idx = build_v4_event_index(view, now_dt=view.now)
+        dialogue_items = annotate_v4_item_features(dialogue_items, v4_idx)
     return dialogue_items, neighbor_items, recent_items, norm_entropy
 
 
@@ -642,6 +658,7 @@ def build_verbatim_channel(
             "status_tag": st,
         }
         from .stage1_guards import stage1_bugfix_enabled
+        from .v4_index import v4_metadata_passthrough_enabled
 
         if stage1_bugfix_enabled():
             v_meta["_note_body"] = bool(rec.extra.get("_note_body", False))
@@ -660,6 +677,11 @@ def build_verbatim_channel(
             )
             if origin_root is not None:
                 v_meta["origin_root_id"] = origin_root
+        if v4_metadata_passthrough_enabled():
+            for v4_k in ("ev", "due", "fc", "ot", "schema_version"):
+                v4_v = rec.extra.get(v4_k)
+                if v4_v is not None:
+                    v_meta[v4_k] = v4_v
         items.append(
             EvidenceItem(
                 item_id=vid,
@@ -740,7 +762,11 @@ def build_verbatim_channel(
         kept_clues = [it for it in items if it.date_clue_text]
         kept_independent = [it for it in items if not it.date_clue_text and not it.metadata.get("primary_only")]
         kept_primary_only = [it for it in items if not it.date_clue_text and it.metadata.get("primary_only")]
-        return (kept_clues + kept_independent + kept_primary_only)[:28]
+        items = (kept_clues + kept_independent + kept_primary_only)[:28]
+    from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
+
+    if v4_event_bridge_enabled() and items:
+        items = annotate_v4_item_features(items, build_v4_event_index(view, now_dt=view.now))
     return items
 
 

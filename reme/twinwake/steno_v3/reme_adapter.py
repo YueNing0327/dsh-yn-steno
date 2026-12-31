@@ -494,13 +494,17 @@ def evidence_map_to_records(
                 if value is not None:
                     rec[key] = extra[key] = value
         from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+        from .v4_index import extract_v4_fields, v4_metadata_passthrough_enabled
 
-        if stage1_bugfix_enabled():
+        if v4_metadata_passthrough_enabled():
             if supersedes_ids and "supersedes_ids" not in extra:
                 extra["supersedes_ids"] = supersedes_ids
             for ok, ov in extract_origin_fields(meta, source).items():
                 extra.setdefault(ok, ov)
                 rec.setdefault(ok, ov)
+            for vk, vv in extract_v4_fields(meta, source).items():
+                extra.setdefault(vk, vv)
+                rec.setdefault(vk, vv)
         emb = _coerce_embedding(getattr(chunk, "embedding", None)) if chunk is not None else None
         if emb is not None:
             rec["embedding"] = emb
@@ -516,8 +520,10 @@ def evidence_map_to_records(
         if row.get("status") is not None:
             extra["status"] = row["status"]
         from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+        from .v4_index import extract_v4_fields, v4_metadata_passthrough_enabled
 
-        if stage1_bugfix_enabled():
+        v4_extra_fields: dict[str, Any] = {}
+        if v4_metadata_passthrough_enabled():
             f4_op = row.get("op") or row.get("five4_op")
             f4_tgt = row.get("target") or row.get("five4_target")
             f4_sup = _coerce_str_tuple(row.get("supersedes_ids"), row.get("supersedes"))
@@ -529,6 +535,12 @@ def evidence_map_to_records(
                 extra.setdefault("supersedes_ids", f4_sup)
             for ok, ov in extract_origin_fields(row).items():
                 extra.setdefault(ok, ov)
+            v4_extra_fields = extract_v4_fields(
+                row,
+                row.get("extra") if isinstance(row.get("extra"), Mapping) else None,
+            )
+            for vk, vv in v4_extra_fields.items():
+                extra.setdefault(vk, vv)
         rec = {
             "id": rid,
             "path": str(row.get("path") or ""),
@@ -556,6 +568,8 @@ def evidence_map_to_records(
             rec["status"] = row["status"]
         if row.get("source_version"):
             rec["source_version"] = str(row["source_version"])
+        for vk, vv in v4_extra_fields.items():
+            rec.setdefault(vk, vv)
         records.append(rec)
 
     return records

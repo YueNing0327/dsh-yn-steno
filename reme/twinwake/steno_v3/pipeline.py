@@ -478,8 +478,16 @@ class StenoV3Pipeline:
         # explicit empty iterable denotes native (non-R4) fallback scores.
         if r4_ids is None:
             r4_ids = external_rank_scores or ()
+        v4_invalidated: frozenset[str] = frozenset()
         if self.due_request is not None:
             view, external_rank_scores = self.due_request.apply(view, view.query, external_rank_scores, status_map)
+        else:
+            from .v4_index import apply_v4_due_standalone, v4_due_index_enabled
+
+            if v4_due_index_enabled():
+                view, external_rank_scores, v4_invalidated, _ = apply_v4_due_standalone(
+                    view, view.query, external_rank_scores, status_map
+                )
 
         # L1: Four orthogonal channels consuming only L0 AuthorizedView
         # Track A3: Optional Missing-Only bilingual temporal/sub-event score enhancement
@@ -526,7 +534,7 @@ class StenoV3Pipeline:
             supersedes_map=supersedes_map,
             head_map=head_map,
             status_map=status_map,
-            invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else frozenset(),
+            invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_invalidated,
         )
         event_items = build_enhanced_event_channel(
             view,
@@ -676,6 +684,14 @@ class StenoV3Pipeline:
         all_neighbors: list[list[EvidenceItem]] = []
         all_recent: list[list[EvidenceItem]] = []
         active_queries: list[str] = []
+        v4_mq_idx = None
+        v4_mq_invalidated: frozenset[str] = frozenset()
+        if self.due_request is None:
+            from .v4_index import build_v4_event_index, v4_due_index_enabled
+
+            if v4_due_index_enabled():
+                v4_mq_idx = build_v4_event_index(view, now_dt=view.now)
+                v4_mq_invalidated = v4_mq_idx.retracted_ids
 
         for idx in active_indices:
             q_i = queries[idx]
@@ -695,6 +711,12 @@ class StenoV3Pipeline:
 
             if idx == active_indices[0] and self.due_request is not None:
                 sub_view, ext_map_i = self.due_request.apply(sub_view, q_i, ext_map_i, status_map)
+            elif idx == active_indices[0] and v4_mq_idx is not None:
+                from .v4_index import apply_v4_due_standalone
+
+                sub_view, ext_map_i, v4_mq_invalidated, _ = apply_v4_due_standalone(
+                    sub_view, q_i, ext_map_i, status_map, v4_idx=v4_mq_idx
+                )
             bm25_i = _bm25f_scores(q_i, view.records)
             if vec_map_i is not None:
                 vec_i = [float(vec_map_i.get(r.record_id, 0.0)) for r in view.records]
@@ -756,7 +778,7 @@ class StenoV3Pipeline:
                 head_map=head_map,
                 status_map=status_map,
                 # The boost belongs to q0, but all queries share the same visible cancellations.
-                invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else frozenset(),
+                invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_mq_invalidated,
             )
             e_i = build_enhanced_event_channel(
                 sub_view,
