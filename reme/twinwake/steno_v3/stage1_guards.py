@@ -283,6 +283,32 @@ def has_high_conf_p2(supplements: Sequence[EvidenceItem]) -> bool:
     return False
 
 
+def is_assistant_heavy_doc_qa(
+    primary_items: Sequence[EvidenceItem],
+    *,
+    asst_ratio_threshold: float = 3.5,
+    max_avg_user_tokens: float = 150.0,
+) -> bool:
+    """Return True when Top-12 real dialogue turns exhibit doc-QA asymmetry
+    (e.g., BEAM-100K: ~88 tok user, ~843 tok assistant, ~9.6x ratio -> 90%+ facts
+    live on the assistant side).
+
+    Automatically bypasses M02_TIERED_PACK so assistant-heavy doc-QA corpora suffer
+    zero assistant-folding regression, while user-heavy long-turn corpora (e.g.,
+    M02: ~212 tok user, ~350-600 tok assistant, ratio < 3.5x) trigger 100%.
+    """
+    real_sample = [it for it in primary_items[:12] if is_real_dialogue_item(it)]
+    if not real_sample:
+        return False
+    total_user_chars = sum(len((it.user_text or "").strip()) for it in real_sample)
+    total_asst_chars = sum(len((it.assistant_text or "").strip()) for it in real_sample)
+    asst_ratio = total_asst_chars / max(total_user_chars, 1)
+    if asst_ratio <= asst_ratio_threshold:
+        return False
+    avg_user_tokens = sum(count_tokens((it.user_text or "").strip()) for it in real_sample) / len(real_sample)
+    return avg_user_tokens < max_avg_user_tokens
+
+
 def is_long_turn_pressure(
     core_primary_items: Sequence[EvidenceItem],
     p0_tokens: int,

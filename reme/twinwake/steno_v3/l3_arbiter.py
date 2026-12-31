@@ -579,6 +579,7 @@ def _arbitrate_and_pack_once(
         get_m02_low_p2_floor,
         get_m02_protect_head,
         has_high_conf_p2,
+        is_assistant_heavy_doc_qa,
         is_long_turn_pressure,
         is_real_dialogue_item,
         long_last1_guard_enabled,
@@ -589,6 +590,8 @@ def _arbitrate_and_pack_once(
 
     use_stage1_bugfix = stage1_bugfix_enabled()
     use_m02_tiered = m02_tiered_pack_enabled()
+    if use_m02_tiered and is_assistant_heavy_doc_qa(adj.primary_items):
+        use_m02_tiered = False
     use_long_last1 = long_last1_guard_enabled()
     m02_protect_head = get_m02_protect_head() if use_m02_tiered else 6
     p0_tokens = count_tokens(ANTI_FABRICATION_CONTRACT) if include_contract else 0

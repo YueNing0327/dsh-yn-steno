@@ -59,6 +59,7 @@ from reme.twinwake.steno_v3.stage1_guards import (
     ENV_M02_PROTECT_HEAD,
     ENV_M02_TIERED_PACK,
     ENV_STAGE1_BUGFIX,
+    is_assistant_heavy_doc_qa,
     tiered_compact_body,
 )
 
@@ -474,21 +475,30 @@ def test_switch1_write10_metadata_passthrough_adapter_l0_l1(monkeypatch):
 
 
 def test_switch2_elastic_p2_floor_and_skipped_primary_priority(monkeypatch):
-    """Under long-turn pressure with low-priority P2 (no due/supersedes/temporal),
+    """Under M02-style long-turn pressure (rich user turns ~200 tok, assistant ~400-550 tok,
+    asst/user ratio < 3.5x) with low-priority P2 (no due/supersedes/temporal),
     STENO_353_M02_TIERED_PACK=1 lowers p2_floor (600 -> 250) and rescues skipped L2 primaries
     ahead of low-priority P2 expansion; high-conf P2 keeps p2_floor=600.
     """
+    def _m02_user(idx: int) -> str:
+        return (
+            f"第{idx}轮项目需求详细记录，关键代码SPEC{idx:02d}。"
+            + f"本轮我同步了研发排期、接口联调节点、测试环境账号、灰度放量步骤与回滚预案等具体约束，"
+            * 5
+            + f"请务必记录编号SPEC{idx:02d}的完整要求。"
+        )
+
     records = [
         _turn(
             i,
             session="s1",
             ts=f"2026-06-01T10:{i:02d}:00+08:00",
-            user=f"第{i}轮项目需求记录，关键代码SPEC{i:02d}。",
-            assistant=_long_asst(f"SPEC{i:02d}", 22),
+            user=_m02_user(i),
+            assistant=_long_asst(f"SPEC{i:02d}", 14),
         )
         for i in range(1, 13)
     ]
-    prof = PipelineProfile(max_primary=12, total_budget=2600, supplement_floor=600, dynamic_primary_k=False)
+    prof = PipelineProfile(max_primary=12, total_budget=3600, supplement_floor=600, dynamic_primary_k=False)
     view = build_authorized_view(query="汇总各轮SPEC需求", raw_records=records, now=NOW, profile=prof)
 
     primaries = tuple(
@@ -507,6 +517,7 @@ def test_switch2_elastic_p2_floor_and_skipped_primary_priority(monkeypatch):
         )
         for idx, r in enumerate(view.records)
     )
+    assert not is_assistant_heavy_doc_qa(primaries)
     low_p2 = tuple(
         EvidenceItem(
             item_id=f"ev:low_{k}",
@@ -533,7 +544,7 @@ def test_switch2_elastic_p2_floor_and_skipped_primary_priority(monkeypatch):
     monkeypatch.setenv(ENV_M02_TIERED_PACK, "1")
     plan_on = arbitrate_and_pack(view, adj_low)
     assert plan_on.ledger.p2_floor_requested == 250
-    assert plan_on.ledger.final_tokens <= 2600
+    assert plan_on.ledger.final_tokens <= 3600
     assert len(plan_on.p1_primary) > len(plan_off.p1_primary)
     # Top-6 seats must remain completely untouched by tiered folding
     assert [it.item_id for it in plan_on.p1_primary[:6]] == [it.item_id for it in primaries[:6]]
@@ -560,6 +571,187 @@ def test_switch2_elastic_p2_floor_and_skipped_primary_priority(monkeypatch):
     )
     plan_high = arbitrate_and_pack(view, adj_high)
     assert plan_high.ledger.p2_floor_requested == 600
+
+
+def test_switch2_beam_doc_qa_bypass_zero_diff_vs_m02_active(monkeypatch):
+    """BEAM-100K doc-QA shape (English user ~88 tok, assistant ~843 tok, ratio ~9.6x) must
+    100% bypass STENO_353_M02_TIERED_PACK (0-diff vs baseline, p2_floor untouched, assistant
+    long text untouched), while M02 shape (user ~212 tok, assistant ~350-600 tok, ratio < 3.5x)
+    triggers 100% normally.
+    """
+    # 1. BEAM-100K English doc-QA shape (~88 tok user, ~843 tok assistant)
+    beam_user_tpl = (
+        "Can you summarize the architectural trade-offs and operational requirements for module "
+        "Alpha-{i:02d} in our distributed telemetry pipeline, specifically focusing on ingestion "
+        "latency, schema evolution rules, checkpoint recovery intervals, memory bounds, and how "
+        "the downstream consumer handles out-of-order frames when a regional broker restarts "
+        "during peak traffic windows? Please cover all edge cases clearly."
+    )
+    beam_asst_tpl = " ".join(
+        f"For module Alpha-{{i:02d}}, section {k} specifies that regional brokers maintain a bounded "
+        f"ring buffer with deterministic sequence numbering, schema registry compatibility checks, "
+        f"and verifiable checkpoint manifests stored every {10 + k} seconds across replicated nodes."
+        for k in range(1, 26)
+    )
+    beam_records = [
+        _turn(
+            i,
+            session="beam_s1",
+            ts=f"2026-06-01T10:{i:02d}:00+08:00",
+            user=beam_user_tpl.format(i=i),
+            assistant=beam_asst_tpl.format(i=i),
+        )
+        for i in range(1, 13)
+    ]
+    # Verify synthetic BEAM shape matches ~88 tok user / ~843 tok assistant (~9.6x)
+    u_tok_beam = count_tokens(beam_records[0]["user"])
+    a_tok_beam = count_tokens(beam_records[0]["assistant"])
+    assert 65 <= u_tok_beam <= 115
+    assert 700 <= a_tok_beam <= 1050
+    assert (len(beam_records[0]["assistant"]) / len(beam_records[0]["user"])) > 8.0
+
+    beam_ext = {f"t{i}": 100.0 - float(i) for i in range(1, 13)}
+    prof_beam = PipelineProfile(max_primary=12, total_budget=4500, supplement_floor=600)
+
+    r_beam_off = run_steno_v3(
+        query="Summarize the checkpoint recovery rules for Alpha-07 and Alpha-08.",
+        raw_records=beam_records,
+        now=NOW,
+        cutoff_turn=12,
+        profile=prof_beam,
+        external_rank_scores=beam_ext,
+        r4_ids=list(beam_ext),
+    )
+
+    monkeypatch.setenv(ENV_M02_TIERED_PACK, "1")
+    r_beam_on = run_steno_v3(
+        query="Summarize the checkpoint recovery rules for Alpha-07 and Alpha-08.",
+        raw_records=beam_records,
+        now=NOW,
+        cutoff_turn=12,
+        profile=prof_beam,
+        external_rank_scores=beam_ext,
+        r4_ids=list(beam_ext),
+    )
+    assert r_beam_off.commit_ok and r_beam_on.commit_ok
+    # 100% bit-exact zero diff on BEAM doc-QA shape!
+    assert r_beam_on.text.encode("utf-8") == r_beam_off.text.encode("utf-8")
+    assert r_beam_on.plan.p1_primary == r_beam_off.plan.p1_primary
+    assert r_beam_on.plan.text_overrides == r_beam_off.plan.text_overrides
+    assert r_beam_on.plan.ledger.p2_floor_requested == r_beam_off.plan.ledger.p2_floor_requested
+
+    # Also verify directly with low-priority P2 candidates: p2_floor MUST stay 600 on BEAM shape
+    beam_view = build_authorized_view(
+        query="Summarize the checkpoint recovery rules for Alpha-07.",
+        raw_records=beam_records,
+        now=NOW,
+        profile=prof_beam,
+    )
+    beam_primaries = tuple(
+        EvidenceItem(
+            item_id=r.record_id,
+            channel=ChannelKind.DIALOGUE,
+            span=SpanRef(root_id=r.record_id, path=r.path, start_line=r.start_line, end_line=r.end_line, source_version=r.source_version),
+            text=f"用户：{r.user_text}\n助手：{r.assistant_text}",
+            user_text=r.user_text,
+            assistant_text=r.assistant_text,
+            session_id=r.session_id,
+            turn=r.turn,
+            timestamp=r.timestamp,
+            score=100.0 - idx,
+            allow_assistant_compress=True,
+        )
+        for idx, r in enumerate(beam_view.records)
+    )
+    assert is_assistant_heavy_doc_qa(beam_primaries)
+    low_p2 = (
+        EvidenceItem(
+            item_id="ev:beam_low",
+            channel=ChannelKind.EVENT,
+            span=SpanRef(root_id="beam_low", path="notes/low.md", start_line=1, end_line=1, source_version="v1"),
+            text="[2026-06-01 | 偏好/指令演进] Low-priority background note.",
+            score=0.40,
+            metadata={"event_type": "偏好/指令演进", "temporal_mode": False},
+        ),
+    )
+    beam_adj = AdjudicationPlan(
+        primary_items=beam_primaries,
+        anchored_dependencies=(),
+        supplement_candidates=low_p2,
+        refill_candidates=(),
+        broad_active=False,
+        event_suppressed_by_broad=False,
+    )
+    plan_beam_on = arbitrate_and_pack(beam_view, beam_adj)
+    monkeypatch.setenv(ENV_M02_TIERED_PACK, "0")
+    plan_beam_off = arbitrate_and_pack(beam_view, beam_adj)
+    assert plan_beam_on.ledger.p2_floor_requested == 600
+    assert plan_beam_on.p1_primary == plan_beam_off.p1_primary
+    assert plan_beam_on.text_overrides == plan_beam_off.text_overrides
+
+    # 2. Ornn M02 shape (~212 tok user, ~350-600 tok assistant, ratio < 3.5x) -> MUST trigger 100%!
+    m02_user_tpl = (
+        "关于第{i:02d}号客户工单的完整处理记录：客户今天上午反馈了四个核心问题，"
+        "第一是订单配送地址已经从浦东张江园区B座302变更为徐汇漕河泾开发区C座805，"
+        "第二是发票抬头需要改成上海明辰科技有限公司并附带统一社会信用代码91310000MA1K{i:02d}88，"
+        "第三是设备安装时间必须避开周三下午因为机房正在做电力巡检，"
+        "第四是售后联系人换成了工程部李工电话13800138{i:03d}，预算上限控制在6500元以内。"
+    )
+    m02_asst_tpl = _long_asst("M02_TICKET", 12)
+    m02_records = [
+        _turn(
+            i,
+            session="m02_s1",
+            ts=f"2026-06-01T10:{i:02d}:00+08:00",
+            user=m02_user_tpl.format(i=i),
+            assistant=m02_asst_tpl,
+        )
+        for i in range(1, 13)
+    ]
+    u_tok_m02 = count_tokens(m02_records[0]["user"])
+    a_tok_m02 = count_tokens(m02_records[0]["assistant"])
+    assert 170 <= u_tok_m02 <= 270
+    assert 300 <= a_tok_m02 <= 650
+    assert (len(m02_records[0]["assistant"]) / len(m02_records[0]["user"])) < 3.5
+
+    m02_view = build_authorized_view(
+        query="汇总各号工单的配送地址和发票抬头",
+        raw_records=m02_records,
+        now=NOW,
+        profile=PipelineProfile(max_primary=12, total_budget=3800, supplement_floor=600, dynamic_primary_k=False),
+    )
+    m02_primaries = tuple(
+        EvidenceItem(
+            item_id=r.record_id,
+            channel=ChannelKind.DIALOGUE,
+            span=SpanRef(root_id=r.record_id, path=r.path, start_line=r.start_line, end_line=r.end_line, source_version=r.source_version),
+            text=f"用户：{r.user_text}\n助手：{r.assistant_text}",
+            user_text=r.user_text,
+            assistant_text=r.assistant_text,
+            session_id=r.session_id,
+            turn=r.turn,
+            timestamp=r.timestamp,
+            score=100.0 - idx,
+            allow_assistant_compress=True,
+        )
+        for idx, r in enumerate(m02_view.records)
+    )
+    assert not is_assistant_heavy_doc_qa(m02_primaries)
+    m02_adj = AdjudicationPlan(
+        primary_items=m02_primaries,
+        anchored_dependencies=(),
+        supplement_candidates=low_p2,
+        refill_candidates=(),
+        broad_active=False,
+        event_suppressed_by_broad=False,
+    )
+    plan_m02_off = arbitrate_and_pack(m02_view, m02_adj)
+    monkeypatch.setenv(ENV_M02_TIERED_PACK, "1")
+    plan_m02_on = arbitrate_and_pack(m02_view, m02_adj)
+    assert plan_m02_off.ledger.p2_floor_requested == 600
+    assert plan_m02_on.ledger.p2_floor_requested == 250
+    assert len(plan_m02_on.p1_primary) > len(plan_m02_off.p1_primary)
+    assert plan_m02_on.ledger.final_tokens <= 3800
 
 
 def test_switch2_tiered_compact_body_rules():
