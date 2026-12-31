@@ -1561,14 +1561,14 @@ def test_patch4_single_pool_prior_arm_b0_vs_b1(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_track2_tightened_session_broad_and_t5_quota_240():
-    # Default config tightened: broad_entropy_threshold=0.97, broad_max_seats=6, t5_quota_240=32
+    # Default config tightened: broad_entropy_threshold=0.97, broad_max_seats=6, t5_quota_240=36
     cfg = UnifiedRecallConfig.for_pool(240)
     assert abs(cfg.broad_entropy_threshold - 0.97) < 1e-9
     assert cfg.broad_max_seats == 6
-    assert get_unified_t5_quota_240() == 32
+    assert get_unified_t5_quota_240() == 36
     assert get_single_pool_ref_k() == 0  # Default aligned to B0 native full-pool stats
 
-    # At @240 without explicit time, T5=32 frees 18 seats back to Core-2 (240 - 26 - 32 = 182)
+    # At @240 without explicit time, T3=20, T5=36 -> Core-2 = 184 (76.7%)
     q240 = compute_unified_quotas(
         240,
         240,
@@ -1576,12 +1576,30 @@ def test_track2_tightened_session_broad_and_t5_quota_240():
         has_ordering_cue=False,
         has_broad_eligible=True,
     )
-    assert q240["t5"] == 32
-    assert q240["t3"] == 26
+    assert q240["t5"] == 36
+    assert q240["t3"] == 20
     assert q240["t4a"] == 0
-    assert q240["core_base_cap"] == 182
+    assert q240["core_base_cap"] == 184
     assert q240["session_broad"] <= 6
     assert q240["core_base_cap"] + q240["t3"] + q240["t4a"] + q240["t5"] == 240
+
+    # Density-aware elastic temporal borrow at @240:
+    # Sparse/standard explicit time keeps Core-2 >= 55% (132); dense (>=120 matches) elastically borrows to T4A=88, T5=46
+    q_sparse = compute_unified_quotas(
+        240, 240, has_explicit_q_time=True, has_ordering_cue=False, has_broad_eligible=False, dense_temporal_match=False
+    )
+    assert q_sparse["core_base_cap"] == 132
+    assert q_sparse["t4a"] == 64
+    assert q_sparse["core_base_cap"] + q_sparse["t3"] + q_sparse["t4a"] + q_sparse["t5"] == 240
+
+    q_dense = compute_unified_quotas(
+        240, 240, has_explicit_q_time=True, has_ordering_cue=False, has_broad_eligible=False, dense_temporal_match=True
+    )
+    assert q_dense["t4a"] == 88
+    assert q_dense["t5"] == 46
+    assert q_dense["t3"] == 10
+    assert q_dense["core_base_cap"] == 96
+    assert q_dense["core_base_cap"] + q_dense["t3"] + q_dense["t4a"] + q_dense["t5"] == 240
 
     # Moderate-entropy (~0.93-0.95) non-summary query MUST NOT trigger session_broad under >=0.97
     turns, vecs, q_vec, now_str = _make_synthetic_corpus(150, dim=32, n_sessions=15)
@@ -1727,5 +1745,66 @@ def test_track2_unified5_b0_plus_f011_xday_rsa_end_to_end(monkeypatch: pytest.Mo
     assert meta_d2_f011.get("r5_d2_active") is True
     assert meta_d2_f011.get("sem_rsa", {}).get("applied") is True
     assert all(math.isfinite(v) for v in scores_d2_f011.values())
+
+
+def test_track2_episode_temporal_anchor_and_bracket_pair_recovery():
+    """Verify (1) same-session dual-hit bracket-pair recovery outside Stage-1 Top-40, and
+    (2) temporal_due / high-temporal-score anchors seed episode_cluster + dense elastic borrow."""
+    dim = 32
+    n = 360
+    dt0 = datetime(2026, 1, 1, 9, 0, 0, tzinfo=timezone.utc)
+    q_vec = _unit_vec(4242, dim)
+    turns: list[dict] = []
+    vecs = np.zeros((n, dim), dtype=np.float64)
+
+    # First 55 turns sit in Stage-1 Top-40+ with high dense cosine in other sessions
+    for i in range(1, n + 1):
+        # Put 140 turns inside March 2026 so an explicit March 2026 query triggers dense_temporal_match (>=120)
+        if i <= 140:
+            dt = datetime(2026, 3, 1 + (i % 28), 10, 0, 0, tzinfo=timezone.utc)
+        else:
+            dt = dt0 + timedelta(days=(i % 40))
+        ts = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        sess = f"s_{(i - 1) // 6 + 1}"
+        u = f"Background log entry {i} general status"
+        v = _unit_vec(2000 + i, dim)
+        if i <= 55:
+            v = 0.85 * q_vec + 0.15 * v
+            v /= np.linalg.norm(v)
+        turns.append(_make_turn(i, session=sess, ts=ts, user=u, assistant="Ack."))
+        vecs[i - 1] = v
+
+    # Place a same-session dual-hit bracket pair at turns 301 & 303 (outside Stage-1 Top-40!)
+    # sandwiching turn 302 (which has low dense cosine and zero lexical overlap with query)
+    for tid in (301, 302, 303):
+        turns[tid - 1]["session"] = "s_bracket"
+        turns[tid - 1]["session_id"] = "s_bracket"
+    turns[300]["user"] = "QuartzBeacon bracket anchor start update"
+    turns[301]["user"] = "Completely unrelated filler phrase with zero overlap"
+    turns[302]["user"] = "QuartzBeacon bracket anchor end update"
+    # Give 301 and 303 moderate dense cosine (rank ~60-90, inside base_core=184, outside stage1[:40])
+    for tid in (301, 303):
+        v = 0.62 * q_vec + 0.38 * _unit_vec(9000 + tid, dim)
+        vecs[tid - 1] = v / np.linalg.norm(v)
+    # Give sandwiched 302 near-orthogonal vector to q_vec so ONLY bracket gap-fill can rescue it
+    v_orth = _unit_vec(9999, dim)
+    v_orth = v_orth - np.dot(v_orth, q_vec) * q_vec
+    vecs[301] = v_orth / np.linalg.norm(v_orth)
+
+    now_str = "2026-04-05T12:00:00Z"
+    u_idx = UnifiedRecallIndex(turns, vecs)
+
+    # 1. Non-explicit-time query: bracket pair (301, 303) MUST rescue sandwiched turn 302 via episode_spine
+    res_br = u_idx.retrieve("QuartzBeacon update", q_vec, now_str, cfg=UnifiedRecallConfig.for_pool(240))
+    assert res_br.pool_size == 240
+    assert sum(res_br.track_counts.values()) == 240
+    assert 302 in set(res_br.turn_ids), "Same-session dual-hit bracket pair failed to rescue sandwiched turn 302"
+
+    # 2. Dense explicit-time query (>=120 turns in March 2026): triggers elastic borrow (t4a <= 88, sum == 240)
+    res_dense_t = u_idx.retrieve("What happened in March 2026?", q_vec, now_str, cfg=UnifiedRecallConfig.for_pool(240))
+    assert res_dense_t.pool_size == 240
+    assert sum(res_dense_t.track_counts.values()) == 240
+    assert res_dense_t.track_counts["temporal_due"] > 64  # Elastic temporal borrow activated on dense window
+
 
 

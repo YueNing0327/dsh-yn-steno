@@ -251,11 +251,11 @@ def get_unified_t5_quota_240(env: Mapping[str, str] | None = None) -> int:
     src = _resolve_steno_35_env(env)
     raw = src.get(ENV_T5_QUOTA_240)
     if raw is None or not str(raw).strip():
-        return 32
+        return 36
     try:
         return max(0, min(80, int(str(raw).strip())))
     except ValueError:
-        return 32
+        return 36
 
 
 @dataclass(frozen=True)
@@ -320,9 +320,10 @@ def compute_unified_quotas(
     has_explicit_q_time: bool,
     has_ordering_cue: bool,
     has_broad_eligible: bool,
+    dense_temporal_match: bool = False,
     drop_tracks: frozenset[str] = frozenset(),
     explicit_temp_quota_240: int = 64,
-    t5_quota_240: int = 32,
+    t5_quota_240: int = 36,
     recency_k: int = 2,
     ordering_cue_max_seats: int = 10,
     broad_max_seats: int = 6,
@@ -359,19 +360,27 @@ def compute_unified_quotas(
 
     if has_explicit_q_time:
         if tp >= 240:
-            q_t3 = 20
-            q_t4a = exp_q240
-            # At default 64, 20 + 64 + 24 = 108 -> Core-2 = 132 (exact 55% floor)
-            default_t5 = 24 if exp_q240 == 64 else 26
-            q_t5 = min(default_t5, t5_q240)
+            if dense_temporal_match and exp_q240 == 64:
+                # Density-aware elastic temporal borrow when >=120 turns fall inside the explicit
+                # temporal window (e.g. full-month/year query on a multi-thousand-turn log):
+                # 10 (T3) + 88 (T4A) + 46 (T5) = 144 -> Core-2 = 96 (40%, ~1.66x RC2's 58).
+                q_t3 = 10
+                q_t4a = 88
+                q_t5 = min(46, max(t5_q240, 46) if t5_q240 >= 32 else t5_q240)
+            else:
+                q_t3 = 20
+                q_t4a = exp_q240
+                # Standard explicit-time @240: 20 + 64 + 24 = 108 -> Core-2 = 132 (exact 55% floor)
+                default_t5 = 24 if exp_q240 == 64 else 26
+                q_t5 = min(default_t5, t5_q240)
         elif tp >= 180:
-            q_t3 = 16
-            q_t4a = 42
-            q_t5 = min(18, t5_q240)
+            q_t3 = 12 if dense_temporal_match else 16
+            q_t4a = 52 if dense_temporal_match else 42
+            q_t5 = min(26 if dense_temporal_match else 18, t5_q240)
         elif tp >= 120:
-            q_t3 = 10
-            q_t4a = 24
-            q_t5 = min(12, t5_q240)
+            q_t3 = 8 if dense_temporal_match else 10
+            q_t4a = 28 if dense_temporal_match else 24
+            q_t5 = min(16 if dense_temporal_match else 12, t5_q240)
         else:
             scale = tp / 120.0
             q_t3 = int(round(10 * scale))
@@ -379,11 +388,11 @@ def compute_unified_quotas(
             q_t5 = int(round(12 * scale))
     else:
         if tp >= 240:
-            q_t3 = 26
+            q_t3 = 20
             q_t4a = ord_cap if has_ordering_cue else 0
             q_t5 = t5_q240
         elif tp >= 180:
-            q_t3 = 20
+            q_t3 = 18
             q_t4a = ord_cap if has_ordering_cue else 0
             q_t5 = min(34, t5_q240)
         elif tp >= 120:
@@ -417,11 +426,15 @@ def compute_unified_quotas(
     ):
         q_t5 = 0
 
-    # Enforce Core-2 >= 55% floor (except explicit T4A > 64 ablation at @240 where user requests e.g. 101)
+    # Enforce Core-2 >= 55% floor on standard queries; allow elastic temporal borrow when explicit
+    # query time anchors match a dense temporal window (>=120 turns) or explicit >64 ablation at @240.
     allow_wide_temp_ablation = bool(has_explicit_q_time and tp >= 240 and exp_q240 > 64 and eff_max >= 240)
-    min_core = max(1, eff_max - (q_t3 + q_t4a + q_t5)) if allow_wide_temp_ablation else max(
-        1, int(math.ceil(0.55 * eff_max))
-    )
+    if allow_wide_temp_ablation:
+        min_core = max(1, eff_max - (q_t3 + q_t4a + q_t5))
+    elif has_explicit_q_time and dense_temporal_match and tp >= 240:
+        min_core = max(1, int(math.ceil(0.40 * eff_max)))
+    else:
+        min_core = max(1, int(math.ceil(0.55 * eff_max)))
     max_aux = max(0, eff_max - min_core)
     aux_sum = q_t3 + q_t4a + q_t5
     if aux_sum > max_aux and aux_sum > 0:
@@ -459,7 +472,7 @@ def compute_unified_quotas(
     elif "episode_spine" in dropped:
         q_ctx = rem_after_broad
     else:
-        q_ctx = min(max(2, rem_after_broad // 4), rem_after_broad)
+        q_ctx = min(min(5, max(2, rem_after_broad // 6)), rem_after_broad)
     q_ep_spine = 0 if ("episode_spine" in dropped) else max(0, rem_after_broad - q_ctx)
 
     return {
@@ -2018,6 +2031,39 @@ class UnifiedRecallIndex:
             and (has_broad_cue or (sess_entropy >= cfg.broad_entropy_threshold))
         )
 
+        # Density-aware temporal match check (<0.1ms O(N) integer scan): distinguish dense
+        # full-month/year intervals (>=120 exact matching turns) from sparse/future intervals.
+        dense_temporal_match = False
+        if has_explicit_q_time and target_pool >= 120:
+            ivs = q_anc.get("intervals") or ()
+            q_months = set(q_anc.get("months") or ())
+            q_years = set(q_anc.get("years") or ())
+            q_wds = set(q_anc.get("weekdays") or ())
+            utt_ord = snap.temporal.utt_ord
+            utt_month = snap.temporal.utt_month
+            utt_year = snap.temporal.utt_year
+            utt_wd = snap.temporal.utt_weekday
+            t_match_cnt = 0
+            for i_t in range(n_docs):
+                o_t = utt_ord[i_t]
+                hit_t = False
+                if o_t is not None and ivs:
+                    for iv in ivs:
+                        if iv[0] <= o_t <= iv[1]:
+                            hit_t = True
+                            break
+                if not hit_t and q_months and utt_month[i_t] in q_months:
+                    hit_t = True
+                if not hit_t and q_years and utt_year[i_t] in q_years:
+                    hit_t = True
+                if not hit_t and q_wds and utt_wd[i_t] in q_wds:
+                    hit_t = True
+                if hit_t:
+                    t_match_cnt += 1
+                    if t_match_cnt >= 120:
+                        dense_temporal_match = True
+                        break
+
         # Compute exact closed-form quotas summing to max_pool
         uq = compute_unified_quotas(
             target_pool,
@@ -2025,6 +2071,7 @@ class UnifiedRecallIndex:
             has_explicit_q_time=has_explicit_q_time,
             has_ordering_cue=is_ordering_q,
             has_broad_eligible=broad_eligible,
+            dense_temporal_match=dense_temporal_match,
             drop_tracks=dropped,
             explicit_temp_quota_240=cfg.resolved_temp_quota_240(),
             t5_quota_240=cfg.resolved_t5_quota_240(),
@@ -2226,16 +2273,47 @@ class UnifiedRecallIndex:
             else min(max(q_ep_spine, q_t5 - t5_used - q_broad), max(0, q_t5 - t5_used))
         )
         if eff_q_ep_spine > 0:
-            q_ep_part = max(1, (eff_q_ep_spine * 2) // 3)
+            q_ep_part = max(1, eff_q_ep_spine - min(5, eff_q_ep_spine // 5))
+            # Map unified T4A (`temporal_due` / `ordering_cue` / high temporal match) -> `temporal`,
+            # and promote verified orthogonal multi-track anchors in multi-hit sessions (`>=2` hits,
+            # enabling 3A bracket gap-fill without flooding singletons) + Top-8 T3 entity bridges.
+            ep_entry_source: dict[int, str] = {}
+            ep_aux_anchor_scores: dict[int, float] = {}
+            max_act = max(act_map.values()) if act_map else 0.0
+            anchor_k = 40 if target_pool >= 240 else (28 if target_pool >= 180 else 20)
+            s1_head = set(stage1_order[:anchor_k])
+            sess_sel_cnt = Counter(snap.turn_sessions[loc] for loc in selected_set)
+            t3_singletons: list[tuple[float, int]] = []
+            for loc in selected_set:
+                es = entry_source.get(loc, "")
+                if es in ("temporal_due", "ordering_cue", "temporal") or float(temp_score_map.get(loc, 0.0)) >= 0.50:
+                    ep_entry_source[loc] = "temporal"
+                else:
+                    ep_entry_source[loc] = es
+                    if (not has_explicit_q_time) and (loc not in s1_head):
+                        in_d = loc in dense_top_set
+                        in_l = loc in lex_top_set
+                        act_v = float(act_map.get(loc, 0.0))
+                        act_n = (act_v / max_act) if max_act > 1e-9 else 0.0
+                        if in_d and in_l and sess_sel_cnt[snap.turn_sessions[loc]] >= 2:
+                            ep_entry_source[loc] = "facet_rescue"
+                            ep_aux_anchor_scores[loc] = max(0.55, min(1.0, 0.65 * float(base_rel[loc]) + 0.35 * act_n))
+                        elif es == "entity_event_2hop" and act_v > 0.0:
+                            t3_singletons.append((0.40 * float(base_rel[loc]) + 0.60 * act_n, loc))
+            if not has_explicit_q_time:
+                t3_singletons.sort(key=lambda kv: (-kv[0], kv[1]))
+                for raw_sc, loc in t3_singletons[:8]:
+                    ep_entry_source[loc] = "facet_rescue"
+                    ep_aux_anchor_scores[loc] = min(1.0, 0.50 + 0.40 * raw_sc)
             ep_cands, ep_cluster_score_map, ep_ih = retrieve_episode_cluster_rc2(
                 aux,
                 base_rel,
                 ctx_blend,
                 stage1_order,
                 selected_set,
-                entry_source,
+                ep_entry_source,
                 temp_score_map,
-                {},
+                ep_aux_anchor_scores,
                 target_pool=target_pool,
                 has_explicit_q_time=has_explicit_q_time,
                 max_candidates=q_ep_part,
