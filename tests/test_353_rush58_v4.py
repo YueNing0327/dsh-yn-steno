@@ -492,19 +492,19 @@ def test_v4_due_precise_activation_proactive_greeting_and_multiturn_ot(monkeypat
     out_view, ranked = due_req.apply(view, view.query, base_scores, {})
 
     assert ranked is not None
-    # Both real user dialogue turns in ot=[12, 14] are boosted (not the _note_body note!)
+    # Primary real user dialogue turn in ot=[12, 14] is boosted (ot[-1] = t14, never _note_body,
+    # max 1 turn per ev to avoid flooding tight budgets).
     assert "t14" in ranked
-    assert "t12" in ranked
+    assert "t12" not in ranked
     assert "n_dental" not in ranked
     assert ranked["t14"] == pytest.approx(1.20 + 0.30, abs=1e-6)
-    assert ranked["t12"] == pytest.approx(1.20 + 0.298, abs=1e-6)
 
-    # Standard light clue only on primary ot turn (no duplicate clue on t12, no custom C-banner)
+    # Standard light clue uses real user turn verbatim (NEVER LLM-paraphrased note text!)
     out_by_id = {r.record_id: r for r in out_view.records}
     assert out_by_id["t14"].extra["_due_hit"] is True
     assert out_by_id["t14"].extra["date_clue_text"].startswith(f"[{TODAY_ISO} (今日事项)] ")
-    assert out_by_id["t12"].extra["_due_hit"] is True
-    assert out_by_id["t12"].extra["date_clue_text"] == ""
+    assert "嗯对，就是复查矫正器那件事" in out_by_id["t14"].extra["date_clue_text"]
+    assert "定于2026-05-06" not in out_by_id["t14"].extra["date_clue_text"]
 
     # End-to-end single-query pipeline (with and without DueRequest)
     for use_req in (True, False):
@@ -521,7 +521,6 @@ def test_v4_due_precise_activation_proactive_greeting_and_multiturn_ot(monkeypat
         )
         assert receipt.commit_ok
         assert "t14" in receipt.trace.l2_primary_ids
-        assert "t12" in receipt.trace.l2_primary_ids
         assert "矫正器" in receipt.text
 
     # End-to-end multi-query pipeline
@@ -543,7 +542,7 @@ def test_v4_due_precise_activation_proactive_greeting_and_multiturn_ot(monkeypat
 # 4. Preserve Native Valid Hits + No Double-Stack + Cap 3 Distinct evs/day
 # ---------------------------------------------------------------------------
 
-def test_v4_due_preserves_native_hits_no_stack_and_cap_3_evs(monkeypatch):
+def test_v4_due_preserves_native_hits_no_stack_and_cap_1_ev(monkeypatch):
     monkeypatch.setenv(ENV_V4_DUE_INDEX, "1")
 
     records = [
@@ -562,10 +561,10 @@ def test_v4_due_preserves_native_hits_no_stack_and_cap_3_evs(monkeypatch):
             due={"d": TODAY_ISO, "s": "active"},
             ts="2026-05-01T09:00:00+08:00",
         ),
-        # Four colloquial turns missed by native parser, covered by 4 distinct v4 evs
-        _turn(11, user="物业说节后第一天来检修水表。", ts="2026-05-01T10:00:00+08:00"),
+        # Four colloquial strict-commitment turns missed by native parser, covered by 4 distinct v4 evs
+        _turn(11, user="物业已确认节后第一天预约上门体检水表。", ts="2026-05-01T10:00:00+08:00"),
         _turn(12, user="快递驿站那件包裹节后第一天截止保管。", ts="2026-05-01T11:00:00+08:00"),
-        _turn(13, user="图书馆借的参考书节后第一天要归还。", ts="2026-05-01T12:00:00+08:00"),
+        _turn(13, user="图书馆借的参考书节后第一天到期归还。", ts="2026-05-01T12:00:00+08:00"),
         _turn(14, user="车库月卡续费也是节后第一天到期。", ts="2026-05-01T13:00:00+08:00"),
         _turn(16, user="收到，先忙其他事。", ts="2026-05-01T14:00:00+08:00"),
         _v4_note("n_ev1", ev="ev_water", fc="due", ot=[11], publish_seq=11, item="水表检修", text="2026-05-06检修水表。", due={"d": TODAY_ISO, "s": "active"}),
@@ -582,14 +581,46 @@ def test_v4_due_preserves_native_hits_no_stack_and_cap_3_evs(monkeypatch):
     # Native hits preserved untouched above v4 incremental hits
     assert ranked["t5"] >= 2.49
     assert ranked["t8"] >= 2.49
-    # Exactly 3 of the 4 non-native v4 events are added (newest publish_seq: t14, t13, t12; t11 capped)
+    # Tightened high-precision cap: at most 1 incremental v4 event added per query (newest publish_seq: t14)
     added_v4 = [rid for rid in ("t11", "t12", "t13", "t14") if rid in ranked]
-    assert len(added_v4) == 3
-    assert set(added_v4) == {"t14", "t13", "t12"}
-    assert "t11" not in ranked
+    assert added_v4 == ["t14"]
     assert ranked["t14"] == pytest.approx(2.30, abs=1e-6)
-    assert ranked["t13"] == pytest.approx(2.29, abs=1e-6)
-    assert ranked["t12"] == pytest.approx(2.28, abs=1e-6)
+
+
+def test_v4_due_precision_gates_suppress_same_day_next_day_non_due_and_paraphrase_leak(monkeypatch):
+    monkeypatch.setenv(ENV_V4_DUE_INDEX, "1")
+
+    records = [
+        _turn(1, user="平时喝乌龙茶。", ts="2026-05-01T08:00:00+08:00"),
+        # Same-day delta=0 -> MUST NOT activate
+        _turn(2, user="今天下午有个会议预约。", ts="2026-05-06T08:00:00+08:00"),
+        # Casual next-day delta=1 -> MUST NOT activate
+        _turn(3, user="明天上午预约去取一下东西。", ts="2026-05-05T16:00:00+08:00"),
+        # Non-due facet fc="fact" -> MUST NOT activate
+        _turn(4, user="节后头一天是公司周年纪念日预约参观。", ts="2026-05-01T09:00:00+08:00"),
+        # Tentative hedge -> MUST NOT activate
+        _turn(5, user="节后头一天说不定去复查，看情况再说。", ts="2026-05-01T09:30:00+08:00"),
+        # Valid high-precision delta>=2 commitment whose note contains a synthetic token absent from user turn
+        _turn(6, user="节后头一天上午十点预约去牙科复查。", ts="2026-05-01T10:00:00+08:00"),
+        _v4_note("n_d0", ev="ev_d0", fc="due", ot=[2], publish_seq=2, item="今日会", text="2026-05-06开会。", due={"d": TODAY_ISO, "s": "active"}, ts="2026-05-06T08:00:00+08:00"),
+        _v4_note("n_d1", ev="ev_d1", fc="due", ot=[3], publish_seq=3, item="明日取件", text="2026-05-06取件。", due={"d": TODAY_ISO, "s": "active"}, ts="2026-05-05T16:00:00+08:00"),
+        _v4_note("n_fact", ev="ev_fact", fc="fact", ot=[4], publish_seq=4, item="周年日", text="2026-05-06周年日。", due={"d": TODAY_ISO, "s": "active"}, ts="2026-05-01T09:00:00+08:00"),
+        _v4_note("n_hedge", ev="ev_hedge", fc="due", ot=[5], publish_seq=5, item="待定复查", text="2026-05-06复查。", due={"d": TODAY_ISO, "s": "active"}, ts="2026-05-01T09:30:00+08:00"),
+        _v4_note("n_valid", ev="ev_valid", fc="due", ot=[6], publish_seq=6, item="牙科复查", text="PARAPHRASE_ONLY_TOKEN 2026-05-06牙科复查。", due={"d": TODAY_ISO, "s": "active"}, ts="2026-05-01T10:00:00+08:00"),
+    ]
+    view = build_authorized_view(query="早上好", raw_records=records, now=NOW_TODAY_DT, cutoff_turn=10)
+    due_req = DueRequest(DueSnapshotCache(), NOW_TODAY_DT, "daily")
+    out_view, ranked = due_req.apply(view, view.query, {"t1": 1.0}, {})
+
+    assert "t6" in ranked
+    assert "t2" not in ranked
+    assert "t3" not in ranked
+    assert "t4" not in ranked
+    assert "t5" not in ranked
+    # Clue MUST use real user turn verbatim, never LLM-paraphrased note token!
+    out_by_id = {r.record_id: r for r in out_view.records}
+    assert "PARAPHRASE_ONLY_TOKEN" not in out_by_id["t6"].extra["date_clue_text"]
+    assert "牙科复查" in out_by_id["t6"].extra["date_clue_text"]
 
 
 # ---------------------------------------------------------------------------

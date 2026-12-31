@@ -59,8 +59,11 @@ _CANCEL_OPS = frozenset({"cancel", "drop", "retract", "delete", "revoke"})
 _CANCEL_STATUSES = frozenset({"cancelled", "canceled", "dropped", "done", "completed", "revoked"})
 _BRIDGE_UPDATE_OPS = frozenset({"edit", "replace", "cancel", "retract", "drop", "update"})
 
-MAX_V4_DUE_EVENTS_PER_DAY = 3
-MAX_V4_DUE_TURNS_PER_EVENT = 2
+MAX_V4_DUE_EVENTS_PER_DAY = 1
+MAX_V4_DUE_TURNS_PER_EVENT = 1
+MAX_COMBINED_DUE_HITS = 3
+MIN_V4_DUE_LEAD_DAYS = 2
+MAX_V4_DUE_LEAD_DAYS = 400
 V4_DUE_INCREMENTAL_BOOST = 0.30
 
 MAX_V4_BRIDGE_ITEMS = 2
@@ -306,18 +309,110 @@ def _is_real_dialogue_record(rec: AuthorizedRecord) -> bool:
     return bool((rec.user_text and rec.user_text.strip()) or (rec.assistant_text and rec.assistant_text.strip()))
 
 
-def _note_summary_text(note_rec: AuthorizedRecord, fallback_rec: AuthorizedRecord | None) -> str:
+def _clue_summary_text(fallback_rec: AuthorizedRecord | None, note_rec: AuthorizedRecord) -> str:
+    """Build concise light-clue summary strictly preferring real user turn verbatim.
+
+    Enforces Write-10 v4's "never replace spoken verbatim with LLM note paraphrase"
+    invariant so paraphrased tokens from notes never leak into `p2_date_clues`.
+    """
+    if fallback_rec is not None:
+        u = (fallback_rec.user_text or "").strip()
+        if u:
+            return u[:80]
     raw = (note_rec.raw_text or "").strip()
     if raw:
         return raw[:80]
     item = _coerce_str(note_rec.extra.get("five4_item")) or ""
     if item:
         return item[:80]
-    if fallback_rec is not None:
-        u = (fallback_rec.user_text or fallback_rec.raw_text or "").strip()
-        if u:
-            return u[:80]
     return note_rec.record_id
+
+
+def _is_high_precision_due_activation(
+    latest_due: _V4NoteEntry,
+    all_ev_entries: Sequence[_V4NoteEntry],
+    dialogue_by_id: Mapping[str, AuthorizedRecord],
+    due_date_iso: str,
+) -> bool:
+    """High-precision filter preventing casual same-day / next-day / non-commitment over-triggering.
+
+    Invariants:
+    1. Strict facet `fc == "due"` (never activate `fact`/`log`/`pref`/`rule`/`rel`).
+    2. Prospective lead time `2 <= (due_date - spoken_date).days <= 400` (eliminates
+       same-day `delta=0` and casual "tomorrow..." `delta=1` chatter while matching
+       native `DueTimeIndex`'s `min_delta=2` for non-explicit-syntax dates).
+    3. Verbatim commitment signal (`_STRICT_SCHED_RE`, `_BOOKED`, `_DEADLINE`, or `_DELEGATE`)
+       on the resolved user turns (or earlier turns of the same `ev` when `due.s == "rescheduled"`),
+       with zero past-recap / tentative-hedge / hypothetical / cancel / inactive phrasing
+       on the latest due turn.
+    """
+    if latest_due.fc != "due":
+        return False
+
+    sp_dt = parse_iso_timestamp(latest_due.rec.timestamp)
+    if sp_dt is None:
+        return False
+    try:
+        due_d = date.fromisoformat(due_date_iso)
+    except ValueError:
+        return False
+    delta_days = (due_d - sp_dt.date()).days
+    if delta_days < MIN_V4_DUE_LEAD_DAYS or delta_days > MAX_V4_DUE_LEAD_DAYS:
+        return False
+
+    from .clockwork_gate import _BOOKED, _DEADLINE, _DELEGATE, _INACTIVE
+    from .due_time_index import (
+        _CANCEL_CUE_RE,
+        _PURE_DATE_PAST_RECAP_RE,
+        _STRICT_SCHED_RE,
+        _TENTATIVE_HEDGE_RE,
+        _is_hypothetical_text,
+    )
+
+    latest_texts = [
+        dialogue_by_id[rid].user_text
+        for rid in latest_due.resolved_user_rids
+        if rid in dialogue_by_id and dialogue_by_id[rid].user_text
+    ]
+    latest_join = "\n".join(latest_texts) if latest_texts else (latest_due.rec.raw_text or "")
+    if not latest_join.strip():
+        return False
+
+    if (
+        _PURE_DATE_PAST_RECAP_RE.search(latest_join)
+        or _TENTATIVE_HEDGE_RE.search(latest_join)
+        or _is_hypothetical_text(latest_join)
+        or _CANCEL_CUE_RE.search(latest_join)
+        or _INACTIVE.search(latest_join)
+    ):
+        return False
+
+    def _has_commitment_cue(txt: str) -> bool:
+        return bool(
+            _STRICT_SCHED_RE.search(txt)
+            or _BOOKED.search(txt)
+            or _DEADLINE.search(txt)
+            or _DELEGATE.search(txt)
+        )
+
+    if _has_commitment_cue(latest_join):
+        return True
+
+    # Rescheduled appointments often say e.g. "顺延两天到周五早上再开" without repeating
+    # the original event noun; inherit verified commitment cue from earlier turns of the same ev.
+    if latest_due.due is not None and latest_due.due.get("s") == "rescheduled":
+        for prev_e in all_ev_entries:
+            if prev_e is latest_due:
+                continue
+            prev_texts = [
+                dialogue_by_id[rid].user_text
+                for rid in prev_e.resolved_user_rids
+                if rid in dialogue_by_id and dialogue_by_id[rid].user_text
+            ]
+            if prev_texts and _has_commitment_cue("\n".join(prev_texts)):
+                return True
+
+    return False
 
 
 def build_v4_event_index(
@@ -548,18 +643,20 @@ def build_v4_event_index(
                 and ldue is not None
                 and ldue["s"] in ("active", "rescheduled")
                 and ldue["d"] == today_iso
+                and _is_high_precision_due_activation(latest_due, entries, dialogue_by_id, today_iso)
             ):
                 active_today = True
-                # Prefer real user dialogue turns from ot (up to 2), fallback to note itself
+                # Prefer primary real user dialogue turn from ot (ot[-1], max 1 turn), fallback to note
                 if latest_due.resolved_user_rids:
                     ev_active_targets = latest_due.resolved_user_rids[:MAX_V4_DUE_TURNS_PER_EVENT]
+                    active_today_targets_all.update(latest_due.resolved_user_rids)
                 else:
                     ev_active_targets = (latest_due.rec.record_id,)
-                active_today_targets_all.update(ev_active_targets)
+                    active_today_targets_all.update(ev_active_targets)
                 active_today_targets_all.add(latest_due.rec.record_id)
 
                 primary_fb = dialogue_by_id.get(ev_active_targets[0]) if ev_active_targets else None
-                summary = _note_summary_text(latest_due.rec, primary_fb)
+                summary = _clue_summary_text(primary_fb, latest_due.rec)
                 clue_text = f"[{today_iso} (今日事项)] {summary}"
                 activations.append(
                     V4DueActivation(
@@ -682,10 +779,12 @@ def apply_v4_due_incremental(
     native_dialogue_hits = native_hit_rids & set(v4_idx.dialogue_records_by_id.keys())
     blocked = exclude_ids | v4_idx.retracted_ids
     peak_base = max((base_scores or {}).values(), default=1.0)
+    combined_room = max(0, MAX_COMBINED_DUE_HITS - len(native_hit_rids))
+    eff_max_events = min(max_events, combined_room)
 
     added_evs = 0
     for act in v4_idx.active_today_activations:
-        if added_evs >= max_events:
+        if added_evs >= eff_max_events:
             break
         # Do not stack if native DueTimeIndex already hit a real dialogue turn of this ev
         # (or already hit all target_rids when no real turn exists).
