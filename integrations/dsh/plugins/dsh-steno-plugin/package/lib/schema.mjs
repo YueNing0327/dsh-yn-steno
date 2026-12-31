@@ -190,12 +190,12 @@ export const CONFIG_JSON_SCHEMA = Object.freeze({
     enableHotTool: {
       type: 'boolean',
       default: true,
-      description: 'Expose the read-only steno_hot tool',
+      description: 'Expose steno_hot (read) and, when writes are enabled, steno_hot_write (disk-only hot-layer persistence)',
     },
     enableWriteTools: {
       type: 'boolean',
       default: true,
-      description: 'Expose steno_write for creating (never overwriting) memory notes and summaries',
+      description: 'Expose steno_write (create-only notes) and steno_hot_write (disk-only hot-layer updates)',
     },
     enableQueryGuide: {
       type: 'boolean',

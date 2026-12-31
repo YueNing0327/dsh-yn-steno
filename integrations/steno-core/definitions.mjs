@@ -45,7 +45,7 @@ export function getToolDefinitions({
     if (key === 'write') inputSchema.oneOf = modes.map(fields => ({ required: fields }));
     tools.push({
       name: names('steno_' + key, legacy), description: names(description, legacy), inputSchema,
-      annotations: { readOnlyHint: key !== 'write', openWorldHint: key === 'search' },
+      annotations: { readOnlyHint: key !== 'write' && key !== 'hot_write', openWorldHint: key === 'search' },
     });
   }
   add('search', buildSearchToolDescription({ customQueryGuide }), {
@@ -86,6 +86,33 @@ export function getToolDefinitions({
   });
   if (enableHotTool) add('hot', '只读已发布的画像、规则和关联事实，按 ID 或词过滤。Read published persona, rules and related facts; filter by ID or keyword.', {
     query: text(4096, '关键词或 ID，留空取全部 / Keyword or ID; omit for all.'),
+  });
+  if (enableHotTool && enableWriteTools) add('hot_write', [
+    '向热层原子写入、更新、替换（supersedes）、撤回（action="remove"）或回滚（action="rollback"）规则、公共记忆或画像条目。',
+    '仅落盘到热层文件，不刷新当前会话已注入上下文与前缀缓存，留待下次新会话自然生效。不要写凭证，超 token 预算会拦截报错。',
+    'Atomically persist hot-layer entries (rules/public/persona): upsert, supersede, remove, or rollback. Disk-only persistence; never refreshes current-session injected context or prefix cache (effective on next session). No credentials; enforces hotMaxTokens.',
+  ].join(' '), {
+    action: { type: 'string', enum: ['upsert', 'remove', 'rollback'], description: '操作：upsert（默认，新增或更新）、remove（撤回）、rollback（回滚）/ Operation: upsert (default), remove, or rollback.' },
+    section: { type: 'string', enum: ['rules', 'public', 'persona'], description: '目标池：rules（默认）、public、persona / Target hot pool: rules (default), public, or persona.' },
+    id: { ...text(64, '条目 ID（新增可省略自动生成；更新/撤回/回滚可指定）/ Entry ID (auto-generated on create if omitted).'), pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' },
+    supersedes: { ...text(64, '要替换或更新的旧条目 ID / Prior entry ID to supersede or update.'), pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' },
+    priority: number(4, '优先级 1–4（越小越靠前）/ Priority 1–4 (lower ranks higher).'),
+    scene: text(200, '规则适用场景（rules 字段）/ Applicability scene for rules.'),
+    title: text(200, '简便标题（自动映射到 scene/title/who）/ Shorthand title mapped to scene/title/who.'),
+    constraint: text(1000, '规则约束正文（rules/public 字段）/ Core rule constraint or fact text.'),
+    rule: text(1000, '简便写法，自动映射到 constraint / Shorthand alias for constraint.'),
+    anchor: text(200, '依据/来源/日期锚点（省略自动填日期）/ Source/date anchor (defaults to current date).'),
+    fact: text(1000, '公共记忆正文（public 字段）/ Fact text for public entries.'),
+    text: text(1000, '简便文本，自动映射到 fact/constraint / Shorthand text alias for fact/constraint.'),
+    who: text(120, '人物称呼（persona 字段）/ Persona name/label.'),
+    role: text(200, '人物角色（persona 字段）/ Persona role.'),
+    taboo: text(400, '人物禁区（persona 字段）/ Persona taboo/avoidances.'),
+    focus: text(400, '人物关注点（persona 字段）/ Persona focus.'),
+    related: {
+      type: 'array', minItems: 1, maxItems: 32, items: text(64, '关联条目 ID / Related entry ID.'),
+      description: '关联的画像或规则 ID 列表 / Related persona or rule IDs.',
+    },
+    reason: text(200, '可选变更备注（写入历史记录用于回滚审计）/ Optional audit note recorded in rollback history.'),
   });
   return structuredClone(tools);
 }

@@ -246,10 +246,10 @@ test('both installed entry points have a self-contained, identical core and a si
       assert.equal(run.status, 0, run.stderr);
       const [init, list, denied] = run.stdout.trimEnd().split('\n').map(line => JSON.parse(line).result);
       assert.equal(init.serverInfo.name, 'Steno');
-      assert.equal(list.tools.length, host === 'codex' ? 12 : 6);
+      assert.equal(list.tools.length, host === 'codex' ? 13 : 7);
       assert.ok(list.tools.every(tool => tool.name.startsWith(legacy ? 'reme_' : 'steno_') || tool.name.startsWith('codex_')));
       assert.equal(denied.isError, true);
-      schemas.push(list.tools.slice(0, 6));
+      schemas.push(list.tools.slice(0, 7));
     }
     assert.deepEqual(schemas[0], schemas[1]);
   }

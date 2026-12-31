@@ -48,8 +48,29 @@ export function openRegistry(file, cwd, { fetchImpl } = {}) {
     }
     verifyToken(owner);
   }
+  const rawById = new Map(
+    (Array.isArray(document.spaces) ? document.spaces : [])
+      .filter(row => row && typeof row.id === 'string')
+      .map(row => [row.id.toLowerCase(), row]),
+  );
   for (const space of spaces) {
     if (space.invalidConfig) continue;
+    const rawRow = rawById.get(space.id.toLowerCase());
+    if (rawRow) {
+      if (rawRow.readOnly !== undefined && (typeof rawRow.readOnly !== 'boolean' || rawRow.readOnly === true)) {
+        space.readOnly = true;
+        space.enableWriteTools = false;
+      }
+      if (rawRow.enableWriteTools !== undefined && (typeof rawRow.enableWriteTools !== 'boolean' || rawRow.enableWriteTools === false)) {
+        space.enableWriteTools = false;
+      }
+      if (rawRow.hotDryRun === true) space.hotDryRun = true;
+      if (rawRow.hotEnabled === false) space.hotEnabled = false;
+      if (rawRow.enableHotTool === false) space.enableHotTool = false;
+      if (Number.isSafeInteger(rawRow.hotMaxTokens) && rawRow.hotMaxTokens >= 256 && rawRow.hotMaxTokens <= 32768) {
+        space.hotMaxTokens = rawRow.hotMaxTokens;
+      }
+    }
     space.client = new StenoClient(space, { fetchImpl });
     space.assertAvailable = () => {
       assertCurrent();

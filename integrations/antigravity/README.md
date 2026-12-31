@@ -2,7 +2,7 @@
 
 [中文说明](./README_ZH.md)
 
-Native Google Antigravity plugin packaging the shared `@steno/client-core` MCP server (six `steno_*` tools) together with root lifecycle hooks (`hooks.json`) for automatic Steno hot-layer mounting.
+Native Google Antigravity plugin packaging the shared `@steno/client-core` MCP server (seven `steno_*` tools) together with root lifecycle hooks (`hooks.json`) for automatic Steno hot-layer mounting.
 
 ## Why hooks are required
 
@@ -11,7 +11,7 @@ Antigravity native plugins strictly discover `hooks.json` at the plugin root (`<
 This plugin ships:
 
 - **`plugin.json`**: Native Antigravity plugin manifest.
-- **`mcp_config.json`**: Stdio MCP bridge exposing the six `steno_*` tools (`steno_search`, `steno_load`, `steno_write` eager; `steno_find`, `steno_list`, `steno_hot` on-demand).
+- **`mcp_config.json`**: Stdio MCP bridge exposing the seven `steno_*` tools (`steno_search`, `steno_load`, `steno_write`, `steno_hot_write` eager; `steno_find`, `steno_list`, `steno_hot` on-demand). `steno_hot_write` atomically persists hot-layer updates to disk for subsequent sessions without refreshing the active conversation's injected prompt.
 - **`hooks.json` + `hooks/inject.mjs`** (inject-once per conversation):
   - `SessionStart`: Injects the bound workspace's published hot layer once at conversation start via `injectSteps[{ systemMessage: { systemMessage } }]` and records `{ injected: true, binding }`.
   - `PreInvocation`: Fast-paths immediately when `invocationNum !== 0`, acts as a one-time fallback only if `SessionStart` was skipped or transiently unavailable, and stays completely silent (zero network I/O) once injected.

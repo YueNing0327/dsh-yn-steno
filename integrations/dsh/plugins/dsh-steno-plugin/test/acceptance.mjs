@@ -28,6 +28,7 @@ import {
   schema,
   TOOL_STENO_FIND,
   TOOL_STENO_HOT,
+  TOOL_STENO_HOT_WRITE,
   TOOL_STENO_LIST,
   TOOL_STENO_LOAD,
   TOOL_STENO_SEARCH,
@@ -246,7 +247,7 @@ await runCase('hygiene: zero hardcoded local absolute paths in package/', () => 
 });
 
 // 4. Unified steno_ tool prefix redline (static + runtime)
-await runCase('prefix-redline: all 6 tools use steno_ prefix and zero reme_ tools exist', async () => {
+await runCase('prefix-redline: all 7 tools use steno_ prefix and zero reme_ tools exist', async () => {
   const files = walkFiles(PACKAGE_DIR);
   for (const file of files) {
     const content = readFileSync(file, 'utf8');
@@ -261,7 +262,7 @@ await runCase('prefix-redline: all 6 tools use steno_ prefix and zero reme_ tool
     const legacy = createMockCtx({ baseDir: tempBase });
     await apply(legacy.ctx, { hotEnabled: false }, { env: { STENO_ENABLE_LEGACY_REME_ALIAS: '1' } });
     assert.deepEqual([...legacy.registeredTools.keys()].sort(), [
-      'reme_find', 'reme_hot', 'reme_list', 'reme_load', 'reme_search', 'reme_write',
+      'reme_find', 'reme_hot', 'reme_hot_write', 'reme_list', 'reme_load', 'reme_search', 'reme_write',
     ]);
     const names = [...registeredTools.keys()];
     for (const expected of [
@@ -271,10 +272,11 @@ await runCase('prefix-redline: all 6 tools use steno_ prefix and zero reme_ tool
       TOOL_STENO_LOAD,
       TOOL_STENO_WRITE,
       TOOL_STENO_HOT,
+      TOOL_STENO_HOT_WRITE,
     ]) {
       assert.ok(names.includes(expected), `Missing expected tool: ${expected}`);
     }
-    assert.equal(names.length, 6, `Expected 6 steno_ tools, got ${names.length}`);
+    assert.equal(names.length, 7, `Expected 7 steno_ tools, got ${names.length}`);
     for (const toolName of names) {
       assert.match(toolName, /^steno_[a-z0-9_]+$/, `Tool name violates steno_ prefix: ${toolName}`);
     }
@@ -607,6 +609,7 @@ await runCase('file-tools: steno_list, steno_load, steno_write create-only (/wri
       { fetchImpl, env: {} },
     );
     assert.equal(roMock.registeredTools.has(TOOL_STENO_WRITE), false);
+    assert.equal(roMock.registeredTools.has(TOOL_STENO_HOT_WRITE), false);
     assert.equal(roMock.registeredTools.has(TOOL_STENO_LIST), true);
     assert.equal(roMock.registeredTools.has(TOOL_STENO_LOAD), true);
   } finally {
@@ -752,6 +755,23 @@ await runCase('hot-layer: order 10300, interpolate:false, WeakMap snapshot, last
     writeHotPools(hotDir, { rules: [{ id: 'R2', priority: 1, scene: 'updated', constraint: 'updated', anchor: 'v2' }], persona: [] });
     assert.equal(JSON.parse(await hotTool.execute({ query: 'R2' })).rules[0].constraint, 'updated');
     assert.deepEqual(JSON.parse(await hotTool.execute({ query: 'R1' })).rules, []);
+
+    // steno_hot_write persists atomically to disk without invalidating sessionA's WeakMap snapshot
+    const hotWriteTool = registeredTools.get(TOOL_STENO_HOT_WRITE);
+    const hotWriteRes = JSON.parse(await hotWriteTool.execute({
+      title: 'No Refresh',
+      rule: 'Persist to disk for next session only',
+    }));
+    assert.equal(hotWriteRes.action, 'created');
+    assert.equal(hotWriteRes.id, 'R03');
+    assert.equal(hotWriteRes.effectiveFrom, 'next_session');
+    assert.equal(hotWriteRes.injectedRefresh, false);
+    // sessionA MUST retain its original WeakMap snapshot (prefix cache preserved)
+    assert.equal(hotSection.text({ session: sessionA, agent: { ctx: {} } }), textA1);
+    // Brand-new sessionD naturally picks up the newly persisted R03 rule via packHotLayer
+    const textD = hotSection.text({ session: { id: 'sess-D' }, agent: { ctx: {} } });
+    assert.ok(textD.includes('[R03][P2]'));
+    assert.ok(textD.includes('Persist to disk for next session only'));
 
     // Evidence log written without BOM
     const traceBuf = readFileSync(join(evidenceDir, 'injections.jsonl'));

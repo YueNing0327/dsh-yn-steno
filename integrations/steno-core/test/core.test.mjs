@@ -41,7 +41,7 @@ function fixture(t) {
 test('default closed definitions, neutral bilingual guidance, optional replacement namespace', () => {
   for (const legacy of [false, true]) {
     const tools = getToolDefinitions({ legacy });
-    assert.equal(tools.length, 6);
+    assert.equal(tools.length, 7);
     for (const tool of tools) {
       assert.equal(tool.name.startsWith(legacy ? 'reme_' : 'steno_'), true);
       assert.equal(tool.inputSchema.additionalProperties, false);
@@ -106,7 +106,7 @@ test('explicit one-way shared reads fail closed on owner outage; no server launc
   const request = () => call('steno_list', { readSpace: 'two' });
   assert.equal((await request()).isError, false);
   assert.deepEqual(calls.map(r => r.url), [spaces[0].endpoint + '/health_check', spaces[1].endpoint + '/list']);
-  for (const tool of ['steno_write', 'steno_hot']) assert.equal((await call(tool, { readSpace: 'two' })).isError, true);
+  for (const tool of ['steno_write', 'steno_hot', 'steno_hot_write']) assert.equal((await call(tool, { readSpace: 'two' })).isError, true);
   assert.equal((await open(spaces[1].workspaceDirs[0]).call('steno_list', { readSpace: 'one' })).isError, true);
   state.down = true;
   assert.equal((await request()).isError, true);

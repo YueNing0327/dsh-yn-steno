@@ -234,9 +234,11 @@ test('read-only spaces enforce consistent denial across capability, stenoRebuild
   assert.equal(toggleRO.ok, false);
   assert.equal(toggleRO.error.code, 'FORBIDDEN');
 
-  // 3. steno_write tool MUST ALSO reject read-only spaces without hitting backend
+  // 3. steno_write and steno_hot_write tools MUST ALSO reject read-only spaces without hitting backend
   const writeTool = host.tools.get('steno_write');
+  const hotWriteTool = host.tools.get('steno_hot_write');
   assert.ok(writeTool, 'steno_write tool should be registered');
+  assert.ok(hotWriteTool, 'steno_hot_write tool should be registered');
   for (const sess of [sessNoWrite, sessRO, sessMalformed]) {
     await assert.rejects(
       writeTool.execute(
@@ -244,6 +246,13 @@ test('read-only spaces enforce consistent denial across capability, stenoRebuild
         { agent: { session: sess }, signal: new AbortController().signal },
       ),
       /enabled local Steno space|rejected/i,
+    );
+    await assert.rejects(
+      hotWriteTool.execute(
+        { title: 'Blocked Hot', rule: 'Should never be written to read-only space.' },
+        { agent: { session: sess }, signal: new AbortController().signal },
+      ),
+      /read-only|disabled/i,
     );
   }
 

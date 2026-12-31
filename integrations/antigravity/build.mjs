@@ -71,6 +71,7 @@ export function buildAntigravityPlugin(destination, {
     [prefix + 'search']: { eager: true },
     [prefix + 'load']: { eager: true },
     [prefix + 'write']: { eager: true },
+    [prefix + 'hot_write']: { eager: true },
   };
   writeFileSync(join(destination, 'mcp_config.json'), JSON.stringify(mcp, null, 2) + '\n', { flag: 'wx' });
 

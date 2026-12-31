@@ -46,7 +46,7 @@ test('unconfigured stdio cannot execute either core or host calls; aliases repla
     const endpoint = createStdioEndpoint({
       file: '', legacy, extensions: () => ({ tools, call: () => assert.fail('extension reached') }),
     });
-    assert.equal(endpoint.tools.length, 7);
+    assert.equal(endpoint.tools.length, 8);
     const search = legacy ? 'reme_search' : 'steno_search';
     assert.equal(endpoint.tools[0].name, search);
     await assert.rejects(endpoint.call(search, { query: 'nothing' }), /binding/);

@@ -103,6 +103,7 @@ test('trusted identities only; prefix, subagent, false cwd and junction boundari
   const child = session('child', secondary.header.cwd, { origin: 'subagent' });
   await assert.rejects(execute(child), /rootAgentsOnly/);
   await assert.rejects(execute(child, {}, 'steno_hot'), /rootAgentsOnly/);
+  await assert.rejects(execute(child, { scene: 'x', constraint: 'y' }, 'steno_hot_write'), /rootAgentsOnly/);
   const redirect = join(dirs('a'), 'link');
   symlinkSync(dirs('ab'), redirect, 'junction');
   await assert.rejects(execute(session('link', redirect)), /Redirected/);
@@ -126,7 +127,7 @@ test('no shared reads by default, directional explicit grants only; never write 
   assert.equal(await execute(primary, read), 'project-b');
   assert.deepEqual(calls.map(c => c.space), ['default', 'project-b']);
   await assert.rejects(execute(secondary, { readSpace: 'default' }), /denied/);
-  for (const tool of ['steno_write', 'steno_hot']) await assert.rejects(execute(primary, read, tool), /denied/);
+  for (const tool of ['steno_write', 'steno_hot', 'steno_hot_write']) await assert.rejects(execute(primary, read, tool), /denied/);
   assert.equal(calls.length, 2);
   offline = true;
   await assert.rejects(execute(primary, read), /default.*401/);

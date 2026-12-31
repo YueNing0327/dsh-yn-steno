@@ -7,6 +7,7 @@ export const TOOL_STENO_LIST = 'steno_list';
 export const TOOL_STENO_LOAD = 'steno_load';
 export const TOOL_STENO_WRITE = 'steno_write';
 export const TOOL_STENO_HOT = 'steno_hot';
+export const TOOL_STENO_HOT_WRITE = 'steno_hot_write';
 
 export function legacyMode(options, env) {
   return options.enableLegacyRemeAlias ?? /^(1|true|yes)$/i.test(env.STENO_ENABLE_LEGACY_REME_ALIAS?.trim());
@@ -40,10 +41,15 @@ function hostField(schema) {
 
 function present(name, args) {
   const action = name.slice(name.indexOf('_') + 1);
-  const write = action === 'write';
+  const write = action === 'write' || action === 'hot_write';
+  const title = action === 'write'
+    ? 'Steno write (create-only)'
+    : action === 'hot_write'
+      ? 'Steno hot-layer write'
+      : ('Steno ' + action + ': ' + (args?.query ?? args?.keyword ?? args?.path ?? ''));
   return {
     card: 'generic', kind: write ? 'edit' : 'read',
-    title: write ? 'Steno write (create-only)' : ('Steno ' + action + ': ' + (args?.query ?? args?.keyword ?? args?.path ?? '')),
+    title,
     rawInput: write ? {} : args,
   };
 }
