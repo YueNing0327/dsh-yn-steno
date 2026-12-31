@@ -275,6 +275,11 @@ def build_authorized_view(
         for k in ("five4_op", "five4_item", "five4_target", "date_clue_text", "event_type", "channel_hint", "is_recent", "is_neighbor"):
             if k in rec and k not in extra:
                 extra[k] = rec[k]
+        from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+
+        if stage1_bugfix_enabled():
+            for ok, ov in extract_origin_fields(rec, rec_extra).items():
+                extra.setdefault(ok, ov)
 
         admitted.append(
             AuthorizedRecord(

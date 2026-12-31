@@ -759,6 +759,12 @@ def adjudicate(
                 (it for it in base_scored if it.item_id == latest
                  and (external_rank_scores is None or latest in external_rank_scores)), None
             )
+    from .stage1_guards import long_last1_guard_enabled, resolve_long_last1_speaker
+
+    if not short and long_last1_guard_enabled() and view.records:
+        long_last1 = resolve_long_last1_speaker(view, base_scored)
+        if long_last1 is not None:
+            ranking_notes["_long_last1"] = long_last1
     if downstream_v2:
         ranking_notes["_s1_v2_last_item"] = s1_v2_item
     if isolate_unranked_notes:

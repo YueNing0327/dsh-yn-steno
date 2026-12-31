@@ -360,6 +360,12 @@ class StenoV3Pipeline:
             head_map=head_map,
         )
 
+        if vec_scores_map:
+            from .narrow_recent_daily import narrow_recent_daily_enabled
+
+            if narrow_recent_daily_enabled():
+                adj = replace(adj, ranking_notes={**adj.ranking_notes, "_vec_scores": vec_scores_map})
+
         # L3: Single 4,500-token Budget Arbiter & Packer
         plan = arbitrate_and_pack(
             view,

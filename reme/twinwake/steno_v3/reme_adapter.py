@@ -493,6 +493,14 @@ def evidence_map_to_records(
                 value = _first_present(meta, source, key, *aliases)
                 if value is not None:
                     rec[key] = extra[key] = value
+        from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+
+        if stage1_bugfix_enabled():
+            if supersedes_ids and "supersedes_ids" not in extra:
+                extra["supersedes_ids"] = supersedes_ids
+            for ok, ov in extract_origin_fields(meta, source).items():
+                extra.setdefault(ok, ov)
+                rec.setdefault(ok, ov)
         emb = _coerce_embedding(getattr(chunk, "embedding", None)) if chunk is not None else None
         if emb is not None:
             rec["embedding"] = emb
@@ -507,6 +515,20 @@ def evidence_map_to_records(
             extra["event_type"] = row["event_type"]
         if row.get("status") is not None:
             extra["status"] = row["status"]
+        from .stage1_guards import extract_origin_fields, stage1_bugfix_enabled
+
+        if stage1_bugfix_enabled():
+            f4_op = row.get("op") or row.get("five4_op")
+            f4_tgt = row.get("target") or row.get("five4_target")
+            f4_sup = _coerce_str_tuple(row.get("supersedes_ids"), row.get("supersedes"))
+            if f4_op is not None:
+                extra.setdefault("five4_op", f4_op)
+            if f4_tgt is not None:
+                extra.setdefault("five4_target", f4_tgt)
+            if f4_sup:
+                extra.setdefault("supersedes_ids", f4_sup)
+            for ok, ov in extract_origin_fields(row).items():
+                extra.setdefault(ok, ov)
         rec = {
             "id": rid,
             "path": str(row.get("path") or ""),

@@ -17,7 +17,7 @@ from hashlib import blake2b
 import math
 import re
 import threading
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .contracts import (
     AuthorizedRecord,
@@ -463,6 +463,32 @@ def build_dialogue_channel(
             continue
 
         st_tag = (status_map or {}).get(rec.record_id)
+        item_meta: dict[str, Any] = {
+            "two_hop_bonus": two_hop_bonus[idx],
+            "status_tag": st_tag,
+            "_note_body": rec.extra.get("_note_body", False),
+        }
+        from .stage1_guards import stage1_bugfix_enabled
+
+        if stage1_bugfix_enabled():
+            item_meta["vec_score"] = float(vec[idx])
+            item_meta["bm25_score"] = float(bm25[idx])
+            item_meta["supersedes_ids"] = sup_ids
+            if rec.extra.get("five4_op") is not None:
+                item_meta["five4_op"] = rec.extra.get("five4_op")
+            if rec.extra.get("five4_target") is not None:
+                item_meta["five4_target"] = rec.extra.get("five4_target")
+            if rec.extra.get("origin_turn") is not None:
+                item_meta["origin_turn"] = rec.extra.get("origin_turn")
+            if rec.extra.get("source_turn") is not None:
+                item_meta["source_turn"] = rec.extra.get("source_turn")
+            origin_root = (
+                rec.extra.get("origin_root_id")
+                or rec.extra.get("source_record_id")
+                or rec.extra.get("origin_id")
+            )
+            if origin_root is not None:
+                item_meta["origin_root_id"] = origin_root
         dialogue_items.append(
             EvidenceItem(
                 item_id=rec.record_id,
@@ -482,11 +508,7 @@ def build_dialogue_channel(
                 allow_assistant_compress=bool(rec.assistant_text),
                 is_daily_index=rec.is_daily_index,
                 date_clue_text=rec.extra["date_clue_text"] if due_hit else "",
-                metadata={
-                    "two_hop_bonus": two_hop_bonus[idx],
-                    "status_tag": st_tag,
-                    "_note_body": rec.extra.get("_note_body", False),
-                },
+                metadata=item_meta,
             )
         )
 
@@ -613,6 +635,31 @@ def build_verbatim_channel(
         group_id = f"f4grp:{rec.record_id}" if (date_clue or anchors) else None
         vid = f"v54:{rec.record_id}"
         vtext = rec.user_text or note_text or f"助手：{rec.assistant_text}"
+        v_meta: dict[str, Any] = {
+            "primary_only": primary_only,
+            "five4_op": rec.extra.get("five4_op"),
+            "five4_item": rec.extra.get("five4_item"),
+            "status_tag": st,
+        }
+        from .stage1_guards import stage1_bugfix_enabled
+
+        if stage1_bugfix_enabled():
+            v_meta["_note_body"] = bool(rec.extra.get("_note_body", False))
+            v_meta["bm25_score"] = float(sc)
+            v_meta["supersedes_ids"] = sup_ids
+            if rec.extra.get("five4_target") is not None:
+                v_meta["five4_target"] = rec.extra.get("five4_target")
+            if rec.extra.get("origin_turn") is not None:
+                v_meta["origin_turn"] = rec.extra.get("origin_turn")
+            if rec.extra.get("source_turn") is not None:
+                v_meta["source_turn"] = rec.extra.get("source_turn")
+            origin_root = (
+                rec.extra.get("origin_root_id")
+                or rec.extra.get("source_record_id")
+                or rec.extra.get("origin_id")
+            )
+            if origin_root is not None:
+                v_meta["origin_root_id"] = origin_root
         items.append(
             EvidenceItem(
                 item_id=vid,
@@ -635,12 +682,7 @@ def build_verbatim_channel(
                 embedding=rec.embedding,
                 allow_assistant_compress=False,  # User verbatim is NEVER truncated
                 is_daily_index=rec.is_daily_index,
-                metadata={
-                    "primary_only": primary_only,
-                    "five4_op": rec.extra.get("five4_op"),
-                    "five4_item": rec.extra.get("five4_item"),
-                    "status_tag": st,
-                },
+                metadata=v_meta,
             )
         )
 
