@@ -588,11 +588,17 @@ def _arbitrate_and_pack_once(
         tiered_compact_body,
     )
 
+    from .narrow_recent_daily import apply_narrow_recent_daily, narrow_recent_daily_enabled
+
     use_stage1_bugfix = stage1_bugfix_enabled()
     use_m02_tiered = m02_tiered_pack_enabled()
-    if use_m02_tiered and is_assistant_heavy_doc_qa(adj.primary_items):
-        use_m02_tiered = False
     use_long_last1 = long_last1_guard_enabled()
+    use_narrow_recent = narrow_recent_daily_enabled()
+    doc_qa_bypass = (use_m02_tiered or use_long_last1 or use_narrow_recent) and is_assistant_heavy_doc_qa(adj.primary_items)
+    if doc_qa_bypass:
+        use_m02_tiered = False
+        use_long_last1 = False
+        use_narrow_recent = False
     m02_protect_head = get_m02_protect_head() if use_m02_tiered else 6
     p0_tokens = count_tokens(ANTI_FABRICATION_CONTRACT) if include_contract else 0
 
@@ -1546,9 +1552,7 @@ def _arbitrate_and_pack_once(
     surplus_budget_cap = total_budget - tiered_budget_shield if (use_m02_tiered and tiered_budget_shield > 0) else total_budget
 
     # Arm B (STENO_353_NARROW_RECENT_DAILY=1): Ultra-narrow pure-intraday recent dialogue seat
-    from .narrow_recent_daily import apply_narrow_recent_daily, narrow_recent_daily_enabled
-
-    if narrow_recent_daily_enabled():
+    if use_narrow_recent:
         def _rebuild_packed_state() -> None:
             packed_roots.clear()
             packed_coords.clear()

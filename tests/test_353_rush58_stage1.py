@@ -950,8 +950,11 @@ def test_switch3_long_last1_guard_removes_short_blind_spot_and_excludes_notes(mo
             i,
             session="s1",
             ts=f"2026-06-01T10:{i:02d}:00+08:00",
-            user=f"第{i}轮长对话背景讨论项目P{i:02d}。",
-            assistant=_long_asst(f"P{i:02d}", 18),
+            user=(
+                f"第{i}轮长对话背景讨论项目P{i:02d}。"
+                + f"今天我和团队同步了项目P{i:02d}的架构需求、测试计划、时间节点与协作分工，并记录了核心业务细节。" * 5
+            ),
+            assistant=_long_asst(f"P{i:02d}", 12),
         )
         for i in range(1, 15)
     ]
@@ -1235,3 +1238,57 @@ def test_all_four_switches_combined_causality_and_budget_invariants(monkeypatch)
     assert "LEAK_CUTOFF" not in receipt.text
     assert "LEAK_REVOKED" not in receipt.text
     assert all(sp.user_verbatim_intact for sp in receipt.trace.delivered_spans)
+
+
+def test_massive_assistant_doc_qa_bypasses_tiered_long_last1_and_narrow_recent(monkeypatch):
+    """Long-passage doc-QA pools (ratio >= 2.5 and avg_asst >= 700 tok, even when avg_user >= 150)
+    must trigger is_assistant_heavy_doc_qa and bypass M02_TIERED_PACK, LONG_LAST1_GUARD,
+    and NARROW_RECENT_DAILY to preserve 100% doc-QA parity.
+    """
+    from reme.twinwake.steno_v3.l2_adjudicator import adjudicate
+    from reme.twinwake.steno_v3.stage1_guards import is_assistant_heavy_doc_qa
+
+    monkeypatch.setenv("STENO_353_M02_TIERED_PACK", "1")
+    monkeypatch.setenv("STENO_353_LONG_LAST1_GUARD", "1")
+    monkeypatch.setenv("STENO_353_NARROW_RECENT_DAILY", "1")
+
+    user_long = "Please analyze this technical specification section in detail. " * 24  # ~240 tok
+    asst_massive = (
+        "Here is the exhaustive architecture breakdown covering every invariant, "
+        "interface contract, failure boundary, and verification criterion across modules. "
+    ) * 42  # ~840+ tok, ratio > 3.0x and >= 2.5x
+
+    turns = [
+        _turn(
+            i,
+            session="s1",
+            ts=f"2026-06-10T10:{i:02d}:00+08:00",
+            user=f"Topic {i}: {user_long}",
+            assistant=f"Report {i}: {asst_massive}",
+        )
+        for i in range(1, 13)
+    ]
+    ext = {f"t{i}": 100.0 - float(i) for i in range(1, 13)}
+    vec = {f"t{i}": 0.65 for i in range(1, 13)}
+
+    profile = PipelineProfile(max_primary=12, total_budget=4500)
+    view = build_authorized_view(query="Summarize topic 1 details.", raw_records=turns, now=NOW, cutoff_turn=15, profile=profile)
+    d_items, _, _, _ = build_dialogue_channel(
+        view,
+        precomputed_vec_scores=vec,
+        include_record_ids=set(ext.keys()),
+        external_scores=ext,
+    )
+    assert is_assistant_heavy_doc_qa(d_items) is True
+
+    adj = adjudicate(
+        view,
+        dialogue_items=d_items,
+        verbatim_items=[],
+        event_items=[],
+        broad_items=[],
+        neighbor_items=[],
+        recent_items=[],
+        external_rank_scores=ext,
+    )
+    assert "_long_last1" not in adj.ranking_notes

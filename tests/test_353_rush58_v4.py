@@ -1094,6 +1094,7 @@ def test_v4_event_bridge_promotes_missing_l1_turn_from_authorized_view(monkeypat
     d_items_without_t30 = [it for it in d_items if it.item_id != "t30"]
     assert all(it.item_id != "t30" for it in d_items_without_t30)
 
+    scored_capture: list[tuple[tuple, dict]] = []
     adj = adjudicate(
         view,
         dialogue_items=d_items_without_t30,
@@ -1103,10 +1104,15 @@ def test_v4_event_bridge_promotes_missing_l1_turn_from_authorized_view(monkeypat
         neighbor_items=[],
         recent_items=[],
         external_rank_scores=ext,
+        on_scored=lambda base, scores: scored_capture.append((base, scores)),
     )
     pri_ids = [it.item_id for it in adj.primary_items]
     assert pri_ids[:6] == ["t1", "t2", "t3", "t4", "t5", "t6"]
     assert pri_ids[6] == "t30"
+    assert len(scored_capture) == 1
+    captured_base, captured_scores = scored_capture[0]
+    assert any(it.item_id == "t30" for it in captured_base)
+    assert "t30" in captured_scores
     bridged_it = adj.primary_items[6]
     assert bridged_it.metadata["v4_ev"] == "contract_amt"
     assert bridged_it.metadata["v4_fc"] == "fact"

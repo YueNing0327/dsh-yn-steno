@@ -695,6 +695,13 @@ def adjudicate(
             prim_dropped.pop(bid, None)
         for did in v4_displaced_ids:
             prim_dropped[did] = "displaced_by_v4_event_bridge"
+        if v4_bridged_ids:
+            seen_base_ids = {it.item_id for it in base_scored}
+            for pit in primary_list:
+                if pit.item_id not in seen_base_ids:
+                    base_scored.append(pit)
+                    seen_base_ids.add(pit.item_id)
+                    adj_scores.setdefault(pit.item_id, float(pit.score))
 
     dropped.update(prim_dropped)
     if on_scored is not None:
@@ -793,9 +800,9 @@ def adjudicate(
                 (it for it in base_scored if it.item_id == latest
                  and (external_rank_scores is None or latest in external_rank_scores)), None
             )
-    from .stage1_guards import long_last1_guard_enabled, resolve_long_last1_speaker
+    from .stage1_guards import is_assistant_heavy_doc_qa, long_last1_guard_enabled, resolve_long_last1_speaker
 
-    if not short and long_last1_guard_enabled() and view.records:
+    if not short and long_last1_guard_enabled() and view.records and not is_assistant_heavy_doc_qa(primary_list):
         long_last1 = resolve_long_last1_speaker(view, base_scored)
         if long_last1 is not None:
             ranking_notes["_long_last1"] = long_last1
