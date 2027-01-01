@@ -565,6 +565,7 @@ def _arbitrate_and_pack_once(
     *,
     pruner: Pruner | None = None,
     observer: CompressionObserver | None = None,
+    locked_text_overrides: Mapping[str, str] | None = None,
 ) -> PackingPlan:
     """Pack once. An optional observer sees only final, source-reversible P1 folds."""
     request = _CompressionRequest(pruner, observer) if pruner is not None or observer is not None else None
@@ -594,11 +595,13 @@ def _arbitrate_and_pack_once(
     use_m02_tiered = m02_tiered_pack_enabled()
     use_long_last1 = long_last1_guard_enabled()
     use_narrow_recent = narrow_recent_daily_enabled()
-    doc_qa_bypass = (use_m02_tiered or use_long_last1 or use_narrow_recent) and is_assistant_heavy_doc_qa(adj.primary_items)
+    use_p2_slim = os.getenv("STENO_354_P2_SLIM", "0").strip().lower() in {"1", "true", "yes", "on"}
+    doc_qa_bypass = (use_m02_tiered or use_long_last1 or use_narrow_recent or use_p2_slim) and is_assistant_heavy_doc_qa(adj.primary_items)
     if doc_qa_bypass:
         use_m02_tiered = False
         use_long_last1 = False
         use_narrow_recent = False
+        use_p2_slim = False
     m02_protect_head = get_m02_protect_head() if use_m02_tiered else 6
     p0_tokens = count_tokens(ANTI_FABRICATION_CONTRACT) if include_contract else 0
 
@@ -608,13 +611,13 @@ def _arbitrate_and_pack_once(
     # deferring compression and starving downstream balanced_refill density recovery; offline
     # ablations confirmed that shrinking p2_floor by estimated P2 size hurts long-turn fidelity.
     has_p2_work = len(adj.supplement_candidates) > 0
-    p2_has_high_conf = has_high_conf_p2(adj.supplement_candidates) if (use_m02_tiered and has_p2_work) else True
+    p2_has_high_conf = has_high_conf_p2(adj.supplement_candidates) if ((use_m02_tiered or use_p2_slim) and has_p2_work) else True
     if view.scoped_filter_active or not has_p2_work:
         p2_floor = 0
     else:
         p2_floor = max(0, min(int(profile.supplement_floor), MAX_SUPPLEMENT_FLOOR, total_budget // 3))
         if (
-            use_m02_tiered
+            (use_m02_tiered or use_p2_slim)
             and not p2_has_high_conf
             and is_long_turn_pressure(
                 adj.primary_items[: max(1, int(profile.max_primary))],
@@ -622,7 +625,8 @@ def _arbitrate_and_pack_once(
                 total_budget - p2_floor,
             )
         ):
-            p2_floor = max(0, min(p2_floor, get_m02_low_p2_floor(), total_budget // 3))
+            low_floor = min(get_m02_low_p2_floor(), 120) if use_p2_slim else get_m02_low_p2_floor()
+            p2_floor = max(0, min(p2_floor, low_floor, total_budget // 3))
 
     p1_cap = total_budget - p2_floor
 
@@ -634,7 +638,7 @@ def _arbitrate_and_pack_once(
     p2_broad: list[EvidenceItem] = []
     p3_neighbors: list[EvidenceItem] = []
     p3_recent: list[EvidenceItem] = []
-    text_overrides: dict[str, str] = {}
+    text_overrides: dict[str, str] = dict(locked_text_overrides) if locked_text_overrides else {}
     dropped: dict[str, str] = {}
 
     packed_roots: set[str] = set()
@@ -670,7 +674,7 @@ def _arbitrate_and_pack_once(
     # Refill can retry the very same rejected draft. Cache only plain primary drafts
     # within this request; adj retains every primary, so object identities stay valid.
     primary_costs: dict[tuple[int, ...], int] = {}
-    draft_counter = _new_draft_counter() if os.getenv("STENO_353_DRAFT_BPE") == "1" else None
+    draft_counter = _new_draft_counter() if os.getenv("STENO_353_DRAFT_BPE", "1") != "0" else None
 
     def measure() -> int:
         nonlocal dry_runs
@@ -1204,7 +1208,7 @@ def _arbitrate_and_pack_once(
     # remaining slack in Phase 3C. When `expanded_primary_items` is empty, Phase 2 runs up to
     # `total_budget` in one pass (100% backward compatible).
     defer_low_pri_p2_for_skipped = bool(
-        use_m02_tiered and skipped_primary_for_space and not p2_has_high_conf
+        (use_m02_tiered or use_p2_slim) and skipped_primary_for_space and not p2_has_high_conf
     )
     p2_phase_cap = (
         min(total_budget, tokens_after_p1 + p2_floor)
@@ -1679,14 +1683,19 @@ def arbitrate_and_pack(
     *,
     pruner: Pruner | None = None,
     observer: CompressionObserver | None = None,
+    locked_text_overrides: Mapping[str, str] | None = None,
 ) -> PackingPlan:
     """Pack once, with opt-in S3_preframe polar conflict-frame budget reservation under downstream_v2."""
     if not is_downstream_v2_enabled() or not _POLAR_VERIFY_Q_RE.search(view.query or ""):
-        return _arbitrate_and_pack_once(view, adj, pruner=pruner, observer=observer)
+        return _arbitrate_and_pack_once(
+            view, adj, pruner=pruner, observer=observer, locked_text_overrides=locked_text_overrides
+        )
 
     pending_obs: list[tuple[EvidenceItem, CompressionObservation]] = []
     rec_obs = (lambda it, obs: pending_obs.append((it, obs))) if observer is not None else None
-    plan = _arbitrate_and_pack_once(view, adj, pruner=pruner, observer=rec_obs)
+    plan = _arbitrate_and_pack_once(
+        view, adj, pruner=pruner, observer=rec_obs, locked_text_overrides=locked_text_overrides
+    )
 
     cpairs = _detect_self_contradictions(plan.p1_primary, view.query) if plan.p1_primary else []
     if cpairs:
@@ -1712,7 +1721,9 @@ def arbitrate_and_pack(
                 retry_obs: list[tuple[EvidenceItem, CompressionObservation]] = []
                 retry_rec = (lambda it, obs: retry_obs.append((it, obs))) if observer is not None else None
                 reserved_view = replace(view, profile=replace(view.profile, total_budget=reserved_budget))
-                retry_plan = _arbitrate_and_pack_once(reserved_view, adj, pruner=pruner, observer=retry_rec)
+                retry_plan = _arbitrate_and_pack_once(
+                    reserved_view, adj, pruner=pruner, observer=retry_rec, locked_text_overrides=locked_text_overrides
+                )
                 retry_cpairs = (
                     _detect_self_contradictions(retry_plan.p1_primary, view.query)
                     if retry_plan.p1_primary

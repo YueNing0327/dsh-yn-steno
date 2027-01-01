@@ -124,6 +124,9 @@ ENV_UNIFIED_INDEX = "STENO_354_UNIFIED_INDEX"
 ENV_DROP_TRACKS = "STENO_354_DROP_TRACKS"
 ENV_TEMP_QUOTA_240 = "STENO_354_TEMP_QUOTA_240"
 ENV_T5_QUOTA_240 = "STENO_354_T5_QUOTA_240"
+ENV_RSA_SLOT_ENABLED = "STENO_354_RSA_SLOT"
+ENV_RSA_SLOT_DEDUP_L1 = "STENO_354_RSA_SLOT_DEDUP_L1"
+ENV_UNIFIED_MV_SIDECAR = "STENO_354_UNIFIED_MV_SIDECAR"
 
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
@@ -189,6 +192,12 @@ def is_unified_index_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True iff `STENO_354_UNIFIED_INDEX` is explicitly enabled (default False)."""
     src = _resolve_steno_35_env(env)
     return str(src.get(ENV_UNIFIED_INDEX, "0")).strip().lower() in _TRUTHY
+
+
+def is_unified_mv_sidecar_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True iff Track 3A `STENO_354_UNIFIED_MV_SIDECAR` is explicitly enabled (default False)."""
+    src = _resolve_steno_35_env(env)
+    return str(src.get(ENV_UNIFIED_MV_SIDECAR, "0")).strip().lower() in _TRUTHY
 
 
 def _normalize_drop_tracks(raw: Sequence[str] | frozenset[str] | set[str] | str | None) -> frozenset[str]:
@@ -281,6 +290,10 @@ class UnifiedRecallConfig:
     degree_gamma: float = 0.85
     asst_head_cap: int = 900
     asst_tail_cap: int = 600
+    dedup_l1_rsa_weight: bool = False
+    enable_mv_sidecar: bool = False
+    mv_sidecar_quota_pct: float = 0.10
+    mv_sidecar_max_seats: int = 24
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "drop_tracks", _normalize_drop_tracks(self.drop_tracks))
@@ -291,6 +304,16 @@ class UnifiedRecallConfig:
 
     def resolved_drop_tracks(self, env: Mapping[str, str] | None = None) -> frozenset[str]:
         return self.drop_tracks | get_drop_tracks_from_env(env)
+
+    def resolved_dedup_l1_rsa_weight(self, env: Mapping[str, str] | None = None) -> bool:
+        if self.dedup_l1_rsa_weight:
+            return True
+        src = _resolve_steno_35_env(env)
+        slot_on = str(src.get(ENV_RSA_SLOT_ENABLED, "0")).strip().lower() in _TRUTHY
+        if not slot_on:
+            return False
+        dedup_val = str(src.get(ENV_RSA_SLOT_DEDUP_L1, "1")).strip().lower()
+        return dedup_val in _TRUTHY
 
     def resolved_temp_quota_240(self, env: Mapping[str, str] | None = None) -> int:
         if self.explicit_temp_quota_240 is not None:
@@ -670,19 +693,18 @@ def _coerce_ot_tuple(raw: Any) -> tuple[int, ...]:
 
 
 @lru_cache(maxsize=65536)
-def _extract_dual_track_entities_cached(
+def _extract_dual_track_entities_packed_cached(
     u: str,
     a_raw: str,
     head_cap: int = 900,
     tail_cap: int = 600,
-) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
-    """Static Layer-1 cache returning `(plain_items, strong_items)` for a REAL dialogue turn.
-
-    - Strong anchors: proper nouns, multi-word caps, CamelCase/code IDs, quoted phrases,
-      numeric-unit codes (`>=3` chars).
-    - Plain lexical: non-stopword EN (`>=4`) & CJK bigrams (`>=2`) excluding colloquial verbs
-      and generic conversational fillers.
-    """
+) -> tuple[
+    tuple[tuple[str, float], ...],
+    tuple[tuple[str, float], ...],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    """Static Layer-1 cache returning `(plain_items, strong_items, plain_keys, strong_keys)`."""
     a_head, a_tail = _split_nonoverlap_asst_windows(a_raw, head_cap=head_cap, tail_cap=tail_cap)
     a = f"{a_head}\n{a_tail}" if a_tail else a_head
     strong: dict[str, float] = {}
@@ -741,7 +763,18 @@ def _extract_dual_track_entities_cached(
     for sk in strong:
         plain.pop(sk, None)
 
-    return tuple(plain.items()), tuple(strong.items())
+    return tuple(plain.items()), tuple(strong.items()), tuple(plain.keys()), tuple(strong.keys())
+
+
+def _extract_dual_track_entities_cached(
+    u: str,
+    a_raw: str,
+    head_cap: int = 900,
+    tail_cap: int = 600,
+) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
+    """Static Layer-1 cache returning `(plain_items, strong_items)` for a REAL dialogue turn."""
+    p_items, s_items, _, _ = _extract_dual_track_entities_packed_cached(u, a_raw, head_cap, tail_cap)
+    return p_items, s_items
 
 
 class UnifiedEntityEventGraph2Hop:
@@ -812,6 +845,8 @@ class UnifiedEntityEventGraph2Hop:
         # Pass 1: Extract dual-track entities ONLY on real dialogue turns
         plain_df: Counter[str] = Counter()
         strong_df: Counter[str] = Counter()
+        plain_df_update = plain_df.update
+        strong_df_update = strong_df.update
         per_turn_plain: list[tuple[tuple[str, float], ...]] = []
         per_turn_strong: list[tuple[tuple[str, float], ...]] = []
         for idx, t in enumerate(turns):
@@ -819,7 +854,7 @@ class UnifiedEntityEventGraph2Hop:
                 per_turn_plain.append(())
                 per_turn_strong.append(())
                 continue
-            p_items, s_items = _extract_dual_track_entities_cached(
+            p_items, s_items, p_keys, s_keys = _extract_dual_track_entities_packed_cached(
                 _safe_str(t.get("user")),
                 _safe_str(t.get("assistant")),
                 asst_head_cap,
@@ -827,8 +862,10 @@ class UnifiedEntityEventGraph2Hop:
             )
             per_turn_plain.append(p_items)
             per_turn_strong.append(s_items)
-            plain_df.update(k for k, _ in p_items)
-            strong_df.update(k for k, _ in s_items)
+            if p_keys:
+                plain_df_update(p_keys)
+            if s_keys:
+                strong_df_update(s_keys)
 
         # Pass 1b: Build v4 `ev`/`ot` virtual edges linking ONLY real dialogue turns
         v4_ev_turns: dict[str, set[int]] = defaultdict(set)
@@ -891,36 +928,28 @@ class UnifiedEntityEventGraph2Hop:
             self._entity_df_all[e] = max(self._entity_df_all.get(e, 0), c)
 
         raw_e2p: dict[str, list[tuple[int, float]]] = {}
-        e_first_sess: dict[str, str] = {}
-        e_cross: set[str] = set()
+        raw_get = raw_e2p.get
         t_sessions = self.turn_sessions
+        note_flags = self.is_note_flags
+        daily_flags = self.is_daily_flags
 
         for idx in range(self.n_docs):
-            if self.is_note_flags[idx] or self.is_daily_flags[idx]:
+            if note_flags[idx] or daily_flags[idx]:
                 continue
-            sess = t_sessions[idx]
             for e, w in per_turn_plain[idx]:
-                if e not in valid_plain:
-                    continue
-                plist = raw_e2p.get(e)
-                if plist is None:
-                    raw_e2p[e] = [(idx, w)]
-                    e_first_sess[e] = sess
-                else:
-                    plist.append((idx, w))
-                    if e not in e_cross and sess != e_first_sess[e]:
-                        e_cross.add(e)
+                if e in valid_plain:
+                    plist = raw_get(e)
+                    if plist is None:
+                        raw_e2p[e] = [(idx, w)]
+                    else:
+                        plist.append((idx, w))
             for e, w in per_turn_strong[idx]:
-                if e not in valid_strong:
-                    continue
-                plist = raw_e2p.get(e)
-                if plist is None:
-                    raw_e2p[e] = [(idx, w)]
-                    e_first_sess[e] = sess
-                else:
-                    plist.append((idx, w))
-                    if e not in e_cross and sess != e_first_sess[e]:
-                        e_cross.add(e)
+                if e in valid_strong:
+                    plist = raw_get(e)
+                    if plist is None:
+                        raw_e2p[e] = [(idx, w)]
+                    else:
+                        plist.append((idx, w))
 
         # Add v4 virtual edges (require >= 2 distinct REAL dialogue turns, hard-capped to <= max_v4_ev_degree
         # latest turns per `ev` to prevent over-generalized `ev` from becoming a black-hole hub).
@@ -935,7 +964,6 @@ class UnifiedEntityEventGraph2Hop:
                 v4_virtual_keys.add(vkey)
                 v4_raw_df[vkey] = raw_deg
                 raw_e2p[vkey] = [(loc, 3.0) for loc in capped_locs]
-                e_cross.add(vkey)
                 v4_linked_turns.update(capped_locs)
 
         self.v4_virtual_keys: frozenset[str] = frozenset(v4_virtual_keys)
@@ -952,8 +980,10 @@ class UnifiedEntityEventGraph2Hop:
         cap = self.out_edge_cap
 
         for e, plist in raw_e2p.items():
-            if e not in e_cross:
-                continue
+            if e not in v4_virtual_keys:
+                s0 = t_sessions[plist[0][0]]
+                if not any(t_sessions[i] != s0 for i, _ in plist):
+                    continue
             df = v4_raw_df.get(e, len(plist))
             idf = math.log(n_docs_p1 / (df + 0.5))
             e_deg_penalty[e] = df**neg_gamma
@@ -1218,6 +1248,8 @@ def compute_unified_fusion(
     recency_score_map: Mapping[int, float],
     broad_indep_hits: set[int],
     has_explicit_q_time: bool,
+    dedup_l1_rsa_weight: bool = False,
+    mv_rescue_map: Mapping[int, float] | None = None,
 ) -> tuple[list[int], dict[int, float], dict[int, float]]:
     """Compute orthogonal 5-track fusion with strict <=1 consensus vote per track family."""
     if not pool_list:
@@ -1275,6 +1307,7 @@ def compute_unified_fusion(
     rk_ep = _rank_map(ep_cluster_score_map)
     rk_spine = _rank_map(spine_score_map)
     rk_rec = _rank_map(recency_score_map)
+    rk_mv = _rank_map(mv_rescue_map) if mv_rescue_map else {}
 
     rk_dense_p = {pool_list[int(j)]: rk for rk, j in enumerate(d_p_ord, 1)}
     rk_lex_p = {pool_list[int(j)]: rk for rk, j in enumerate(l_p_ord, 1) if float(l_sub[int(j)]) > 0.0}
@@ -1312,6 +1345,8 @@ def compute_unified_fusion(
             sc += 0.42 / (k_aux + rk_2hop[loc])
         if loc in rk_temp:
             sc += w_temp / (k_aux + rk_temp[loc])
+        if rk_mv and loc in rk_mv:
+            sc += 0.38 / (k_aux + rk_mv[loc])
 
         # T5 sub-tracks contribute max-capped family contribution so sub-tracks never double-vote
         t5_sub = 0.0
@@ -1327,7 +1362,11 @@ def compute_unified_fusion(
 
         t_val = float(temp_score_map.get(loc, 0.0))
         t_cont = (0.032 * t_val) if (has_explicit_q_time and t_val >= 0.45) else 0.0
-        rsa_bonus = 0.008 * max(-2.0, min(2.0, float(rsa_z_scores[loc]))) if rsa_z_scores is not None else 0.0
+        rsa_bonus = (
+            0.0
+            if (dedup_l1_rsa_weight or rsa_z_scores is None)
+            else 0.008 * max(-2.0, min(2.0, float(rsa_z_scores[loc])))
+        )
         z_blend = 0.045 * (
             0.50 * float(dn_p[j])
             + 0.32 * float(ln_p[j])
@@ -1600,6 +1639,7 @@ class UnifiedRecallIndex:
         self._max_snapshots = max(1, int(max_snapshots))
         self._lock = Lock()
         self._snapshot_cache: OrderedDict[tuple[Any, ...], _UnifiedVerifiedSnapshot] = OrderedDict()
+        self._mv_plan_cache: Any = None
         self._stats = {
             "layer2_hits": 0,
             "layer2_misses": 0,
@@ -1770,6 +1810,8 @@ class UnifiedRecallIndex:
         cfg: UnifiedRecallConfig | None = None,
         cutoff_turn: int | None = None,
         v4_event_index: Any = None,
+        loaded_mv_sidecar: Any = None,
+        q_vec_512: Any = None,
     ) -> MultiPathResult:
         """Run unified 5-track orthogonal recall over L0-verified visible turns."""
         t0 = time.perf_counter()
@@ -1831,6 +1873,8 @@ class UnifiedRecallIndex:
             effective_now_ns=now_ns,
             from_cache_hit=from_cache_hit,
             t0=t0,
+            loaded_mv_sidecar=loaded_mv_sidecar,
+            q_vec_512=q_vec_512,
         )
 
     @staticmethod
@@ -1868,6 +1912,8 @@ class UnifiedRecallIndex:
         effective_now_ns: int,
         from_cache_hit: bool,
         t0: float,
+        loaded_mv_sidecar: Any = None,
+        q_vec_512: Any = None,
     ) -> MultiPathResult:
         n_docs = snap.n_docs
         target_pool = cfg.max_pool if cfg.max_pool is not None else adaptive_pool_size(n_docs)
@@ -2088,6 +2134,34 @@ class UnifiedRecallIndex:
         q_ctx = uq["ctx_episode"]
         q_ep_spine = uq["episode_spine"]
         q_broad = uq["session_broad"]
+
+        # Optional Track 3A Quota-Isolated MultiView Sidecar (`<=10%` & `<=24` tail seats, 1 vote/turn)
+        mv_enabled = (
+            loaded_mv_sidecar is not None
+            and (cfg.enable_mv_sidecar or is_unified_mv_sidecar_enabled())
+            and "mv_sidecar" not in dropped
+        )
+        fast_mv: Any = None
+        q_mv = 0
+        if mv_enabled:
+            from ..steno_v3.multiview_sidecar import is_valid_loaded_sidecar
+            from ._mv_sidecar_fast import UnifiedMVPlanCache, score_compiled_plan
+
+            eff_q512 = q_vec_512 if q_vec_512 is not None else q_clean
+            if eff_q512 is not None and is_valid_loaded_sidecar(loaded_mv_sidecar, expected_dim=512):
+                if self._mv_plan_cache is None:
+                    self._mv_plan_cache = UnifiedMVPlanCache(max_entries=16)
+                mv_plan = self._mv_plan_cache.get_or_compile(snap, loaded_mv_sidecar)
+                if bool(mv_plan.is_fresh_mask.any()):
+                    fast_mv = score_compiled_plan(mv_plan, eff_q512)
+                    raw_q_mv = min(
+                        max(0, int(cfg.mv_sidecar_max_seats)),
+                        int(math.floor(max(0.0, min(0.10, float(cfg.mv_sidecar_quota_pct))) * max_pool)),
+                    )
+                    q_mv = raw_q_mv
+                    min_core_floor = max(1, int(math.ceil(0.45 * max_pool)))
+                    if raw_q_mv > 0 and core_base_cap > min_core_floor:
+                        core_base_cap -= min(raw_q_mv, core_base_cap - min_core_floor)
 
         # Core-2 Admission (T1+T2 2:1 interleave with crowded-only soft cap M=3)
         eff_soft_cap = 3 if (n_active_sess >= 6 and top1_share > 0.50) else 0
@@ -2387,6 +2461,37 @@ class UnifiedRecallIndex:
             else:
                 sess_indep_hits = set()
 
+        # Track 3A: Quota-isolated MultiView Sidecar tail rescue (sidecar-only misses, <=10% & <=24, 1 vote/turn)
+        mv_rescue_map: dict[int, float] = {}
+        mv_indep_hits: set[int] = set()
+        excl_mv = set(selected_set)
+        if fast_mv is not None and q_mv > 0:
+            track_counts["mv_sidecar"] = 0
+            r_arr = fast_mv.mv_turn_rescue_z
+            mv_scored = [
+                (float(r_arr[loc]), loc)
+                for loc in range(n_docs)
+                if not snap.is_note_flags[loc]
+                and not snap.is_daily_flags[loc]
+                and math.isfinite(float(r_arr[loc]))
+                and float(r_arr[loc]) > 0.0
+            ]
+            mv_scored.sort(key=lambda kv: (-kv[0], kv[1]))
+            for sc_v, loc in mv_scored[: max(q_mv * 3, 48)]:
+                mv_rescue_map[loc] = sc_v
+                mv_indep_hits.add(loc)
+            mv_novel = [loc for _, loc in mv_scored if loc not in selected_set]
+            self._append_cands(
+                mv_novel,
+                max_pool,
+                selected_set,
+                entry_source,
+                "mv_sidecar",
+                track_counts,
+                "mv_sidecar",
+                limit=q_mv,
+            )
+
         # 100% Return All Unused Auxiliary Seats to Core-2 (`overflow_core` first, then full Core-2 interleave)
         if len(selected_set) < max_pool and overflow_core:
             self._append_cands(
@@ -2448,6 +2553,8 @@ class UnifiedRecallIndex:
             recency_score_map=recency_score_map,
             broad_indep_hits=sess_indep_hits,
             has_explicit_q_time=has_explicit_q_time,
+            dedup_l1_rsa_weight=cfg.resolved_dedup_l1_rsa_weight(),
+            mv_rescue_map=mv_rescue_map if mv_rescue_map else None,
         )
 
         n_pool = len(pool_indices)
@@ -2556,6 +2663,8 @@ class UnifiedRecallIndex:
                 srcs.append("episode_spine")
             if local_i in sess_indep_hits:
                 srcs.append("session_broad")
+            if local_i in mv_indep_hits:
+                srcs.append("mv_sidecar")
             if not srcs:
                 srcs.append("dense")
 
@@ -2603,6 +2712,24 @@ class UnifiedRecallIndex:
                 "channel_consensus": float(channel_consensus_map.get(local_i, 0.0)),
                 "fusion_score": float(fusion_scores.get(local_i, 0.0)),
             }
+            wsp_proxy = None
+            if fast_mv is not None:
+                if bool(fast_mv.plan.is_fresh_mask[local_i]):
+                    av = int(fast_mv.mv_s_a_sub_valid[local_i])
+                    feat_dict["mv_present"] = 1.0
+                    feat_dict["mv_s_u"] = float(fast_mv.mv_s_u[local_i])
+                    feat_dict["mv_s_qa"] = float(fast_mv.mv_s_qa[local_i])
+                    feat_dict["mv_s_a_sub_valid"] = float(av)
+                    feat_dict["mv_s_a_sub_raw"] = float(fast_mv.mv_s_a_sub_raw[local_i]) if av else math.nan
+                    feat_dict["mv_s_a_sub_z"] = float(fast_mv.mv_s_a_sub_z[local_i]) if av else math.nan
+                    feat_dict["mv_a_sub_hit_count"] = float(fast_mv.mv_a_sub_hit_count[local_i]) if av else 0.0
+                    feat_dict["mv_s_seg"] = float(fast_mv.mv_s_seg[local_i])
+                    rz_v = float(fast_mv.mv_turn_rescue_z[local_i])
+                    feat_dict["mv_rescue_z"] = rz_v if math.isfinite(rz_v) else 0.0
+                    wsp_proxy = fast_mv.get_winning_span_proxy(local_i) if av else None
+                else:
+                    feat_dict["mv_present"] = 0.0
+                    feat_dict["mv_rescue_z"] = 0.0
             candidates.append(
                 MultiPathCandidate(
                     turn_idx=g_i,
@@ -2615,6 +2742,7 @@ class UnifiedRecallIndex:
                     visible_local_idx=local_i,
                     turn_record=safe_record,
                     content_fingerprint=c_fp,
+                    winning_span=wsp_proxy,
                 )
             )
 

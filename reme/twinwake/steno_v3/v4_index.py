@@ -48,6 +48,7 @@ from .stage1_guards import stage1_bugfix_enabled
 
 ENV_V4_DUE_INDEX = "STENO_353_V4_DUE_INDEX"
 ENV_V4_EVENT_BRIDGE = "STENO_353_V4_EVENT_BRIDGE"
+ENV_V4_DUE_SHIELD = "STENO_354_DUE_V4_SHIELD"
 
 V4_FACET_ENUM: frozenset[str] = frozenset({"due", "pref", "rule", "fact", "rel", "log"})
 V4_DUE_STATUS_ENUM: frozenset[str] = frozenset({"active", "rescheduled", "cancelled", "done"})
@@ -81,6 +82,14 @@ def v4_due_index_enabled() -> bool:
 
 def v4_event_bridge_enabled() -> bool:
     return _is_env_on(ENV_V4_EVENT_BRIDGE)
+
+
+def v4_due_shield_enabled() -> bool:
+    """Opt-in Track 2 shield (default OFF = 0): blocks legacy DueTimeIndex false alarms on
+    turns whose v4 `due` events exclusively point to OTHER days, forbids note-ID fallback in
+    high-precision due slots, and pairs latest_due + earliest commitment turn (max 2 turns/ev).
+    """
+    return _is_env_on(ENV_V4_DUE_SHIELD)
 
 
 def v4_metadata_passthrough_enabled() -> bool:
@@ -269,6 +278,7 @@ class V4EventIndex:
     active_today_target_ids: frozenset[str]
     latest_state_target_ids: frozenset[str]
     dialogue_records_by_id: Mapping[str, AuthorizedRecord]
+    other_day_due_ids: frozenset[str] = frozenset()
 
 
 def _is_causally_visible(
@@ -647,32 +657,54 @@ def build_v4_event_index(
                 and ldue["d"] == today_iso
                 and _is_high_precision_due_activation(latest_due, entries, dialogue_by_id, today_iso)
             ):
-                active_today = True
-                # Prefer primary real user dialogue turn from ot (ot[-1], max 1 turn), fallback to note
-                if latest_due.resolved_user_rids:
-                    ev_active_targets = latest_due.resolved_user_rids[:MAX_V4_DUE_TURNS_PER_EVENT]
-                    active_today_targets_all.update(latest_due.resolved_user_rids)
-                else:
-                    ev_active_targets = (latest_due.rec.record_id,)
-                    active_today_targets_all.update(ev_active_targets)
-                active_today_targets_all.add(latest_due.rec.record_id)
-
-                primary_fb = dialogue_by_id.get(ev_active_targets[0]) if ev_active_targets else None
-                summary = _clue_summary_text(primary_fb, latest_due.rec)
-                clue_text = f"[{today_iso} (今日事项)] {summary}"
-                activations.append(
-                    V4DueActivation(
-                        ev=ev,
-                        due_date=today_iso,
-                        due_status=ldue["s"],
-                        target_rids=ev_active_targets,
-                        clue_text=clue_text,
-                        publish_seq=latest_due.publish_seq,
-                        max_ot=latest_due.max_ot,
-                        note_record_id=latest_due.rec.record_id,
-                        all_ev_rids=all_ev_rids,
+                shield_on = v4_due_shield_enabled()
+                if shield_on:
+                    # Strict no-note-ID fallback + pair latest_due turn with earliest commitment turn of same ev
+                    latest_real = [r for r in latest_due.resolved_user_rids if r in dialogue_by_id]
+                    all_real = sorted(
+                        [r for r in all_ev_rids if r in dialogue_by_id and dialogue_by_id[r].user_text],
+                        key=lambda r: (dialogue_by_id[r].turn if dialogue_by_id[r].turn is not None else 0, r),
                     )
-                )
+                    if not latest_real and not all_real:
+                        ev_active_targets = ()
+                    else:
+                        active_today = True
+                        chosen: list[str] = []
+                        primary_rid = latest_real[0] if latest_real else all_real[-1]
+                        chosen.append(primary_rid)
+                        if all_real and all_real[0] != primary_rid:
+                            chosen.append(all_real[0])
+                        ev_active_targets = tuple(chosen[:2])
+                        active_today_targets_all.update(ev_active_targets)
+                        active_today_targets_all.add(latest_due.rec.record_id)
+                else:
+                    active_today = True
+                    # Prefer primary real user dialogue turn from ot (ot[-1], max 1 turn), fallback to note
+                    if latest_due.resolved_user_rids:
+                        ev_active_targets = latest_due.resolved_user_rids[:MAX_V4_DUE_TURNS_PER_EVENT]
+                        active_today_targets_all.update(latest_due.resolved_user_rids)
+                    else:
+                        ev_active_targets = (latest_due.rec.record_id,)
+                        active_today_targets_all.update(ev_active_targets)
+                    active_today_targets_all.add(latest_due.rec.record_id)
+
+                if active_today and ev_active_targets:
+                    primary_fb = dialogue_by_id.get(ev_active_targets[0])
+                    summary = _clue_summary_text(primary_fb, latest_due.rec)
+                    clue_text = f"[{today_iso} (今日事项)] {summary}"
+                    activations.append(
+                        V4DueActivation(
+                            ev=ev,
+                            due_date=today_iso,
+                            due_status=ldue["s"],
+                            target_rids=ev_active_targets,
+                            clue_text=clue_text,
+                            publish_seq=latest_due.publish_seq,
+                            max_ot=latest_due.max_ot,
+                            note_record_id=latest_due.rec.record_id,
+                            all_ev_rids=all_ev_rids,
+                        )
+                    )
 
         # Resolve latest fc (walk backwards in case latest note omitted fc)
         ev_fc = latest.fc
@@ -729,6 +761,22 @@ def build_v4_event_index(
         rid_primary_ev[rid] = items[0][1]
         rid_primary_fc[rid] = items[0][2]
 
+    # Compute other_day_due_ids: dialogue rids whose v4 due events ALL explicitly point to
+    # due.d != today_iso (and NONE point to today_iso), used by STENO_354_DUE_V4_SHIELD=1 to
+    # suppress legacy DueTimeIndex false alarms contradicted by v4.
+    rids_with_today_due: set[str] = set()
+    rids_with_other_day_due: set[str] = set()
+    if today_iso:
+        for st in states_by_ev.values():
+            ld = st.latest_due_note
+            if ld is None or ld.due is None:
+                continue
+            if ld.due["d"] == today_iso and not st.retracted_today:
+                rids_with_today_due.update(st.all_ev_rids)
+            elif ld.due["d"] != today_iso:
+                rids_with_other_day_due.update(st.all_ev_rids)
+    other_day_due_ids = frozenset(rids_with_other_day_due - rids_with_today_due)
+
     return V4EventIndex(
         today_iso=today_iso,
         states_by_ev=states_by_ev,
@@ -740,6 +788,7 @@ def build_v4_event_index(
         active_today_target_ids=frozenset(active_today_targets_all),
         latest_state_target_ids=frozenset(latest_state_targets_all),
         dialogue_records_by_id=dialogue_by_id,
+        other_day_due_ids=other_day_due_ids,
     )
 
 
@@ -804,11 +853,16 @@ def arbitrate_due_reserved_clues(
     dlg_ids = set(v4_idx.dialogue_records_by_id.keys()) if v4_idx is not None else set()
 
     # Merge (rid -> best deterministic clue) symmetrically: f(A, B) == f(B, A)
+    shield_on = v4_due_shield_enabled()
     merged: dict[str, str] = {}
     for src in (clues_a, clues_b):
         for rid, clue in src.items():
             if not rid or rid in blocked:
                 continue
+            if shield_on:
+                rec_chk = rec_by_id.get(rid)
+                if rec_chk is not None and (rec_chk.extra.get("_note_body") or not _is_real_dialogue_record(rec_chk)):
+                    continue
             prev = merged.get(rid)
             if prev is None:
                 merged[rid] = clue or ""
@@ -834,7 +888,8 @@ def arbitrate_due_reserved_clues(
 
     ordered = sorted(merged.items(), key=_sort_key)
     selected: dict[str, str] = {}
-    seen_ev_keys: set[str] = set()
+    ev_counts: dict[str, int] = {}
+    max_per_ev = 2 if v4_due_shield_enabled() else 1
     for rid, clue in ordered:
         if len(selected) >= limit:
             break
@@ -843,9 +898,9 @@ def arbitrate_due_reserved_clues(
             if (v4_idx is not None and rid in v4_idx.rid_primary_ev)
             else (f"ck:{event_key(clue)}" if clue else f"rid:{rid}")
         )
-        if ev_k in seen_ev_keys:
+        if ev_counts.get(ev_k, 0) >= max_per_ev:
             continue
-        seen_ev_keys.add(ev_k)
+        ev_counts[ev_k] = ev_counts.get(ev_k, 0) + 1
         selected[rid] = clue
     return selected
 
@@ -895,14 +950,20 @@ def apply_v4_due_incremental(
     eff_max_events = min(max_events, combined_room)
 
     added_evs = 0
+    shield_pair = v4_due_shield_enabled()
     for act in v4_idx.active_today_activations:
         if added_evs >= eff_max_events:
             break
         # Do not stack if native DueTimeIndex already hit a real dialogue turn of this ev
-        # (or already hit all target_rids when no real turn exists).
-        if (native_dialogue_hits & act.all_ev_rids) or (set(act.target_rids) <= native_hit_rids):
+        # (unless shield pairing adds the missing earliest commitment turn from act.target_rids).
+        if set(act.target_rids) <= native_hit_rids:
             continue
-        eligible_targets = [rid for rid in act.target_rids if rid not in blocked]
+        if (native_dialogue_hits & act.all_ev_rids) and not shield_pair:
+            continue
+        eligible_targets = [
+            rid for rid in act.target_rids
+            if rid not in blocked and (not shield_pair or rid not in native_hit_rids)
+        ]
         if not eligible_targets:
             continue
 
@@ -911,7 +972,7 @@ def apply_v4_due_incremental(
             if not bypass_score_overwrite:
                 sc = ev_boost - 0.002 * sub_idx
                 out_ranked[rid] = max(out_ranked.get(rid, 0.0), sc)
-            if sub_idx == 0:
+            if sub_idx == 0 or (bypass_score_overwrite and shield_pair and sub_idx < 2):
                 if rid not in out_clues:
                     out_clues[rid] = act.clue_text
             else:

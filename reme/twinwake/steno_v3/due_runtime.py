@@ -226,6 +226,7 @@ class DueRequest:
             arbitrate_due_reserved_clues,
             build_v4_event_index,
             v4_due_index_enabled,
+            v4_due_shield_enabled,
         )
 
         bypass_due = is_unified_index_enabled()
@@ -238,6 +239,18 @@ class DueRequest:
             self.invalidated_ids = self.invalidated_ids | eff_v4_idx.retracted_ids
             excluded = excluded | eff_v4_idx.retracted_ids
 
+        shield_on = v4_due_shield_enabled()
+        note_body_ids = (
+            frozenset(r.record_id for r in view.records if r.extra.get("_note_body"))
+            if shield_on
+            else frozenset()
+        )
+        native_excluded = (
+            excluded | (eff_v4_idx.other_day_due_ids if eff_v4_idx is not None else frozenset()) | note_body_ids
+            if shield_on
+            else excluded
+        )
+
         if bypass_due:
             # Strict T4B bypass contract: inherit distress/venting & ClockGate.muted gates,
             # evaluate native and v4 independently on the same frozen snapshot (zero cascaded peak),
@@ -249,7 +262,7 @@ class DueRequest:
                 query,
                 self.now,
                 scores or {},
-                exclude_ids=excluded,
+                exclude_ids=native_excluded,
                 gate=gate,
                 bypass_score_overwrite=True,
             )
@@ -297,7 +310,7 @@ class DueRequest:
             query,
             self.now,
             scores or {},
-            exclude_ids=excluded,
+            exclude_ids=native_excluded,
             gate=gate,
             bypass_score_overwrite=False,
         )

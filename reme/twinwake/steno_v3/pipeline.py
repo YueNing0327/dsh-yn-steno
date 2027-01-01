@@ -23,7 +23,9 @@ from .contracts import (
     LiveAuthChecker,
     PackingPlan,
     PipelineProfile,
+    PruningDecision,
     RenderReceipt,
+    RsaSlotConfig,
     StageTrace,
 )
 from .due_runtime import DueRequest
@@ -323,9 +325,142 @@ class StenoV3Pipeline:
         due_reserved_clues: Mapping[str, str] | None = None,
         invalidated_due_ids: frozenset[str] = frozenset(),
         status_map: Mapping[str, str] | None = None,
+        pruning_decision: PruningDecision | None = None,
+        rsa_slot_config: RsaSlotConfig | None = None,
+        expected_candidate_version: str | None = None,
     ) -> RenderReceipt:
         """Share one native arbitration and commit for both single and fused queries."""
-        enabled = os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"}
+        # --- Unified Hard Pruning & Budget Choke-Point (4-Party Frozen Contract v1) ---
+        if (
+            pruning_decision is not None
+            and expected_candidate_version
+            and pruning_decision.candidate_version
+            and pruning_decision.candidate_version != expected_candidate_version
+        ):
+            raise ValueError(
+                f"[PruningContractViolation] candidate_version mismatch: "
+                f"expected={expected_candidate_version!r} got={pruning_decision.candidate_version!r}"
+            )
+        prune_hard = (
+            pruning_decision is not None
+            and pruning_decision.error_state is None
+            and pruning_decision.authority == "hard"
+            and pruning_decision.mode in ("keep", "empty")
+        )
+        pruning_trace: dict[str, Any] = {}
+        rsa_slot_trace: dict[str, Any] = {}
+        if pruning_decision is not None:
+            pruning_trace = {
+                "mode": pruning_decision.mode,
+                "authority": pruning_decision.authority,
+                "model_version": pruning_decision.model_version,
+                "candidate_version": pruning_decision.candidate_version,
+                "allow_due": bool(pruning_decision.allow_due),
+                "allow_recent_fallback": bool(pruning_decision.allow_recent_fallback),
+                "max_tokens": pruning_decision.max_tokens,
+                "error_state": pruning_decision.error_state,
+                "keep_count": len(pruning_decision.keep),
+            }
+
+        # Error state is NEVER silently collapsed into a valid empty decision.
+        if pruning_decision is not None and pruning_decision.error_state is not None:
+            pruning_trace["fallback_to_legacy_on_error"] = True
+
+        # Hard empty restraint: zero retrieved memory delivered unless explicitly permitted.
+        if prune_hard and pruning_decision.mode == "empty":
+            if not pruning_decision.allow_due and not pruning_decision.allow_recent_fallback:
+                elapsed_ms = (perf_counter() - t0) * 1000.0
+                empty_rec = _empty_render_receipt(
+                    request_id=view.request_id,
+                    profile=view.profile,
+                    l0_admitted=len(view.records),
+                    l0_rejected=view.rejected_by_l0,
+                    elapsed_ms=elapsed_ms,
+                )
+                return replace(
+                    empty_rec,
+                    trace=replace(empty_rec.trace, pruning_trace={**pruning_trace, "zero_memory_enforced": True}),
+                )
+
+        # Hard keep allowlist (turn-level and span-level) + effective max_tokens cap
+        locked_span_overrides: dict[str, str] = {}
+        allowed_hard_ids: set[str] | None = None
+        if prune_hard:
+            keep_map = pruning_decision.keep if pruning_decision.mode == "keep" else {}
+            due_allowed = set((due_reserved_clues or {}).keys()) if pruning_decision.allow_due else set()
+            allowed_hard_ids = set(keep_map.keys()) | due_allowed
+            if not pruning_decision.allow_due:
+                due_reserved_clues = None
+
+            def _slice_item_spans(it: EvidenceItem, spans: tuple[tuple[int, int], ...]) -> tuple[EvidenceItem, str]:
+                src_txt = it.text or ""
+                parts: list[str] = []
+                n_s = len(src_txt)
+                for cs, ce in spans:
+                    lo = max(0, min(n_s, int(cs)))
+                    hi = max(lo, min(n_s, int(ce)))
+                    if hi > lo:
+                        parts.append(src_txt[lo:hi])
+                sliced = "\n".join(parts)
+                return replace(it, text=sliced, allow_assistant_compress=False), sliced
+
+            filtered_dlg: list[EvidenceItem] = []
+            for it in dialogue_items:
+                if it.item_id not in allowed_hard_ids and it.span.root_id not in allowed_hard_ids:
+                    continue
+                sp_rule = keep_map.get(it.item_id)
+                if sp_rule is None and it.span.root_id in keep_map:
+                    sp_rule = keep_map.get(it.span.root_id)
+                if sp_rule is not None:
+                    it_s, ov_txt = _slice_item_spans(it, sp_rule)
+                    if ov_txt:
+                        locked_span_overrides[it_s.item_id] = ov_txt
+                        filtered_dlg.append(it_s)
+                else:
+                    filtered_dlg.append(it)
+            dialogue_items = filtered_dlg
+            verbatim_items = [
+                it for it in verbatim_items
+                if it.item_id in allowed_hard_ids or it.span.root_id in allowed_hard_ids
+            ]
+            event_items = []
+            broad_items = []
+            neighbor_items = []
+            if not pruning_decision.allow_recent_fallback:
+                recent_items = []
+            if pruning_decision.max_tokens is not None and pruning_decision.max_tokens > 0:
+                eff_cap = min(int(view.profile.total_budget), int(pruning_decision.max_tokens))
+                view = replace(view, profile=replace(view.profile, total_budget=eff_cap))
+            pruning_trace["enforced_keep_items"] = len(dialogue_items)
+            pruning_trace["span_locked_items"] = len(locked_span_overrides)
+
+        # Optional standardized RSA Slot 2 (post_score stage; pre_shortlist runs upstream of pruning)
+        from .rsa_slot import apply_rsa_slot, resolve_rsa_slot_config
+
+        eff_rsa_cfg = resolve_rsa_slot_config(rsa_slot_config)
+        if eff_rsa_cfg.enabled and eff_rsa_cfg.stage == "post_score" and external_rank_scores and not prune_hard:
+            ordered_ext = [
+                rid for rid, _ in sorted(external_rank_scores.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+            ]
+            vecs_by_id = {r.record_id: r.embedding for r in view.records if r.embedding is not None}
+            q_vec_opt = None
+            if refill_vectors is not None and "__query__" in refill_vectors:
+                q_vec_opt = refill_vectors["__query__"]
+            _, new_ext, rsa_slot_trace = apply_rsa_slot(
+                ordered_ext,
+                external_rank_scores,
+                q_vec=q_vec_opt,
+                vectors_by_id=vecs_by_id or refill_vectors,
+                cfg=eff_rsa_cfg,
+                protected_ids=frozenset((due_reserved_clues or {}).keys()),
+            )
+            external_rank_scores = new_ext
+
+        enabled = (
+            False
+            if prune_hard
+            else (os.getenv("STENO_BALANCED_REFILL", "1").strip().lower() not in {"0", "off", "false", "no"})
+        )
         eligible = frozenset(r4_ids).intersection(external_rank_scores or ()) if enabled else frozenset()
         candidates: Sequence[EvidenceItem] = ()
         scores: Mapping[str, float] = {}
@@ -375,12 +510,13 @@ class StenoV3Pipeline:
                 adj = replace(adj, ranking_notes={**adj.ranking_notes, "_vec_scores": vec_scores_map})
 
         # L3: Single 4,500-token Budget Arbiter & Packer
-        plan = arbitrate_and_pack(
-            view,
-            adj,
-            pruner=self.pruner if enabled else None,
-            observer=observe_compression if enabled else None,
-        )
+        arb_kw: dict[str, Any] = {
+            "pruner": self.pruner if enabled else None,
+            "observer": observe_compression if enabled else None,
+        }
+        if locked_span_overrides:
+            arb_kw["locked_text_overrides"] = locked_span_overrides
+        plan = arbitrate_and_pack(view, adj, **arb_kw)
 
         # L4: Single-pass Renderer + Pre-Commit Live Revocation Gate
         elapsed_ms = (perf_counter() - t0) * 1000.0
@@ -392,6 +528,30 @@ class StenoV3Pipeline:
             l2_dropped=adj.dropped_reasons,
             elapsed_ms=elapsed_ms,
         )
+        if pruning_trace or rsa_slot_trace:
+            base = replace(
+                base,
+                trace=replace(base.trace, pruning_trace=pruning_trace, rsa_slot_trace=rsa_slot_trace),
+            )
+        if prune_hard:
+            # Single unified hard choke-point: bypass balanced_refill, rc1_postpack, s1_v2,
+            # assistant_guard, and hardcoded 320-charged recent backfill; verify subset & span invariants.
+            if allowed_hard_ids is not None:
+                bad_ids = [
+                    sp.item_id
+                    for sp in base.trace.delivered_spans
+                    if sp.item_id not in allowed_hard_ids and sp.root_id not in allowed_hard_ids
+                ]
+                if bad_ids:
+                    raise RuntimeError(f"[PruningContractViolation] Delivered unapproved IDs: {bad_ids[:5]}")
+            if locked_span_overrides:
+                delivered_by_id = {it.item_id: it for it in base.plan.p1_primary}
+                for rid, expected_slice in locked_span_overrides.items():
+                    if rid in base.plan.text_overrides and base.plan.text_overrides[rid] != expected_slice:
+                        raise RuntimeError(f"[PruningContractViolation] Span-locked override mutated for {rid}")
+                    if rid in delivered_by_id and base.plan.text_overrides.get(rid, delivered_by_id[rid].text) != expected_slice:
+                        raise RuntimeError(f"[PruningContractViolation] Delivered span text mismatch for {rid}")
+            return base
         downstream_v2 = is_downstream_v2_enabled()
         if not base.commit_ok or base.commit_reject_reason or not base.text:
             return base
@@ -461,6 +621,9 @@ class StenoV3Pipeline:
         external_rank_scores: Mapping[str, float] | None = None,
         r4_ids: Iterable[str] | None = None,
         refill_vectors: Mapping[str, Sequence[float]] | None = None,
+        pruning_decision: PruningDecision | None = None,
+        rsa_slot_config: RsaSlotConfig | None = None,
+        expected_candidate_version: str | None = None,
     ) -> RenderReceipt:
         t0 = perf_counter()
 
@@ -529,31 +692,33 @@ class StenoV3Pipeline:
 
         # L1: Four orthogonal channels consuming only L0 AuthorizedView
         # Track A3: Optional Missing-Only bilingual temporal/sub-event score enhancement
+        # Pure 0-copy precheck skips full `rec_dicts` allocation when query has no temporal/sub-event cue.
         date_window_note: str | None = None
         eff_ext_scores = external_rank_scores
         if external_rank_scores and view.records:
-            from .bilingual_temporal import enhance_external_scores
+            from .bilingual_temporal import enhance_external_scores, needs_temporal_score_enhance
 
-            rec_dicts = [
-                {
-                    "id": r.record_id,
-                    "timestamp": r.timestamp,
-                    "session": r.session_id,
-                    "user": r.user_text,
-                    "assistant": r.assistant_text,
-                    "text": r.raw_text,
-                }
-                for r in view.records
-            ]
-            eff_ext_scores, temp_meta = enhance_external_scores(
-                query=view.query,
-                records=rec_dicts,
-                vec_scores=precomputed_vec_scores or {},
-                base_ext_scores=external_rank_scores,
-                now_dt=view.now,
-                top_k=view.profile.max_primary,
-            )
-            date_window_note = temp_meta.get("date_window_note")
+            if needs_temporal_score_enhance(view.query, view.now):
+                rec_dicts = [
+                    {
+                        "id": r.record_id,
+                        "timestamp": r.timestamp,
+                        "session": r.session_id,
+                        "user": r.user_text,
+                        "assistant": r.assistant_text,
+                        "text": r.raw_text,
+                    }
+                    for r in view.records
+                ]
+                eff_ext_scores, temp_meta = enhance_external_scores(
+                    query=view.query,
+                    records=rec_dicts,
+                    vec_scores=precomputed_vec_scores or {},
+                    base_ext_scores=external_rank_scores,
+                    now_dt=view.now,
+                    top_k=view.profile.max_primary,
+                )
+                date_window_note = temp_meta.get("date_window_note")
 
         ext_ids = set(eff_ext_scores.keys()) if eff_ext_scores else None
         dialogue_items, neighbor_items, recent_items, top30_entropy = build_dialogue_channel(
@@ -618,6 +783,9 @@ class StenoV3Pipeline:
             due_reserved_clues=due_reserved_clues,
             invalidated_due_ids=self.due_request.invalidated_ids if self.due_request else v4_invalidated,
             status_map=status_map,
+            pruning_decision=pruning_decision,
+            rsa_slot_config=rsa_slot_config,
+            expected_candidate_version=expected_candidate_version,
         )
 
     def run(
@@ -639,6 +807,9 @@ class StenoV3Pipeline:
         r4_ids: Iterable[str] | None = None,
         refill_vectors: Mapping[str, Sequence[float]] | None = None,
         request_id: str | None = None,
+        pruning_decision: PruningDecision | None = None,
+        rsa_slot_config: RsaSlotConfig | None = None,
+        expected_candidate_version: str | None = None,
     ) -> RenderReceipt:
         view = build_authorized_view(
             query=query,
@@ -661,6 +832,9 @@ class StenoV3Pipeline:
             external_rank_scores=external_rank_scores,
             r4_ids=r4_ids,
             refill_vectors=refill_vectors,
+            pruning_decision=pruning_decision,
+            rsa_slot_config=rsa_slot_config,
+            expected_candidate_version=expected_candidate_version,
         )
 
     @with_p1_context
