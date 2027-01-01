@@ -494,28 +494,29 @@ class StenoV3Pipeline:
         date_window_note: str | None = None
         eff_ext_scores = external_rank_scores
         if external_rank_scores and view.records:
-            from .bilingual_temporal import enhance_external_scores
+            from .bilingual_temporal import enhance_external_scores, needs_temporal_score_enhance
 
-            rec_dicts = [
-                {
-                    "id": r.record_id,
-                    "timestamp": r.timestamp,
-                    "session": r.session_id,
-                    "user": r.user_text,
-                    "assistant": r.assistant_text,
-                    "text": r.raw_text,
-                }
-                for r in view.records
-            ]
-            eff_ext_scores, temp_meta = enhance_external_scores(
-                query=view.query,
-                records=rec_dicts,
-                vec_scores=precomputed_vec_scores or {},
-                base_ext_scores=external_rank_scores,
-                now_dt=view.now,
-                top_k=view.profile.max_primary,
-            )
-            date_window_note = temp_meta.get("date_window_note")
+            if needs_temporal_score_enhance(view.query, view.now):
+                rec_dicts = [
+                    {
+                        "id": r.record_id,
+                        "timestamp": r.timestamp,
+                        "session": r.session_id,
+                        "user": r.user_text,
+                        "assistant": r.assistant_text,
+                        "text": r.raw_text,
+                    }
+                    for r in view.records
+                ]
+                eff_ext_scores, temp_meta = enhance_external_scores(
+                    query=view.query,
+                    records=rec_dicts,
+                    vec_scores=precomputed_vec_scores or {},
+                    base_ext_scores=external_rank_scores,
+                    now_dt=view.now,
+                    top_k=view.profile.max_primary,
+                )
+                date_window_note = temp_meta.get("date_window_note")
 
         ext_ids = set(eff_ext_scores.keys()) if eff_ext_scores else None
         dialogue_items, neighbor_items, recent_items, top30_entropy = build_dialogue_channel(
@@ -736,29 +737,30 @@ class StenoV3Pipeline:
             date_window_note_i: str | None = None
             eff_ext_i = ext_map_i
             if ext_map_i and view.records:
-                from .bilingual_temporal import enhance_external_scores
+                from .bilingual_temporal import enhance_external_scores, needs_temporal_score_enhance
 
-                if rec_dicts is None:
-                    rec_dicts = [
-                        {
-                            "id": r.record_id,
-                            "timestamp": r.timestamp,
-                            "session": r.session_id,
-                            "user": r.user_text,
-                            "assistant": r.assistant_text,
-                            "text": r.raw_text,
-                        }
-                        for r in view.records
-                    ]
-                eff_ext_i, temp_meta = enhance_external_scores(
-                    query=q_i,
-                    records=rec_dicts,
-                    vec_scores=vec_map_i or {},
-                    base_ext_scores=ext_map_i,
-                    now_dt=view.now,
-                    top_k=view.profile.max_primary,
-                )
-                date_window_note_i = temp_meta.get("date_window_note")
+                if needs_temporal_score_enhance(q_i, view.now):
+                    if rec_dicts is None:
+                        rec_dicts = [
+                            {
+                                "id": r.record_id,
+                                "timestamp": r.timestamp,
+                                "session": r.session_id,
+                                "user": r.user_text,
+                                "assistant": r.assistant_text,
+                                "text": r.raw_text,
+                            }
+                            for r in view.records
+                        ]
+                    eff_ext_i, temp_meta = enhance_external_scores(
+                        query=q_i,
+                        records=rec_dicts,
+                        vec_scores=vec_map_i or {},
+                        base_ext_scores=ext_map_i,
+                        now_dt=view.now,
+                        top_k=view.profile.max_primary,
+                    )
+                    date_window_note_i = temp_meta.get("date_window_note")
 
             ext_ids_i = set(eff_ext_i.keys()) if eff_ext_i else None
             d_i, n_i, r_i, ent_i = build_dialogue_channel(

@@ -670,7 +670,7 @@ def _arbitrate_and_pack_once(
     # Refill can retry the very same rejected draft. Cache only plain primary drafts
     # within this request; adj retains every primary, so object identities stay valid.
     primary_costs: dict[tuple[int, ...], int] = {}
-    draft_counter = _new_draft_counter() if os.getenv("STENO_353_DRAFT_BPE") == "1" else None
+    draft_counter = _new_draft_counter() if os.getenv("STENO_353_DRAFT_BPE", "1") != "0" else None
 
     def measure() -> int:
         nonlocal dry_runs

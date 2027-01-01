@@ -48,10 +48,22 @@ def _get_cl100k_encoder():
         return None
 
 
+@lru_cache(maxsize=32768)
+def _count_tokens_cl100k_cached(text: str) -> int:
+    enc = _get_cl100k_encoder()
+    if enc is not None:
+        return len(enc.encode_ordinary(text))
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, int(cjk * 1.5 + other / 3.5))
+
+
 def count_tokens(text: str) -> int:
     """Count tokens using cl100k_base encode_ordinary (matches ReMe & D12P), with safe fallback."""
     if not text:
         return 0
+    if len(text) <= 8192:
+        return _count_tokens_cl100k_cached(text)
     enc = _get_cl100k_encoder()
     if enc is not None:
         return len(enc.encode_ordinary(text))

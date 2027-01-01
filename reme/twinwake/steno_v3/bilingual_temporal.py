@@ -565,6 +565,20 @@ def _clause_match_score(clause_toks: set[str], text: str) -> float:
     return hits / max(1.0, math.sqrt(len(clause_toks)))
 
 
+def needs_temporal_score_enhance(query: str, now_dt: datetime | None) -> bool:
+    """Pure 0-copy precheck: returns False iff `enhance_external_scores` is guaranteed a bit-exact no-op."""
+    if not query:
+        return False
+    if extract_bilingual_date_window(query, now_dt) is not None:
+        return True
+    sub_events = extract_sub_events(query)
+    if len(sub_events) >= 2:
+        return True
+    if is_multi_event_ordering_query(query) and len(sub_events) != 2:
+        return True
+    return False
+
+
 def enhance_external_scores(
     *,
     query: str,
