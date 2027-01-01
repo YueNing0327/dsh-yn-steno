@@ -14,6 +14,7 @@ file's frontmatter (existing keys overwritten, missing keys inserted).
 import frontmatter
 
 from ._base import _FileIOStep, frontmatter_target
+from ._entity_guard import normalize_and_filter_entities, normalize_event_key
 from ._file_io import write_file_safe
 from ...core.registry import R
 
@@ -59,14 +60,31 @@ class FrontmatterUpdateStep(_FileIOStep):
                 elif key_error:
                     payload["error"] = key_error
                 else:
+                    sanitized_meta = dict(metadata)
+                    drop_ev = False
+                    for ent_key in ("entities", "entity_keys"):
+                        if ent_key in sanitized_meta and sanitized_meta[ent_key] is not None:
+                            sanitized_meta[ent_key] = normalize_and_filter_entities(
+                                sanitized_meta[ent_key],
+                                strict_type=False,
+                            )
+                    if "ev" in sanitized_meta and sanitized_meta["ev"] is not None:
+                        cleaned_ev = normalize_event_key(sanitized_meta["ev"], strict_type=False)
+                        if cleaned_ev is not None:
+                            sanitized_meta["ev"] = cleaned_ev
+                        else:
+                            sanitized_meta.pop("ev", None)
+                            drop_ev = True
                     post = frontmatter.loads(target.read_text(encoding="utf-8"))
-                    post.metadata.update(metadata)
+                    post.metadata.update(sanitized_meta)
+                    if drop_ev:
+                        post.metadata.pop("ev", None)
                     await write_file_safe(target, frontmatter.dumps(post))
                     try:
                         await self._index_file_changes([target])
                     except Exception as exc:
                         payload["error"] = str(exc)
-                    payload["updated"] = metadata
+                    payload["updated"] = sanitized_meta
 
         if "error" in payload:
             self.context.response.success = False

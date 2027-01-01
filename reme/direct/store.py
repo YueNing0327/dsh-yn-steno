@@ -574,6 +574,11 @@ def render_reme_direct_summary_markdown(
             if norm_target_path:
                 meta["related_target_path"] = norm_target_path
 
+    if record.entities:
+        meta["entities"] = list(record.entities)
+    if record.ev:
+        meta["ev"] = record.ev
+
     lines = [
         f"# {record.item}",
         "",

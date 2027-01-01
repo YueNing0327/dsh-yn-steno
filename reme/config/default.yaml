@@ -1267,6 +1267,11 @@ components:
         - timestamp
         - entities
         - entity_keys
+        - ev
+        - due
+        - fc
+        - ot
+        - schema_version
         - revoked
         - _REVOKED
         - secret

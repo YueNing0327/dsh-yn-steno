@@ -378,6 +378,10 @@ def build_links_and_status(
             # The explicit head must remain the predecessor for the next update, even on a timestamp tie.
             continue
         last_by_topic[topic] = rec
+        if supersedes_map.get(rec.record_id):
+            # Explicit supersedes_ids / five4_target already resolved; never fabricate
+            # an extra implicit edge onto an unrelated non-superseding add/confirm note.
+            continue
         is_update = op in ("update", "replace", "reschedule", "correct", "correction") or bool(
             _RESCHEDULE_RE.search(txt)
         )

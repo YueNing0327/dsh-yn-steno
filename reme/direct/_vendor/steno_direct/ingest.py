@@ -24,12 +24,14 @@ from typing import Any
 import frontmatter
 
 from .models import (
+    ALLOWED_ACTION_FIELDS,
     CLOSING_OPERATIONS,
     FIVE_FIELDS,
     FIVE_FIELD_INSTRUCTION,
     INDEPENDENT_OPERATIONS,
     MANAGED_BY,
     MAX_CANDIDATES,
+    MAX_ENTITIES_PER_NOTE,
     MAX_ITEM_LEN,
     MAX_TEXT_LEN,
     OPERATIONS,
@@ -46,6 +48,8 @@ from .models import (
     create_only_write_text,
     digest,
     extract_terms,
+    normalize_and_filter_entities,
+    normalize_event_key,
     normalize_rel_path,
     now_iso,
     parse_aware_time,
@@ -194,7 +198,12 @@ class CandidateBank:
             return
         idx = len(self.notes)
         self.notes.append((record, at))
-        for token in set(extract_terms(record.item + "\n" + record.text)):
+        term_parts = [record.item, record.text]
+        if record.entities:
+            term_parts.extend(record.entities)
+        if record.ev:
+            term_parts.append(record.ev)
+        for token in set(extract_terms("\n".join(term_parts))):
             self.index[token].append(idx)
 
     def prior(self, turn: AuthorizedTurn, clock: datetime) -> dict[str, DirectRecord]:
@@ -226,12 +235,23 @@ def build_five_field_order_payload(
 ) -> dict[str, Any]:
     """Build exact deterministic five-field extraction payload and request_sha256."""
     history = [[alias, rec.item, rec.known_at, rec.text] for alias, rec in prior.items()]
-    payload = {
+    payload: dict[str, Any] = {
         "policy": POLICY_NAME,
         "instruction": FIVE_FIELD_INSTRUCTION,
         "turn": ["u", turn.time, turn.user],
         "history": history,
     }
+    prior_anchors: dict[str, dict[str, Any]] = {}
+    for alias, rec in prior.items():
+        anchor: dict[str, Any] = {}
+        if rec.ev:
+            anchor["ev"] = rec.ev
+        if rec.entities:
+            anchor["ent"] = list(rec.entities)
+        if anchor:
+            prior_anchors[alias] = anchor
+    if prior_anchors:
+        payload["prior_anchors"] = prior_anchors
     authority = {
         "domain": domain,
         "source": turn.pointer.to_dict(),
@@ -283,8 +303,15 @@ def validate_and_materialize_actions(
     records: list[DirectRecord] = []
 
     for idx, entry in enumerate(items):
-        if type(entry) is not dict or set(entry.keys()) != FIVE_FIELDS:
-            raise ValueError(f"action[{idx}] must contain exactly keys item, text, target, op, src")
+        if type(entry) is not dict:
+            raise ValueError(f"action[{idx}] must be a JSON object")
+        entry_keys = set(entry.keys())
+        if not FIVE_FIELDS.issubset(entry_keys) or not entry_keys.issubset(ALLOWED_ACTION_FIELDS):
+            raise ValueError(
+                f"action[{idx}] must contain required keys item, text, target, op, src (optional: ent, ev)"
+            )
+        if "ent" in entry and "entities" in entry:
+            raise ValueError(f"action[{idx}] must not specify both 'ent' and 'entities'")
         fp = digest(entry)
         if fp in seen:
             raise ValueError(f"action[{idx}] is a duplicate action")
@@ -319,11 +346,26 @@ def validate_and_materialize_actions(
         if type(op_val) is not str or op_val not in OPERATIONS:
             raise ValueError(f"action[{idx}].op unknown operation: {op_val!r}")
 
+        has_explicit_ent = ("ent" in entry) or ("entities" in entry)
+        raw_ent = entry["ent"] if "ent" in entry else entry.get("entities")
+        try:
+            filtered_ent = normalize_and_filter_entities(raw_ent, strict_type=has_explicit_ent)
+        except ValueError as exc:
+            raise ValueError(f"action[{idx}]: {exc}") from None
+
+        try:
+            ev_val = normalize_event_key(entry.get("ev"), strict_type=("ev" in entry))
+        except ValueError as exc:
+            raise ValueError(f"action[{idx}]: {exc}") from None
+
         supersedes: list[str] = []
         if op_val in INDEPENDENT_OPERATIONS:
             if target_alias is not None:
                 raise ValueError(f"action[{idx}] with op={op_val!r} must have target=[null]")
             target_id: str | None = None
+            if op_val == "none":
+                filtered_ent = []
+                ev_val = None
         else:
             if type(target_alias) is not str or target_alias not in prior:
                 raise ValueError(f"action[{idx}] references unavailable candidate target: {target_alias!r}")
@@ -335,6 +377,18 @@ def validate_and_materialize_actions(
             target_id = parent.record_id
             if op_val in SUPERSEDING_OPERATIONS:
                 supersedes.append(parent.record_id)
+            # Guard #1: canonical ev & entity inheritance on updates (prevents synonym fragmentation).
+            if parent.ev:
+                ev_val = parent.ev
+            if parent.entities:
+                if op_val in {"add", "confirm"}:
+                    filtered_ent = normalize_and_filter_entities(
+                        [*parent.entities, *filtered_ent],
+                        max_entities=MAX_ENTITIES_PER_NOTE,
+                        strict_type=False,
+                    )
+                elif not filtered_ent:
+                    filtered_ent = list(parent.entities[:MAX_ENTITIES_PER_NOTE])
 
         rec_hash = digest([request_sha256, entry, known_dt.isoformat()])
         record_id = f"steno-direct-v1-{rec_hash[:24]}"
@@ -367,6 +421,8 @@ def validate_and_materialize_actions(
                 revoked=False,
                 supersedes_ids=supersedes,
                 request_sha256=request_sha256,
+                entities=filtered_ent,
+                ev=ev_val,
             )
         )
     return records
@@ -403,6 +459,10 @@ def render_direct_summary_markdown(record: DirectRecord, *, target_note_path: st
         meta["five4_target"] = target_id
     if record.supersedes_ids:
         meta["supersedes_ids"] = list(record.supersedes_ids)
+    if record.entities:
+        meta["entities"] = list(record.entities)
+    if record.ev:
+        meta["ev"] = record.ev
 
     lines = [
         f"# {record.item}",
