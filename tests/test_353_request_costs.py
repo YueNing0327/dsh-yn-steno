@@ -118,7 +118,8 @@ def test_same_view_only(monkeypatch, costs):
     rows = _rows()
     initial = _read(rows)
     assert initial[0].commit_ok and initial[0].text
-    assert costs == ["lexical", "lexical"]
+    # In Steno 3.5.4+, STENO_353_DRAFT_BPE defaults to enabled ("1") for zero-diff BPE acceleration.
+    assert costs == ["lexical", "draft", "lexical"]
     for lex, bpe in product((0, 1), repeat=2):
         monkeypatch.setenv(LEXICAL, str(lex))
         monkeypatch.setenv(DRAFT, str(bpe))

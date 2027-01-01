@@ -1,0 +1,166 @@
+"""Comprehensive unit tests for Steno 3.5.4 + V16 Unified Complete modules (calendar, pruner, assistant folder, engine)."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import pytest
+
+from reme.twinwake.steno_v3.l4_renderer import ANTI_FABRICATION_CONTRACT, count_tokens
+from reme.twinwake.steno_v3.v16_calendar import (
+    attach_english_calendar_clues,
+    extract_calendar_clues,
+    resolve_relative_expr,
+)
+from reme.twinwake.steno_v3.v16_pruner import (
+    choose_v16_short_drop_ids,
+    fold_assistant_smart_v2,
+    select_and_pack_long_assistant,
+)
+from reme.twinwake.steno_v3.v16_complete import (
+    StenoCompleteV16Engine,
+    detect_scene,
+    get_complete_v16_env,
+)
+
+
+def test_resolve_relative_expr_calendar_math():
+    mon = dt.date(2023, 5, 8)  # Monday
+    assert resolve_relative_expr(mon, "yesterday") == "7 May 2023 (Sun)"
+    assert resolve_relative_expr(mon, "tomorrow") == "9 May 2023 (Tue)"
+    assert resolve_relative_expr(mon, "last Friday") == "5 May 2023 (Fri)"
+    assert resolve_relative_expr(mon, "next Wednesday") == "10 May 2023 (Wed)"
+    assert resolve_relative_expr(mon, "two weeks ago") == "24 April 2023 (Mon)"
+    assert resolve_relative_expr(mon, "3 days ago") == "5 May 2023 (Fri)"
+    assert resolve_relative_expr(mon, "last month") == "April 2023"
+    assert resolve_relative_expr(mon, "last year") == "2022"
+    assert resolve_relative_expr(mon, "last weekend") == "6–7 May 2023"
+    # Leap year boundary
+    mar1 = dt.date(2024, 3, 1)
+    assert resolve_relative_expr(mar1, "yesterday") == "29 February 2024 (Thu)"
+
+
+def test_attach_english_calendar_clues_verbatim_and_budget():
+    user_line = "Caroline: I went to the support group yesterday and loved it."
+    payload = (
+        f"[2023-05-08T13:56:00+08:00] 用户：{user_line}\n\n"
+        f"{ANTI_FABRICATION_CONTRACT}"
+    )
+    top_blocks = [{"date": "2023-05-08T13:56:00+08:00", "user": user_line, "assistant": ""}]
+    new_pay, new_tok = attach_english_calendar_clues(
+        payload, "When did Caroline go to the support group?", top_blocks, budget=4500
+    )
+    assert user_line in new_pay
+    assert "[2023-05-08 Mon 13:56:00+08:00]" in new_pay
+    assert "MonT" not in new_pay
+    assert "[Calendar Reference]" in new_pay
+    assert "7 May 2023 (Sun)" in new_pay
+    assert new_pay.endswith(ANTI_FABRICATION_CONTRACT)
+    assert new_tok == count_tokens(new_pay) <= 4500
+
+    # Non-temporal query should NOT inject [Calendar Reference]
+    non_t_pay, _ = attach_english_calendar_clues(
+        payload, "What is Caroline's favorite hobby?", top_blocks, budget=4500
+    )
+    assert "[Calendar Reference]" not in non_t_pay
+    assert user_line in non_t_pay
+
+    # Tight budget fallback never overflows
+    tight_pay, tight_tok = attach_english_calendar_clues(
+        payload, "When did Caroline go?", top_blocks, budget=count_tokens(payload)
+    )
+    assert tight_tok <= count_tokens(payload)
+    assert tight_pay.endswith(ANTI_FABRICATION_CONTRACT)
+
+
+def test_fold_assistant_smart_v2_invariants():
+    long_essay = " ".join(["This is a very long irrelevant recipe paragraph about baking bread."] * 40)
+    qt = {"marathon", "boston"}
+
+    # Rank 1 with short reply -> verbatim
+    assert fold_assistant_smart_v2("Sure, noted!", "I ran Boston marathon.", qt, is_asst_query=False, rank=1) == "Sure, noted!"
+    # Past-tense assistant query -> Top 6 verbatim even if long
+    assert fold_assistant_smart_v2(long_essay, "Give me a recipe.", qt, is_asst_query=True, rank=5) == long_essay
+    # Rank 3 irrelevant long essay on user query -> omitted cleanly (no placeholder clutter)
+    assert fold_assistant_smart_v2(long_essay, "I ran Boston marathon.", qt, is_asst_query=False, rank=3) == ""
+    # Rank 1 irrelevant long essay on user query -> folded to concise opening (not 600-tok wall)
+    r1 = fold_assistant_smart_v2(long_essay, "I ran Boston marathon.", qt, is_asst_query=False, rank=1)
+    assert count_tokens(r1) < 80 and r1.endswith("[...]")
+
+
+def test_choose_v16_short_drop_ids_protects_anchors_and_neighbors():
+    blocks = []
+    for i in range(40):
+        blocks.append({
+            "id": i,
+            "rank": i + 1,
+            "protected": (i == 0),
+            "in_base": (i < 15),
+            "session_id": "s1" if i < 10 else f"s{i}",
+            "turn": i + 1,
+            "views15": [{
+                "main_rank_logits": 6.0 if i == 0 else (-2.0 - 0.1 * i),
+                "memory_rank_logits": 5.5 if i == 0 else (-2.5 - 0.1 * i),
+                "lora_rank_logits": 5.8 if i == 0 else (-2.2 - 0.1 * i),
+                "main_keep_prob": 0.95 if i == 0 else 0.02,
+                "memory_keep_prob": 0.90 if i == 0 else 0.02,
+                "lora_keep_prob": 0.92 if i == 0 else 0.02,
+            }],
+        })
+    c15 = [3.0 if i == 0 else (-2.5 - 0.05 * i) for i in range(40)]
+    desc = {"query": "Where did Alice buy her violin?", "n_query": 1, "blocks": blocks}
+    drops = choose_v16_short_drop_ids(desc, c15)
+    drop_set = set(drops)
+    # Protected block 0 and ±1 neighbor block 1 must NEVER be dropped
+    assert 0 not in drop_set
+    assert 1 not in drop_set
+    # Tail low-confidence filler on sharp single-hop query SHOULD be dropped
+    assert len(drops) >= 15
+    assert len(drops) < len(blocks)
+
+
+def test_select_and_pack_long_assistant_preserves_verbatim_user_and_budget():
+    long_asst = " ".join(["Here is an exhaustive 500-word essay with extra background details."] * 45)
+    cands = [
+        {
+            "rid": f"t{i}", "turn": i, "session_id": f"s{i % 5}",
+            "time": f"2023-05-{10 + (i % 15):02d}T10:00:00+08:00",
+            "user": f"My unique user fact number {i} happened yesterday.",
+            "assistant": long_asst,
+            "b_score": 5.0 - 0.3 * i, "main_kp": max(0.01, 0.9 - 0.05 * i), "has06": True,
+        }
+        for i in range(1, 30)
+    ]
+    payload, ftok, picked = select_and_pack_long_assistant(
+        "When did my unique user fact number 1 happen?", cands, total_budget=4500, add_calendar=True
+    )
+    assert "My unique user fact number 1 happened yesterday." in payload
+    assert payload.endswith(ANTI_FABRICATION_CONTRACT)
+    assert ftok == count_tokens(payload) <= 2200
+    assert "[Calendar Reference]" in payload
+    assert len(picked) >= 4
+
+
+def test_complete_env_and_cpu_fallback_engine():
+    from types import SimpleNamespace as NS
+
+    env = get_complete_v16_env()
+    assert env["STENO_354_UNIFIED_INDEX"] == "1"
+    assert env["STENO_354_PRECLIFF_FUSION"] == "1"
+    assert env["STENO_351_TAIL_MMR_LAMBDA"] == "0.78"
+    assert env["STENO_354_V4_DUE_FULL_CHAIN"] == "1"
+    assert env["STENO_353_M02_TIERED_PACK"] == "1"
+    eng = StenoCompleteV16Engine(backbone_dir=None, device="cpu_fallback")
+    assert not eng.has_reranker
+
+    # 3-regime physical scene router: short_3view vs long_fast_06b vs mega-doc cpu_w2
+    def _mk_ev(u_words: int, a_words: int):
+        u = " ".join(["fact"] * u_words)
+        a = " ".join(["detail"] * a_words)
+        return {
+            f"t{i}": NS(source={"utterances": [{"speaker": "user", "text": u}, {"speaker": "assistant", "text": a}]})
+            for i in range(1, 12)
+        }
+
+    assert detect_scene(_mk_ev(20, 20), [f"t{i}" for i in range(1, 12)]) == "short_3view"
+    assert detect_scene(_mk_ev(30, 260), [f"t{i}" for i in range(1, 12)]) == "long_fast_06b"
+    assert detect_scene(_mk_ev(110, 750), [f"t{i}" for i in range(1, 12)]) == "cpu_w2"
