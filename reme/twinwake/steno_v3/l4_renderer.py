@@ -48,6 +48,56 @@ ENV_L4_CONTRACT_V2 = "STENO_354_L4_CONTRACT_V2"
 _TRUTHY_L4 = frozenset({"1", "true", "on", "yes"})
 
 
+def _tc_pure_header_enabled() -> bool:
+    return os.getenv("STENO_TC_PURE_HEADER", "0").strip().lower() in _TRUTHY_L4
+
+
+def _tc_clean_asst_enabled() -> bool:
+    return os.getenv("STENO_TC_CLEAN_ASST", "0").strip().lower() in _TRUTHY_L4
+
+
+def _compact_iso_ts(ts: str) -> str:
+    """Pure-numeric compact ISO timestamp: strip redundant ':00' seconds & timezone offset."""
+    s = (ts or "").strip()
+    if len(s) >= 16 and s[4:5] == "-" and s[7:8] == "-" and s[10:11] in ("T", " "):
+        hm = s[11:16]
+        if hm == "00:00" and (len(s) == 16 or s[16:19] in (":00", "")):
+            return s[:10]
+        return f"{s[:10]} {hm}"
+    return s
+
+
+_MD_BOLD_RE = re.compile(r"\*\*([^*\n]+?)\*\*")
+_MD_HDR_RE = re.compile(r"(?m)^#{1,6}\s+")
+_MD_HR_RE = re.compile(r"(?m)^[\-\*_]{3,}\s*$")
+_MULTI_NL_RE = re.compile(r"\n{2,}")
+_MULTI_SP_RE = re.compile(r"[ \t]{2,}")
+_ASST_PREAMBLE_RE = re.compile(
+    r"^(?:(?:Sure|Certainly|Of course|Absolutely|Great question|Great|Awesome|Got it|Thanks for sharing|"
+    r"I'd be happy to help(?: you)?(?: with that)?|Here(?:'s| is| are) (?:a |the |some )?(?:breakdown|summary|overview|list|guide|plan|ideas|suggestions)?[^.\n!?:]*)[!.,:]?\s*)+",
+    re.IGNORECASE,
+)
+_ASST_OUTRO_RE = re.compile(
+    r"(?:\n+|\s+)(?:(?:Let me know|Feel free to ask|Hope this helps|If you (?:need|have|want) (?:any )?(?:more|further|other)[^.\n!?]*|Good luck[^.\n!?]*|Happy to help[^.\n!?]*|请问还有什么|如有需要随时|希望这(?:对你有帮助|些信息对你有帮助))[^.\n!?]*[.!！。?？]?\s*)+$",
+    re.IGNORECASE,
+)
+
+
+def clean_assistant_safe(text: str) -> str:
+    """Lossless markdown/whitespace & boilerplate preamble/outro cleanup on assistant text ONLY."""
+    if not text:
+        return text
+    s = text.strip()
+    s = _MD_HR_RE.sub("", s)
+    s = _MD_HDR_RE.sub("", s)
+    s = _MD_BOLD_RE.sub(r"\1", s)
+    s = _ASST_PREAMBLE_RE.sub("", s)
+    s = _ASST_OUTRO_RE.sub("", s)
+    s = _MULTI_NL_RE.sub("\n", s)
+    s = _MULTI_SP_RE.sub(" ", s)
+    return s.strip() or text.strip()
+
+
 def is_l4_contract_v2_enabled() -> bool:
     return os.getenv(ENV_L4_CONTRACT_V2, "0").strip().lower() in _TRUTHY_L4
 
@@ -222,6 +272,9 @@ def _format_item_block(
         ts = item.timestamp or ""
 
     if item.channel.value in ("dialogue", "neighbor", "recent"):
+        pure_hdr = _tc_pure_header_enabled()
+        if pure_hdr and ts:
+            ts = _compact_iso_ts(ts)
         if item.item_id in text_overrides:
             # Compressed override already contains structured User/Assistant lines
             body = text_overrides[item.item_id]
@@ -232,13 +285,16 @@ def _format_item_block(
             tag = f"[user @ {ts}{st_suffix}]" if ts else f"[user{st_suffix}]"
             parts.append(f"{tag} {item.user_text}")
         if item.assistant_text:
+            a_txt = clean_assistant_safe(item.assistant_text) if _tc_clean_asst_enabled() else item.assistant_text
             compact = (
                 item.user_text
-                and isinstance(text_overrides, DisplayOverrides)
-                and item.item_id in text_overrides.compact_ids
+                and (
+                    pure_hdr
+                    or (isinstance(text_overrides, DisplayOverrides) and item.item_id in text_overrides.compact_ids)
+                )
             )
             tag = f"[assistant @ {ts}]" if ts and not compact else "[assistant]"
-            parts.append(f"{tag} {item.assistant_text}")
+            parts.append(f"{tag} {a_txt}")
         if parts:
             return "\n".join(parts)
         tag = f"[{ts or item.item_id}{st_suffix}]"

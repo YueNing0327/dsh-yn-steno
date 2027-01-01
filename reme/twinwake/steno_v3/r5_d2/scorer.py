@@ -460,15 +460,16 @@ class D2H2Scorer:
                 ]
                 skip_topcut_docqa = is_evidence_pool_assistant_heavy_doc_qa(evidence_map, raw_ord_ids)
 
+            emit_cap = 200 if os.getenv("STENO_354_D2_EMIT_200", "0").strip().lower() in _TRUTHY_ENV else 120
             if skip_topcut_docqa:
                 order_dq = sorted(
                     range(len(current.ids)),
                     key=lambda i: (-float(raw[i]), int(current.candidates[i]["tid"])),
-                )[:120]
+                )[:emit_cap]
                 scores = {current.ids[i]: float(raw[i]) for i in order_dq}
             else:
-                scores = top_cut(current, raw, top_k, query=query)
-            require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), 120), "scope")
+                scores = top_cut(current, raw, top_k, query=query, emit_cap=emit_cap)
+            require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), emit_cap), "scope")
 
             if preserve_last_id is not None:
                 scores = protect_latest_authorized_in_handoff(

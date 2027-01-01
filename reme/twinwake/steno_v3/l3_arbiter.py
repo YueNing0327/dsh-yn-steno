@@ -49,6 +49,8 @@ from .l4_renderer import (
     _detect_self_contradictions,
     _format_item_block,
     _new_draft_counter,
+    _tc_clean_asst_enabled,
+    clean_assistant_safe,
     count_tokens,
     dry_run_tokens,
     render_draft,
@@ -279,7 +281,7 @@ def _compress_long_assistant(
     from .temporal_broad import is_temporal_order_query
 
     temporal_q = is_temporal_order_query(query)
-    asst_work = item.assistant_text
+    asst_work = clean_assistant_safe(item.assistant_text) if _tc_clean_asst_enabled() else item.assistant_text
     if "```" in asst_work and (temporal_q or max_asst_tokens is not None):
         asst_work = _CODE_BLOCK_RE.sub(
             lambda m: "[code block omitted]" if count_tokens(m.group(0)) >= 55 else m.group(0),

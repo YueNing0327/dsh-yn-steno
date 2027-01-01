@@ -728,10 +728,12 @@ def adjudicate(
     # Budget-aware dynamic K: short-utterance corpora (e.g. ~50 tok/row) expand primary K up to max_primary_cap
     # while long-turn corpora (e.g. BEAM ~800 tok/turn) stay cleanly at profile.max_primary (12).
     short = False
+    short_avg_chars = 9999.0
     eff_top_k = profile.max_primary
     if profile.dynamic_primary_k and profile.max_primary >= 6 and base_scored:
         top_sample = sorted(base_scored, key=lambda it: -adj_scores.get(it.item_id, it.score))[:12]
         avg_chars = sum(len(it.text) for it in top_sample) / max(1, len(top_sample))
+        short_avg_chars = avg_chars
         if avg_chars < 600:
             short = True
             est_k = int(10500.0 / max(120.0, avg_chars))
@@ -833,6 +835,38 @@ def adjudicate(
         saturated = tuple(primary_list[end:])
         primary_list = primary_list[:end]
         dropped.update({it.item_id: "saturated_skip" for it in saturated})
+
+    # Coverage-gated score-cliff anti-padding: on compact short-turn logs (avg_chars < 220,
+    # n_records <= 1000) with a sharp Top-K score cliff, stop stuffing negative-score filler turns
+    # past the cliff while protecting 100% of core primaries, due/correction anchors, and mega-archives.
+    if (
+        _is_env_truthy("STENO_TC_ANTI_PAD", "0")
+        and short
+        and active_cliff_k
+        and short_avg_chars < 220.0
+        and len(view.records) <= 1000
+        and len(primary_list) > profile.max_primary
+    ):
+        req_keys = {key for root, heads in (head_map or {}).items() for key in (root, *heads)}
+        for dep in verbatim_items:
+            if dep.date_clue_text or dep.supersedes_ids or dep.anchor_ids:
+                req_keys.update((dep.span.root_id, *dep.supersedes_ids, *dep.anchor_ids))
+        agg_q = is_aggregate_query_intent(view.query) or bool(broad_items)
+        core_n = max(profile.max_primary, active_cliff_k)
+        tail_cap = 30 if agg_q else 24
+        kept_head = list(primary_list[:core_n])
+        kept_tail = []
+        for it in primary_list[core_n:]:
+            if (
+                it.date_clue_text or it.supersedes_ids or it.anchor_ids
+                or it.item_id in req_keys or it.span.root_id in req_keys
+            ):
+                kept_tail.append(it)
+            elif len(kept_head) + len(kept_tail) < tail_cap and (float(adj_scores.get(it.item_id, it.score)) > -0.25 or agg_q):
+                kept_tail.append(it)
+            else:
+                dropped[it.item_id] = "anti_pad_neg_tail"
+        primary_list = kept_head + kept_tail
 
     # S1_v2: Record latest L0-authorized turn for fail-safe post-balanced_refill floor
     # strictly WITHOUT perturbing L2 primary ranking order.

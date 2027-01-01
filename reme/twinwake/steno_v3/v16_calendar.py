@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import os
 import re
 from typing import Any, Mapping, Sequence
 
@@ -234,6 +235,10 @@ def attach_english_calendar_clues(
     """
     if not payload:
         return payload, 0
+    # Prevent English weekday/calendar prose bleed into Chinese cards when pure-numeric headers are active.
+    if os.getenv("STENO_TC_PURE_HEADER", "0").strip().lower() in {"1", "true", "on", "yes"}:
+        if sum(1 for ch in (query or "") if "\u4e00" <= ch <= "\u9fff") >= 2:
+            return payload, count_tokens(payload)
     c_marker = "【作答契约】"
     c_pos = payload.rfind(c_marker)
     if c_pos >= 0:

@@ -161,6 +161,83 @@ def test_complete_env_and_cpu_fallback_engine():
             for i in range(1, 12)
         }
 
-    assert detect_scene(_mk_ev(20, 20), [f"t{i}" for i in range(1, 12)]) == "short_3view"
-    assert detect_scene(_mk_ev(30, 260), [f"t{i}" for i in range(1, 12)]) == "long_fast_06b"
-    assert detect_scene(_mk_ev(110, 750), [f"t{i}" for i in range(1, 12)]) == "cpu_w2"
+    assert detect_scene(_mk_ev(20, 20), [f"t{i}" for i in range(1, 12)]) == "v17_single_view"
+    assert detect_scene(_mk_ev(30, 260), [f"t{i}" for i in range(1, 12)]) == "v17_single_view"
+    assert detect_scene(_mk_ev(110, 1200), [f"t{i}" for i in range(1, 12)]) == "cpu_w2"
+
+
+def test_steno_354_final_invariants_h3_tc_fusion_and_capped_packer(monkeypatch):
+    from reme.twinwake.nextgen_v12._p0b1_tracks import adaptive_pool_size
+    from reme.twinwake.steno_v3.l4_renderer import ANTI_FABRICATION_CONTRACT, _compact_iso_ts, clean_assistant_safe
+    from reme.twinwake.steno_v3.v16_calendar import attach_english_calendar_clues
+    from reme.twinwake.steno_v3.v16_complete import _compute_conf_boost_fusion
+    from reme.twinwake.steno_v3.v17_packer import pack_v17_card, prune_assistant_text_with_v17
+
+    # 1. COMPLETE_V16_BASE_ENV verified flags (SinglePoolPrior OFF, H3 + FINAL_TC ON)
+    env = get_complete_v16_env()
+    assert env["STENO_354_SINGLE_POOL_PRIOR"] == "0"
+    assert env["STENO_354_UNIFIED_POOL_240"] == "1"
+    assert env["STENO_354_D2_EMIT_200"] == "0"
+    assert env["STENO_TC_PURE_HEADER"] == "1"
+    assert env["STENO_TC_CLEAN_ASST"] == "1"
+    assert env["STENO_TC_ANTI_PAD"] == "0"
+
+    # 2. H3 small-corpus cap=240 fix (gated)
+    monkeypatch.setenv("STENO_354_UNIFIED_POOL_240", "1")
+    assert adaptive_pool_size(180) == 180
+    assert adaptive_pool_size(500) == 240
+    monkeypatch.setenv("STENO_354_UNIFIED_POOL_240", "0")
+    assert adaptive_pool_size(180) == 120
+
+    # 3. Pure-numeric timestamp + safe assistant cleanup + Chinese calendar bleed block
+    assert _compact_iso_ts("2026-03-14T10:30:00+08:00") == "2026-03-14 10:30"
+    assert _compact_iso_ts("2026-03-14T00:00:00+00:00") == "2026-03-14"
+    cleaned = clean_assistant_safe("Sure! Here is a summary:\n## Details\n**Important** value is 42.\n\nLet me know if you need more help!")
+    assert "Important value is 42." in cleaned
+    assert "**" not in cleaned
+    monkeypatch.setenv("STENO_TC_PURE_HEADER", "1")
+    zh_payload = "【相关记忆】\n[user @ 2026-03-14 10:00] 明天去开会\n\n" + ANTI_FABRICATION_CONTRACT
+    out_zh, _ = attach_english_calendar_clues(zh_payload, "明天开会是几点？", [], budget=4500)
+    assert out_zh == zh_payload
+
+    # 4. Asymmetric confidence-gated fusion NEVER penalizes D2 when 0.6B <= 0, promotes strong hits
+    pool = ["t1", "t2", "t3", "t4"]
+    d2_sc = {"t1": 100.0, "t2": 99.9, "t3": 99.8, "t4": 99.7}
+    v17_logits = {"t1": -5.0, "t2": -2.0, "t3": -1.0, "t4": 4.0}
+    _, order = _compute_conf_boost_fusion(pool, d2_sc, v17_logits, {k: i for i, k in enumerate(pool, 1)})
+    assert order[0] == "t4"
+    assert order.index("t1") < order.index("t2") < order.index("t3")
+
+    # 5. Safe non-blanking assistant pruner & strictly hard-capped <= 5 Pass-2 packer (ZERO negative scraping)
+    long_a = " ".join(f"Sentence number {i} with extra filler text for length check." for i in range(15))
+    sents = [{"role": "assistant", "text": f"Sentence number {i} with extra filler text for length check."} for i in range(15)]
+    pruned = prune_assistant_text_with_v17(
+        {"assistant": long_a, "sents": sents, "sent_probs": [0.01] * 15, "scored_mask": [True] * 15, "doc_logit": -1.0},
+        rank=12,
+        tau_sent=0.35,
+    )
+    assert pruned != "" and "Sentence number" in pruned
+
+    # Pass-2 hard cap <= 5 and ZERO negative-score filler
+    ranked = [
+        {
+            "rid": f"r{i}", "timestamp": f"2026-03-{10 + (i % 15):02d} 10:00", "turn": i,
+            "doc_logit": 3.0 if i <= 2 else (-2.0 if i >= 16 else 2.0),
+            "rank_score": 3.0 if i <= 2 else (-2.0 if i >= 16 else 2.0),
+            "max_sent_prob": 0.9 if i < 16 else 0.08,
+            "user": f"User fact {i} " + ("word " * 140),
+            "assistant": "",
+            "sents": [{"role": "user", "text": f"User fact {i} key sentence.", "char_len": 28}] + [
+                {"role": "user", "text": f"Filler sentence {j} for turn {i}.", "char_len": 32} for j in range(10)
+            ],
+            "sent_probs": ([0.9] if i < 16 else [0.08]) + [0.05] * 10,
+            "scored_mask": [True] * 11,
+            "was_cut": False,
+        }
+        for i in range(1, 25)
+    ]
+    _, _, picked, stats = pack_v17_card("test query", ranked, total_budget=600, max_todo1_items=5, enable_calendar=False)
+    assert stats["todo1_added"] <= 5
+    assert stats["sameday_added"] == 0
+    assert all(int(x["rid"][1:]) < 16 for x in picked)
+

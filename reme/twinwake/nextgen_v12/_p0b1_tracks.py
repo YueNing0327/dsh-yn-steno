@@ -204,7 +204,10 @@ def get_frontier_recency_k(env: Mapping[str, str] | None = None) -> int:
 
 
 def adaptive_pool_size(n_visible_docs: int) -> int:
-    """Adaptive pool sizing for P0-B1/Frontier: @120 (N<=300), @180 (300<N<=800), @240 (N>800)."""
+    """Adaptive pool sizing: when STENO_354_UNIFIED_POOL_240=1 (3.5.4 H3), cap uniformly at 240
+    (eliminates small-corpus 120 truncation); otherwise preserve legacy 3.5.0 parity (@120/@180/@240)."""
+    if os.getenv("STENO_354_UNIFIED_POOL_240", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return min(max(1, int(n_visible_docs)), 240)
     if n_visible_docs <= 300:
         return 120
     if n_visible_docs <= 800:
