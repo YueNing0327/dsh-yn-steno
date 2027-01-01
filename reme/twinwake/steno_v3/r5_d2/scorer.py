@@ -34,11 +34,15 @@ from ...nextgen_v12._p0b1_tracks import (
     adaptive_pool_size,
     steno_35_mode_override,
 )
-from ...nextgen_v12.multipath_recall import MultiPathConfig
+from ...nextgen_v12._recall_utils import _resolve_steno_35_env
+from ...nextgen_v12.multipath_recall import MultiPathConfig, parse_exact_utc_ns
+from ...nextgen_v12.unified_recall import UnifiedRecallConfig, is_unified_index_enabled
 from .features import (
     CLIENT_K,
     D2_WIDTH,
     DELTA_SCHEMA,
+    DIRECT,
+    EMBED_DIM,
     MV13,
     PAIR_VERSION,
     PRIOR_SCHEMA,
@@ -50,6 +54,7 @@ from .features import (
     ROUTE_NAMES,
     Pool,
     QueryFeatureCache,
+    _REAL_BASE,
     bind_rc1,
     hash_items,
     project_rc2_result,
@@ -76,13 +81,37 @@ from .models import (
     sides,
     top_cut,
 )
+from .sem_rsa import apply_sem_rsa_rerank, sem_rsa_rerank_enabled
 from .weights import (
     DELTA_SHA256,
     FULL_SHA256,
     PRIOR_SHA256,
     resolve_weights_dir,
+    verify_prior_weight,
     verify_weights_dir,
 )
+
+ENV_SINGLE_POOL_PRIOR = "STENO_354_SINGLE_POOL_PRIOR"
+ENV_SINGLE_POOL_REF_K = "STENO_354_SINGLE_POOL_REF_K"
+_TRUTHY_ENV = frozenset({"1", "true", "on", "yes"})
+
+
+def is_single_pool_prior_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True iff `STENO_354_SINGLE_POOL_PRIOR` is explicitly enabled (default False)."""
+    src = _resolve_steno_35_env(env)
+    return str(src.get(ENV_SINGLE_POOL_PRIOR, "0")).strip().lower() in _TRUTHY_ENV
+
+
+def get_single_pool_ref_k(env: Mapping[str, str] | None = None) -> int:
+    """Resolve `STENO_354_SINGLE_POOL_REF_K` (default 0 = Arm B0 full-pool stats; 120 = Arm B1 slice)."""
+    src = _resolve_steno_35_env(env)
+    raw = src.get(ENV_SINGLE_POOL_REF_K)
+    if raw is None or not str(raw).strip():
+        return 0
+    try:
+        return max(0, min(240, int(str(raw).strip())))
+    except ValueError:
+        return 0
 
 _BASELINE_341_OVERRIDE: dict[str, str] = {
     ENV_GA_ENABLED: "0",
@@ -104,6 +133,8 @@ _RC2_CLEAN_OVERRIDE: dict[str, str] = {
 
 _D2_CACHE_LOCK = threading.Lock()
 _D2_SCORER_CACHE: dict[Path, "D2H2Scorer"] = {}
+_SINGLE_POOL_CACHE_LOCK = threading.Lock()
+_SINGLE_POOL_SCORER_CACHE: dict[tuple[Path, int], "SinglePoolPriorScorer"] = {}
 
 
 def _all_finite(module) -> bool:
@@ -369,7 +400,20 @@ class D2H2Scorer:
             raw_t = base_anchor + self.amp * self.head(feats_205).squeeze(-1).tanh() * valid
             raw = raw_t[0].numpy().astype(np.float64)
             require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid score")
-            scores = top_cut(current, raw, top_k)
+
+            sem_rsa_meta: dict[str, Any] | None = None
+            if sem_rsa_rerank_enabled():
+                raw, sem_rsa_meta = apply_sem_rsa_rerank(
+                    raw,
+                    current.ids,
+                    current.candidates,
+                    current.vectors,
+                    q_vec,
+                    evidence_map,
+                )
+                require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
+
+            scores = top_cut(current, raw, top_k, query=query)
             require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), 120), "scope")
 
             if preserve_last_id is not None:
@@ -401,6 +445,8 @@ class D2H2Scorer:
                     mv_finite=[0] * 5,
                     inference_ms=(perf_counter() - t0) * 1000.0,
                 )
+                if sem_rsa_meta is not None:
+                    trace["sem_rsa"] = sem_rsa_meta
             trace_scores(current.ids, scores)
             return scores
 
@@ -420,3 +466,386 @@ def reset_d2_h2_scorer_cache() -> None:
     """Clear the cached `D2H2Scorer` instances (useful for tests)."""
     with _D2_CACHE_LOCK:
         _D2_SCORER_CACHE.clear()
+
+
+def _verify_single_pool_and_hash(
+    pair: tuple[Any, Any],
+    now: datetime,
+    evidence_map: Mapping[str, Any],
+    q_vec: Any,
+    *,
+    cutoff_turn: int | None = None,
+) -> str:
+    snapshot, mp = pair
+    stamp = parse_exact_utc_ns(v12_bridge._format_utc_iso(now))
+    require(stamp is not None and mp.effective_now_ns == stamp, "wrong clock")
+    require(
+        bool(
+            snapshot.has_dense_vecs
+            and q_vec is not None
+            and len(q_vec) == EMBED_DIM
+            and np.isfinite(q_vec).all()
+        ),
+        "requires authorized 1024-d query",
+    )
+    if cutoff_turn is None:
+        require(
+            len(evidence_map) == len(mp.elig_global_indices)
+            and set(snapshot.tid_to_cid.values()) == set(evidence_map),
+            "unverified evidence scope",
+        )
+    else:
+        require(
+            len(mp.elig_global_indices) <= len(evidence_map)
+            and set(snapshot.tid_to_cid.values()) == set(evidence_map),
+            "unverified evidence scope",
+        )
+    require(len(set(mp.turn_ids)) == len(mp.candidates), "duplicate candidates")
+    for c in mp.candidates:
+        require(
+            bool(
+                c.content_fingerprint
+                and c.global_turn_idx == mp.elig_global_indices[c.visible_local_idx]
+                and snapshot.tid_to_cid[int(c.turn_id)] in evidence_map
+            ),
+            "invalid provenance",
+        )
+
+    def _cand_key(c: Any) -> tuple[Any, ...]:
+        return (
+            int(c.turn_id),
+            snapshot.tid_to_cid[int(c.turn_id)],
+            c.content_fingerprint,
+            c.global_turn_idx,
+            c.entry_source,
+            tuple(c.sources),
+            {k: float(v) for k, v in c.features.items() if not k.startswith("mv_")},
+        )
+
+    return hash_items((stamp, tuple(mp.elig_global_indices), [_cand_key(c) for c in mp.candidates]))
+
+
+class SinglePoolPriorScorer:
+    """Single-pool frozen `prior.pt` adapter with `ref_stat_k=120` slice normalization.
+
+    Guarantees (RFC v2 P0-4 & Deliverable 3):
+      - Explicitly anchors `b_i^{prior} == background_scores(self.relevance, self.strength, self.kind, f, base)`.
+      - Eliminates `@120 -> @240` pool distribution shift via `ref_stat_k=120` reference slicing.
+      - Supports Arm B (`pool_mode="rc2"` single RC2 pool) and Arm C (`pool_mode="unified5"`
+        Unified 5-Track single pool), NEVER running dual-pool 3.4.1 build.
+      - Strictly records `requested_model / executed_model / fallback_reason / feature_schema_hash / pool_hash`
+        in `trace` and NEVER silently falls back to R4.
+    """
+
+    def __init__(
+        self,
+        weights_dir: str | Path | None = None,
+        *,
+        ref_stat_k: int | None = None,
+    ) -> None:
+        torch, _nn = _import_torch()
+        self.weights_dir = resolve_weights_dir(weights_dir).resolve()
+        self.prior_sha = verify_prior_weight(self.weights_dir)
+        eff_init_k = get_single_pool_ref_k() if ref_stat_k is None else int(ref_stat_k)
+        self.ref_stat_k = max(0, eff_init_k)
+
+        prior_rec = torch.load(self.weights_dir / "prior.pt", map_location="cpu", weights_only=True)
+        require(
+            prior_rec.get("schema") == PRIOR_SCHEMA
+            and tuple(prior_rec["features"]) == REGULAR
+            and prior_rec["edges"] == PAIR_VERSION
+            and prior_rec["real_tag"] == REAL_TAG,
+            "unsupported prior.pt checkpoint",
+        )
+        self.net = build_rank_net().eval()
+        self.group_head = build_group_head().eval()
+        self.relevance = build_positive_head().eval()
+        for mod, key in ((self.net, "backbone"), (self.group_head, "head"), (self.relevance, "positive")):
+            mod.load_state_dict(prior_rec[key], strict=True)
+            require(_all_finite(mod), f"nonfinite prior.pt parameters in {key}")
+        self.kind = str(prior_rec["kind"])
+        self.strength = float(prior_rec["strength"])
+        require(self.kind in ("positive", "protected", "sparse") and 0.0 < self.strength <= 3.0, "invalid calibration")
+
+        self.weight = self.prior_sha
+        self.model_version = f"single-pool-prior-{self.prior_sha[:12]}"
+
+    @staticmethod
+    def feature_schema_hash(*, ref_stat_k: int, pool_mode: str) -> str:
+        return hash_items(
+            (
+                PRIOR_SCHEMA,
+                PAIR_VERSION,
+                REAL_TAG,
+                list(REGULAR),
+                list(DIRECT),
+                list(_REAL_BASE),
+                int(ref_stat_k),
+                str(pool_mode),
+            )
+        )
+
+    @staticmethod
+    def _build_single_pool(
+        evidence_map: Mapping[str, Any],
+        query: str,
+        q_vec: Any,
+        now: datetime,
+        *,
+        pool_mode: str,
+        unified_cfg: UnifiedRecallConfig | None = None,
+        cutoff_turn: int | None = None,
+        v4_event_index: Any = None,
+    ) -> tuple[Any, Any]:
+        if pool_mode == "unified5":
+            snap, eff_q, now_str = v12_bridge._build_unified_v12_snapshot(
+                evidence_map, now=now, q_vec=q_vec, cutoff_turn=cutoff_turn
+            )
+            eff_cfg = unified_cfg if unified_cfg is not None else UnifiedRecallConfig.for_pool(
+                adaptive_pool_size(len(evidence_map))
+            )
+            mp = snap.mp_index.retrieve(
+                query,
+                eff_q,
+                now_str,
+                cfg=eff_cfg,
+                cutoff_turn=cutoff_turn,
+                v4_event_index=v4_event_index,
+            )
+            return snap, mp
+
+        # Arm B: single RC2 pool (no legacy 3.4.1 old_pool build)
+        with steno_35_mode_override(_RC2_CLEAN_OVERRIDE):
+            snap_new, eff_q_new, now_str_new, _ = v12_bridge._get_or_build_v12_snapshot(
+                evidence_map, now=now, q_vec=q_vec, cutoff_turn=cutoff_turn
+            )
+            cap = adaptive_pool_size(len(evidence_map))
+            mp_new = snap_new.mp_index.retrieve(
+                query,
+                eff_q_new,
+                now_str_new,
+                cfg=MultiPathConfig.for_pool(cap),
+                intent_hints=(),
+                mv_seg_boost=False,
+            )
+            return snap_new, mp_new
+
+    def score_evidence_map(
+        self,
+        *,
+        evidence_map: Mapping[str, Any],
+        query: str,
+        q_vec: Any,
+        now: datetime | None = None,
+        pool: tuple[Any, Any] | None = None,
+        pool_mode: str = "auto",
+        unified_cfg: UnifiedRecallConfig | None = None,
+        cutoff_turn: int | None = None,
+        v4_event_index: Any = None,
+        ref_stat_k: int | None = None,
+        top_k: int = CLIENT_K,
+        correction_protect: bool = True,
+        trace: dict[str, Any] | None = None,
+        preserve_last_id: str | None = None,
+    ) -> dict[str, float]:
+        torch, _nn = _import_torch()
+        t0 = perf_counter()
+        resolved_mode = (
+            ("unified5" if is_unified_index_enabled() else "rc2")
+            if pool_mode == "auto"
+            else str(pool_mode).strip().lower()
+        )
+        eff_ref_k = self.ref_stat_k if ref_stat_k is None else max(0, int(ref_stat_k))
+        model_ref_k = eff_ref_k if eff_ref_k > 0 else None
+        arm_label = ("C" if eff_ref_k > 0 else "C0") if resolved_mode == "unified5" else ("B1" if eff_ref_k > 0 else "B0")
+        requested_model = f"single-pool-prior-{resolved_mode}"
+        schema_hash = self.feature_schema_hash(ref_stat_k=eff_ref_k, pool_mode=resolved_mode)
+        executed_model = f"{requested_model}-{self.prior_sha[:12]}"
+
+        try:
+            require(resolved_mode in ("rc2", "unified5"), f"unsupported pool_mode: {resolved_mode}")
+            require(correction_protect and 0 < top_k <= 120, "invalid correction")
+            if not evidence_map or not isinstance(query, str) or not query.strip():
+                if trace is not None:
+                    trace.update(
+                        requested_model=requested_model,
+                        executed_model=executed_model,
+                        fallback_reason=None,
+                        feature_schema_hash=schema_hash,
+                        pool_hash="",
+                        ref_stat_k=eff_ref_k,
+                        pool_mode=resolved_mode,
+                        model=executed_model,
+                        weight_sha=self.prior_sha,
+                        pool_ids=[],
+                        raw=[],
+                        emitted_count=0,
+                        inference_ms=(perf_counter() - t0) * 1000.0,
+                    )
+                return {}
+
+            eff_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+            if pool is None:
+                pool = self._build_single_pool(
+                    evidence_map,
+                    query,
+                    q_vec,
+                    eff_now,
+                    pool_mode=resolved_mode,
+                    unified_cfg=unified_cfg,
+                    cutoff_turn=cutoff_turn,
+                    v4_event_index=v4_event_index,
+                )
+
+            snapshot, mp = pool
+            pool_hash = _verify_single_pool_and_hash(
+                pool, eff_now, evidence_map, q_vec, cutoff_turn=cutoff_turn
+            )
+            if not mp.candidates:
+                if trace is not None:
+                    trace.update(
+                        requested_model=requested_model,
+                        executed_model=executed_model,
+                        fallback_reason=None,
+                        feature_schema_hash=schema_hash,
+                        pool_hash=pool_hash,
+                        ref_stat_k=eff_ref_k,
+                        pool_mode=resolved_mode,
+                        model=executed_model,
+                        weight_sha=self.prior_sha,
+                        pool_ids=[],
+                        raw=[],
+                        emitted_count=0,
+                        inference_ms=(perf_counter() - t0) * 1000.0,
+                    )
+                return {}
+
+            with torch.inference_mode():
+                # Strip RC2/new-track projection only for RC2 pool if present; Unified pool already has clean canonical features
+                mp_for_rf = mp
+                if resolved_mode == "rc2":
+                    legacy_proj, _ = project_rc2_result(mp)
+                    extra_pool, _ = split_rc1_result(legacy_proj)
+                    mp_for_rf = strip_new(extra_pool)
+
+                rows = rf.build_reranker_candidates(mp_for_rf, None, mp_for_rf.elig_global_indices)
+                keys = [snapshot.tid_to_cid[int(c["tid"])] for c in rows]
+                require(
+                    len(set(keys)) == len(keys) == len(mp.candidates) <= 240
+                    and all(k in evidence_map for k in keys),
+                    "wrong single pool",
+                )
+                joint, _ = rf.extract_joint_pool_features(
+                    query,
+                    rows,
+                    mp_for_rf.visible_idfs,
+                    len(mp_for_rf.elig_global_indices),
+                    feature_names=rf.FEATURE_NAMES_V3_FULL,
+                    ref_stat_k=eff_ref_k,
+                )
+                vecs = np.asarray(snapshot.mp_index.turn_vecs) if snapshot.has_dense_vecs else None
+                pool_obj = Pool(rows, keys, vecs, joint)
+                shared_cache = QueryFeatureCache(query)
+                base_t, feat_t = capture(
+                    self.net,
+                    self.group_head,
+                    pool_obj,
+                    evidence_map,
+                    query,
+                    q_vec,
+                    eff_now,
+                    cache=shared_cache,
+                    ref_stat_k=model_ref_k,
+                )
+                require(feat_t is not None, "no dense path for single-pool prior")
+
+                # Explicit mathematical anchor: b_i^{prior} == background_scores(relevance, strength, kind, f, base)
+                b_prior_t = background_scores(self.relevance, self.strength, self.kind, feat_t, base_t)
+                raw = b_prior_t[0].numpy().astype(np.float64)
+                require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid prior score")
+
+                sem_rsa_meta: dict[str, Any] | None = None
+                if sem_rsa_rerank_enabled():
+                    raw, sem_rsa_meta = apply_sem_rsa_rerank(
+                        raw,
+                        pool_obj.ids,
+                        pool_obj.candidates,
+                        pool_obj.vectors,
+                        q_vec,
+                        evidence_map,
+                    )
+                    require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
+
+                scores = top_cut(pool_obj, raw, top_k, query=query)
+                require(set(scores) <= set(pool_obj.ids) and len(scores) == min(len(pool_obj.ids), 120), "scope")
+
+                if preserve_last_id is not None:
+                    scores = protect_latest_authorized_in_handoff(
+                        scores,
+                        pool_ids=pool_obj.ids,
+                        raw_scores=raw,
+                        authorized_last_id=preserve_last_id,
+                        head_k=top_k,
+                    )
+
+                if trace is not None:
+                    trace.update(
+                        requested_model=requested_model,
+                        executed_model=executed_model,
+                        fallback_reason=None,
+                        feature_schema_hash=schema_hash,
+                        pool_hash=pool_hash,
+                        ref_stat_k=eff_ref_k,
+                        pool_mode=resolved_mode,
+                        model=executed_model,
+                        weight_sha=self.prior_sha,
+                        mode=f"SINGLE_POOL_PRIOR_{resolved_mode.upper()}",
+                        arm=arm_label,
+                        pool_ids=list(pool_obj.ids),
+                        raw=raw.tolist(),
+                        base_raw=base_t[0].numpy().tolist(),
+                        dense=True,
+                        emitted_count=len(scores),
+                        rank_sha=hash_items((pool_hash, raw.tolist())),
+                        inference_ms=(perf_counter() - t0) * 1000.0,
+                    )
+                    if sem_rsa_meta is not None:
+                        trace["sem_rsa"] = sem_rsa_meta
+                trace_scores(pool_obj.ids, scores)
+                return scores
+        except Exception as exc:
+            if trace is not None:
+                trace.update(
+                    requested_model=requested_model,
+                    executed_model=None,
+                    fallback_reason=f"fail_closed:{type(exc).__name__}:{exc}",
+                    feature_schema_hash=schema_hash,
+                    pool_hash="",
+                    ref_stat_k=eff_ref_k,
+                    pool_mode=resolved_mode,
+                    inference_ms=(perf_counter() - t0) * 1000.0,
+                )
+            raise
+
+
+def get_default_single_pool_prior_scorer(
+    weights_dir: str | Path | None = None,
+    *,
+    ref_stat_k: int | None = None,
+) -> SinglePoolPriorScorer:
+    """Return a process-wide cached `SinglePoolPriorScorer` for bundled `prior.pt`."""
+    resolved = resolve_weights_dir(weights_dir).resolve()
+    eff_k = get_single_pool_ref_k() if ref_stat_k is None else max(0, int(ref_stat_k))
+    key = (resolved, eff_k)
+    with _SINGLE_POOL_CACHE_LOCK:
+        scorer = _SINGLE_POOL_SCORER_CACHE.get(key)
+        if scorer is None:
+            scorer = SinglePoolPriorScorer(resolved, ref_stat_k=eff_k)
+            _SINGLE_POOL_SCORER_CACHE[key] = scorer
+        return scorer
+
+
+def reset_single_pool_prior_scorer_cache() -> None:
+    """Clear the cached `SinglePoolPriorScorer` instances (useful for tests)."""
+    with _SINGLE_POOL_CACHE_LOCK:
+        _SINGLE_POOL_SCORER_CACHE.clear()

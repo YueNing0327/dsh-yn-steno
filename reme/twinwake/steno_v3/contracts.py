@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable, Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 # Single source of truth for the global memory context hard budget.
 TOTAL_BUDGET: int = 4500
@@ -214,6 +215,49 @@ class DeliveredSpan:
 
 
 @dataclass(frozen=True)
+class PruningDecision:
+    """Irreversible upstream pruning & budget directive (default mode='legacy' -> 0-diff).
+
+    Frozen 4-party interface contract bridging native reranker + Vernier/Provence pruner
+    into StenoV3Pipeline without post-pack backfill leakage.
+    """
+
+    mode: Literal["legacy", "keep", "empty"] = "legacy"
+    # keep: {record_id: tuple[(char_start, char_end), ...] | None}
+    #   None = preserve full turn verbatim (turn-level Vernier);
+    #   non-empty spans = hard span-level allowlist (sentence-level Provence; no restore/unfold).
+    keep: Mapping[str, tuple[tuple[int, int], ...] | None] = field(default_factory=lambda: MappingProxyType({}))
+    max_tokens: int | None = None
+    candidate_version: str = ""
+    allow_due: bool = False
+    allow_recent_fallback: bool = False
+    authority: Literal["hard", "advisory"] = "hard"
+    model_version: str = ""
+    error_state: str | None = None
+
+
+@dataclass(frozen=True)
+class RsaSlotConfig:
+    """Standardized 0-LLM Semantic Likelihood Matrix (RSA / Sinkhorn) integration slot.
+
+    Mutually exclusive stages:
+      - 'pre_shortlist': de-hubs 240 -> shortlist_k (e.g. 32) BEFORE listwise Vernier pruning.
+      - 'post_score': tail-only fusion (locking top `lock_head_k`) AFTER independent ranker.
+    NEVER mutates pruning keep/drop probabilities or empty-set decisions.
+    """
+
+    enabled: bool = False
+    stage: Literal["pre_shortlist", "post_score"] = "pre_shortlist"
+    shortlist_k: int = 32
+    lock_head_k: int = 6
+    rsa_weight: float = 0.25
+    scope_top_m: int = 80
+    tau: float = 0.08
+    sinkhorn_steps: int = 2
+    dedup_l1_rsa_weight: bool = True
+
+
+@dataclass(frozen=True)
 class StageTrace:
     """End-to-end causal trace from L0 admission to final prompt span."""
 
@@ -229,6 +273,8 @@ class StageTrace:
     commit_ok: bool
     commit_reject_reason: str | None = None
     elapsed_ms: float = 0.0
+    pruning_trace: Mapping[str, Any] = field(default_factory=dict)
+    rsa_slot_trace: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

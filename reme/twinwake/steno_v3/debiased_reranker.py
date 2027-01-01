@@ -41,7 +41,9 @@ from .r5_d2.features import (
     latest_authorized_evidence_id,
     protect_latest_authorized_in_handoff,
 )
-from .r5_d2.weights import is_r5_d2_available
+from .r5_d2.weights import is_prior_available, is_r5_d2_available
+from .r5_d2.scorer import ENV_SINGLE_POOL_PRIOR, ENV_SINGLE_POOL_REF_K, get_single_pool_ref_k, is_single_pool_prior_enabled
+from reme.twinwake.nextgen_v12.unified_recall import is_unified_index_enabled
 
 _LOG = logging.getLogger(__name__)
 
@@ -80,6 +82,13 @@ def get_default_d2_h2_scorer(weights_dir: str | Path | None = None):
     from .r5_d2.scorer import get_default_d2_h2_scorer as _get_d2
 
     return _get_d2(weights_dir)
+
+
+def get_default_single_pool_prior_scorer(weights_dir: str | Path | None = None, *, ref_stat_k: int | None = None):
+    """Return a process-wide cached pure-PyTorch `SinglePoolPriorScorer` (lazy torch import)."""
+    from .r5_d2.scorer import get_default_single_pool_prior_scorer as _get_sp
+
+    return _get_sp(weights_dir, ref_stat_k=ref_stat_k)
 
 
 def _can_use_r5_d2(evidence_map: Mapping[str, Any], q_vec: Any) -> bool:
@@ -293,6 +302,29 @@ class DebiasedV12Scorer:
             )
             if not eff_evidence_map:
                 return {}
+
+        if is_single_pool_prior_enabled() and use_r5_d2 is not False:
+            # Strict opt-in single-pool prior.pt path: NEVER silently fall back to R4.
+            if not is_prior_available():
+                raise RuntimeError("STENO_354_SINGLE_POOL_PRIOR=1 requested but torch or prior.pt is unavailable")
+            pool_mode = "unified5" if is_unified_index_enabled() else "rc2"
+            sp_scorer = get_default_single_pool_prior_scorer()
+            last_id = (
+                latest_authorized_evidence_id(eff_evidence_map)
+                if is_downstream_v2_enabled()
+                else None
+            )
+            return sp_scorer.score_evidence_map(
+                evidence_map=eff_evidence_map,
+                query=query,
+                q_vec=q_vec,
+                now=eff_now,
+                pool_mode=pool_mode,
+                cutoff_turn=cutoff_turn,
+                top_k=top_k,
+                correction_protect=correction_protect,
+                preserve_last_id=last_id,
+            )
 
         want_d2 = is_r5_d2_enabled() if use_r5_d2 is None else bool(use_r5_d2)
         if want_d2 and _can_use_r5_d2(eff_evidence_map, q_vec):

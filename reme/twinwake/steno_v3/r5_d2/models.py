@@ -97,19 +97,24 @@ def build_rank_net():
             regular = self.z(x)[..., : len(REGULAR)]
             return self.trunk(torch.cat([regular, embed], dim=-1)).squeeze(-1)
 
-        def pair(self, q, d, x, prior):
+        def pair(self, q, d, x, prior, ref_stat_k: int | None = None):
             u = self.q_proj(self.noise((q - self.q_center) * 32)).tanh()
             v = self.d_proj(self.noise((d - self.d_center) * 32)).tanh()
             z = self.z(x)
             a = torch.cat([0.35 * u[:, None, :] * v, z[..., DIRECT_INDEX], z[..., len(REGULAR) :]], -1)
             delta = (self.interact(a).squeeze(-1) / 2.0).tanh()
             valid = prior > -100
-            n = valid.sum(-1, keepdim=True).clamp_min(1)
-            mu = (prior * valid).sum(-1, keepdim=True) / n
-            sigma = (((prior - mu).square() * valid).sum(-1, keepdim=True) / n).sqrt().clamp_min(0.15)
+            if ref_stat_k is not None and int(ref_stat_k) > 0 and prior.shape[-1] > int(ref_stat_k):
+                stat_mask = valid.clone()
+                stat_mask[..., int(ref_stat_k) :] = False
+            else:
+                stat_mask = valid
+            n = stat_mask.sum(-1, keepdim=True).clamp_min(1)
+            mu = (prior * stat_mask).sum(-1, keepdim=True) / n
+            sigma = (((prior - mu).square() * stat_mask).sum(-1, keepdim=True) / n).sqrt().clamp_min(0.15)
             confidence = ((prior - mu) / sigma).detach()
             damp = 0.25 + 0.75 * torch.sigmoid(3.0 * (1.55 - confidence))
-            centered = delta - (delta * valid).sum(-1, keepdim=True) / n
+            centered = delta - (delta * stat_mask).sum(-1, keepdim=True) / n
             return centered.clamp(-1.0, 1.0) * damp * valid
 
     return RankNet()
@@ -248,23 +253,33 @@ def capture(
     now: datetime,
     *,
     cache: QueryFeatureCache | None = None,
+    ref_stat_k: int | None = None,
 ):
     torch, _nn = _import_torch()
     with torch.no_grad():
         dense = pool.vectors is not None and q_vec is not None and len(q_vec) == EMBED_DIM
-        x = torch.from_numpy(pool.inputs(query, evidence_map, q_vec if dense else None, cache=cache))[None]
+        x = torch.from_numpy(
+            pool.inputs(query, evidence_map, q_vec if dense else None, cache=cache, ref_stat_k=ref_stat_k)
+        )[None]
         prior = net.prior(x)
         if not dense:
             return prior, None
         docs = np.asarray(pool.vectors[[int(c["tid"]) - 1 for c in pool.candidates]], dtype=np.float32)
         q = np.array(q_vec, dtype=np.float32)
-        raw = prior + 0.34 * net.pair(torch.from_numpy(q)[None], torch.from_numpy(docs)[None], x, prior)
+        raw = prior + 0.34 * net.pair(
+            torch.from_numpy(q)[None], torch.from_numpy(docs)[None], x, prior, ref_stat_k=ref_stat_k
+        )
         local, edges, mask, _ = linked_inputs(pool, evidence_map, query, q_vec, now, cache=cache)
         f = torch.cat([x[..., _RANK_IDX], torch.from_numpy(local)[None]], -1)
         link, role, single = head(f, torch.from_numpy(edges)[None], torch.from_numpy(mask)[None])
         delta = adjustments(link, role, single, 1)
-        keep = min(4, len(pool.ids))
-        ceiling = raw.topk(keep, dim=1).values[:, -1:] - 1e-5
+        if ref_stat_k is not None and int(ref_stat_k) > 0 and len(pool.ids) > int(ref_stat_k):
+            ref_n = int(ref_stat_k)
+            keep = min(4, ref_n)
+            ceiling = raw[:, :ref_n].topk(keep, dim=1).values[:, -1:] - 1e-5
+        else:
+            keep = min(4, len(pool.ids))
+            ceiling = raw.topk(keep, dim=1).values[:, -1:] - 1e-5
         headroom = (ceiling - raw).relu()
         adjusted = (delta - 0.24).relu() / 0.76
         base = raw + headroom * torch.tanh(2.8 * adjusted / (headroom + 1e-6))
@@ -273,7 +288,7 @@ def capture(
             [
                 x[..., _REAL_INDICES],
                 x[..., len(REGULAR) :],
-                torch.from_numpy(term_features(pool, query, cache=cache))[None],
+                torch.from_numpy(term_features(pool, query, cache=cache, ref_stat_k=ref_stat_k))[None],
                 extra,
             ],
             dim=-1,
@@ -408,8 +423,8 @@ def align_prior_to_r5(prior, r5, valid):
     return torch.where(valid, mu_r + std_r * ((prior - mu_p) / std_p).clamp(-4.5, 4.5), r5)
 
 
-def top_cut(pool: Pool, raw: Sequence[float] | np.ndarray, top_k: int) -> dict[str, float]:
-    all_scores = pool.ordered_scores(raw, top_k)
+def top_cut(pool: Pool, raw: Sequence[float] | np.ndarray, top_k: int, *, query: str = "") -> dict[str, float]:
+    all_scores = pool.ordered_scores(raw, top_k, query=query)
     if len(all_scores) <= 120:
         return all_scores
     mapping = {cid: int(c["tid"]) for c, cid in zip(pool.candidates, pool.ids, strict=True)}

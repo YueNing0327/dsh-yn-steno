@@ -1541,11 +1541,14 @@ def apply_due_time_boost(
     *,
     exclude_ids: set[str] | frozenset[str] = frozenset(),
     gate=None,
+    bypass_score_overwrite: bool = False,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Add up to three due records to the primary query's scores and date clues.
 
     Preserve the input map. Never substitute the machine clock when replaying
-    history without a valid timestamp.
+    history without a valid timestamp. When `bypass_score_overwrite=True` (Unified
+    5-Track T4B bypass mode), computes exact `clues` without overwriting `ranked`
+    with `peak + 0.50`.
     """
     ranked = dict(scores)
     clues: dict[str, str] = {}
@@ -1561,6 +1564,11 @@ def apply_due_time_boost(
     # In full mode skip weak/duplicate hits before filling the active quota.
     if full and gate.muted:
         return ranked, clues
+    if bypass_score_overwrite:
+        from .five4_engine import is_distress_or_venting
+
+        if is_distress_or_venting(query or "") or (gate is not None and gate.muted):
+            return ranked, clues
     for entry, clue in index.query(clock, query_text=query, top_k=None if full else 3, exclude_ids=exclude_ids):
         rid = entry.record_id
         if gate:
@@ -1573,7 +1581,8 @@ def apply_due_time_boost(
                     continue
                 seen.add(key)
         rank = len(clues)
-        ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
+        if not bypass_score_overwrite:
+            ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
         clues[rid] = clue
         if full and len(clues) >= gate.limit:
             break
