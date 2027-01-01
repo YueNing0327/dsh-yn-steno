@@ -602,6 +602,15 @@ def _arbitrate_and_pack_once(
         use_long_last1 = False
         use_narrow_recent = False
         use_p2_slim = False
+    if use_m02_tiered and os.getenv("STENO_354_TIERED_LONG_ASST_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        _sample_r = [it for it in adj.primary_items[:12] if is_real_dialogue_item(it)]
+        _avg_asst = (
+            sum(len((it.assistant_text or "").strip()) for it in _sample_r) / len(_sample_r)
+            if _sample_r
+            else 0.0
+        )
+        if _avg_asst < 200.0:
+            use_m02_tiered = False
     m02_protect_head = get_m02_protect_head() if use_m02_tiered else 6
     p0_tokens = count_tokens(ANTI_FABRICATION_CONTRACT) if include_contract else 0
 

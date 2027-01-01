@@ -736,6 +736,11 @@ def adjudicate(
             short = True
             est_k = int(10500.0 / max(120.0, avg_chars))
             eff_top_k = max(profile.max_primary, min(profile.max_primary_cap, est_k))
+        elif _is_env_truthy("STENO_354_LONG_DYN_K", "0"):
+            from .stage1_guards import is_assistant_heavy_doc_qa
+
+            if not is_assistant_heavy_doc_qa(top_sample):
+                eff_top_k = max(profile.max_primary, min(profile.max_primary_cap, profile.max_primary + 8))
 
     downstream_v2 = is_downstream_v2_enabled()
 

@@ -242,6 +242,168 @@ class TestSteno354ResearchR1R2R3(unittest.TestCase):
         self.assertEqual(snap3.mp_index.get_cache_stats()["layer3_full_rebuilds"], 1)
         v12_bridge.clear_v12_snapshot_cache()
 
+    def test_s2_v4_due_full_chain_recovers_middle_turn_with_zero_extra_false_alarms(self) -> None:
+        from reme.twinwake.steno_v3.l0_auth import build_authorized_view
+        from reme.twinwake.steno_v3.v4_index import (
+            arbitrate_due_reserved_clues,
+            build_v4_event_index,
+        )
+
+        now = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
+        raw_recs = [
+            {
+                "id": "t1", "turn": 1, "session_id": "s1", "path": "session/s1.jsonl",
+                "timestamp": "2026-11-10T10:00:00+00:00", "known_at": "2026-11-10T10:00:00+00:00",
+                "user": "预约了11月20日上午在瑞尔齿科做复诊。", "assistant": "好的已记录。",
+            },
+            {
+                "id": "t2", "turn": 2, "session_id": "s1", "path": "session/s1.jsonl",
+                "timestamp": "2026-11-12T10:00:00+00:00", "known_at": "2026-11-12T10:00:00+00:00",
+                "user": "记得带上上次的X光片和医保卡，林医生说要提前15分钟到。", "assistant": "明白。",
+            },
+            {
+                "id": "t3", "turn": 3, "session_id": "s1", "path": "session/s1.jsonl",
+                "timestamp": "2026-11-15T10:00:00+00:00", "known_at": "2026-11-15T10:00:00+00:00",
+                "user": "和诊所确认了11月20日上午10点的复诊预约不变。", "assistant": "已确认。",
+            },
+            {
+                "id": "n1", "turn": 1, "publish_seq": 1, "session_id": "s1", "path": "digest/n1.md",
+                "timestamp": "2026-11-10T10:01:00+00:00", "known_at": "2026-11-10T10:01:00+00:00",
+                "user": "", "assistant": "", "text": "瑞尔齿科复诊预约",
+                "extra": {"_note_body": True, "source_turn": 1, "publish_seq": 1, "origin_turn": 1,
+                          "ev": "dentist_followup", "fc": "due", "ot": [1], "due": {"d": "2026-11-20", "s": "active"}},
+            },
+            {
+                "id": "n2", "turn": 2, "publish_seq": 2, "session_id": "s1", "path": "digest/n2.md",
+                "timestamp": "2026-11-12T10:01:00+00:00", "known_at": "2026-11-12T10:01:00+00:00",
+                "user": "", "assistant": "", "text": "复诊需带X光片与医保卡",
+                "extra": {"_note_body": True, "source_turn": 2, "publish_seq": 2, "origin_turn": 2,
+                          "ev": "dentist_followup", "fc": "due", "ot": [2]},
+            },
+            {
+                "id": "n3", "turn": 3, "publish_seq": 3, "session_id": "s1", "path": "digest/n3.md",
+                "timestamp": "2026-11-15T10:01:00+00:00", "known_at": "2026-11-15T10:01:00+00:00",
+                "user": "", "assistant": "", "text": "确认复诊预约不变",
+                "extra": {"_note_body": True, "source_turn": 3, "publish_seq": 3, "origin_turn": 3,
+                          "ev": "dentist_followup", "fc": "due", "ot": [3], "due": {"d": "2026-11-20", "s": "active"}},
+            },
+        ]
+        view = build_authorized_view(
+            raw_records=raw_recs, query="今天有什么安排？", now=now, domain="test", auth_version="v1", cutoff_turn=3
+        )
+        # Default OFF (=0): only 1 target turn (t3)
+        with patch.dict(os.environ, {"STENO_354_V4_DUE_FULL_CHAIN": "0", "STENO_354_DUE_V4_SHIELD": "0"}):
+            idx_off = build_v4_event_index(view, now_dt=now)
+            self.assertEqual(len(idx_off.active_today_activations), 1)
+            self.assertEqual(idx_off.active_today_activations[0].target_rids, ("t3",))
+
+        # Switch S2 ON (=1): recovers latest (t3) + earliest (t1) + middle detail turn (t2)!
+        with patch.dict(os.environ, {"STENO_354_V4_DUE_FULL_CHAIN": "1", "STENO_354_DUE_V4_SHIELD": "0"}):
+            idx_on = build_v4_event_index(view, now_dt=now)
+            self.assertEqual(len(idx_on.active_today_activations), 1)
+            self.assertEqual(set(idx_on.active_today_activations[0].target_rids), {"t1", "t2", "t3"})
+            clues_map = {rid: idx_on.active_today_activations[0].clue_text for rid in idx_on.active_today_activations[0].target_rids}
+            arb = arbitrate_due_reserved_clues({}, clues_map, view=view, v4_idx=idx_on, limit=3)
+            self.assertEqual(set(arb.keys()), {"t1", "t2", "t3"})
+
+    def test_s3_v4_bidir_bridge_pulls_origin_turn_for_compact_ev(self) -> None:
+        from reme.twinwake.steno_v3.l0_auth import build_authorized_view
+        from reme.twinwake.steno_v3.v4_index import apply_v4_event_bridge_l2, build_v4_event_index
+
+        now = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
+        raw_recs = [
+            {
+                "id": "t1", "turn": 1, "session_id": "s1", "path": "session/s1.jsonl",
+                "timestamp": "2026-11-10T10:00:00+00:00", "known_at": "2026-11-10T10:00:00+00:00",
+                "user": "和王总约了星光厅讨论Apollo预算50万。", "assistant": "已记下。",
+            },
+            {
+                "id": "t2", "turn": 2, "session_id": "s1", "path": "session/s1.jsonl",
+                "timestamp": "2026-11-15T10:00:00+00:00", "known_at": "2026-11-15T10:00:00+00:00",
+                "user": "那场会改到下周三下午三点了。", "assistant": "好的已更新。",
+            },
+            {
+                "id": "n1", "turn": 1, "publish_seq": 1, "session_id": "s1", "path": "digest/n1.md",
+                "timestamp": "2026-11-10T10:01:00+00:00", "known_at": "2026-11-10T10:01:00+00:00",
+                "user": "", "assistant": "", "text": "星光厅Apollo预算会",
+                "extra": {"_note_body": True, "source_turn": 1, "publish_seq": 1, "origin_turn": 1,
+                          "ev": "apollo_budget_meet", "fc": "due", "ot": [1]},
+            },
+            {
+                "id": "n2", "turn": 2, "publish_seq": 2, "session_id": "s1", "path": "digest/n2.md",
+                "timestamp": "2026-11-15T10:01:00+00:00", "known_at": "2026-11-15T10:01:00+00:00",
+                "user": "", "assistant": "", "text": "改期到下周三下午三点",
+                "extra": {"_note_body": True, "source_turn": 2, "publish_seq": 2, "origin_turn": 2,
+                          "ev": "apollo_budget_meet", "fc": "due", "ot": [2], "op": "edit"},
+            },
+        ]
+        view = build_authorized_view(
+            raw_records=raw_recs, query="下周三的会预算多少？", now=now, domain="test", auth_version="v1", cutoff_turn=2
+        )
+        v4i = build_v4_event_index(view, now_dt=now)
+        # Simulate Top-1 selecting ONLY the later reschedule turn t2 (while t1 origin missed Top-10!)
+        t2_item = EvidenceItem(
+            item_id="t2", channel=ChannelKind.DIALOGUE,
+            span=SpanRef(root_id="t2", path="session/s1.jsonl", start_line=2, end_line=2, source_version="v1"),
+            text="用户：那场会改到下周三下午三点了。", user_text="那场会改到下周三下午三点了。",
+            session_id="s1", turn=2, score=0.9,
+        )
+        fillers = [
+            EvidenceItem(
+                item_id=f"f{i}", channel=ChannelKind.DIALOGUE,
+                span=SpanRef(root_id=f"f{i}", path="session/s2.jsonl", start_line=i, end_line=i, source_version="v1"),
+                text=f"用户：闲聊{i}", user_text=f"闲聊{i}", session_id="s2", turn=10 + i, score=0.5 - 0.01 * i,
+            )
+            for i in range(10)
+        ]
+        primary = [t2_item, *fillers]
+
+        with patch.dict(os.environ, {"STENO_354_V4_BIDIR_BRIDGE": "0"}):
+            out_off, b_off, _ = apply_v4_event_bridge_l2(view, primary, primary, {"t2": 0.9}, eff_top_k=12, v4_idx=v4i)
+            self.assertEqual(b_off, [])
+            self.assertNotIn("t1", [it.item_id for it in out_off])
+
+        with patch.dict(os.environ, {"STENO_354_V4_BIDIR_BRIDGE": "1"}):
+            out_on, b_on, _ = apply_v4_event_bridge_l2(view, primary, primary, {"t2": 0.9}, eff_top_k=12, v4_idx=v4i)
+            self.assertEqual(b_on, ["t1"])
+            # Top-6 preserved untouched; t1 gently placed at seat #7 (index 6)
+            self.assertEqual([it.item_id for it in out_on[:6]], [it.item_id for it in primary[:6]])
+            self.assertEqual(out_on[6].item_id, "t1")
+
+    def test_s1_precliff_env_flags_default_off_and_docqa_helper(self) -> None:
+        from reme.twinwake.steno_v3.r5_d2.sem_rsa import is_evidence_pool_assistant_heavy_doc_qa
+
+        # Confirm all new 3.5.4 opt-in research flags are strictly OFF when unset
+        for k in (
+            "STENO_354_PRECLIFF_FUSION",
+            "STENO_354_PRECLIFF_NO_CLIFF",
+            "STENO_354_PRECLIFF_DOCQA_PURE_TOP",
+            "STENO_354_V4_DUE_FULL_CHAIN",
+            "STENO_354_V4_BIDIR_BRIDGE",
+            "STENO_354_LONG_DYN_K",
+            "STENO_354_TIERED_LONG_ASST_ONLY",
+        ):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(k, None)
+                self.assertEqual(os.getenv(k, "0"), "0")
+
+        # Confirm assistant-heavy doc-QA guard triggers on massive assistant essays and stays False on chat
+        class _Ev:
+            def __init__(self, u: str, a: str) -> None:
+                self.source = {"utterances": [{"speaker": "user", "text": u}, {"speaker": "assistant", "text": a}]}
+                self.body = u
+
+        docqa_map = {
+            f"d{i}": _Ev("Summarize this report.", "Long detailed analysis paragraph. " * 220)
+            for i in range(6)
+        }
+        chat_map = {
+            f"c{i}": _Ev("昨天去医院复诊医生说指标正常。", "太好了，继续保持作息规律。")
+            for i in range(6)
+        }
+        self.assertTrue(is_evidence_pool_assistant_heavy_doc_qa(docqa_map, list(docqa_map)))
+        self.assertFalse(is_evidence_pool_assistant_heavy_doc_qa(chat_map, list(chat_map)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,8 @@ from .stage1_guards import stage1_bugfix_enabled
 ENV_V4_DUE_INDEX = "STENO_353_V4_DUE_INDEX"
 ENV_V4_EVENT_BRIDGE = "STENO_353_V4_EVENT_BRIDGE"
 ENV_V4_DUE_SHIELD = "STENO_354_DUE_V4_SHIELD"
+ENV_V4_DUE_FULL_CHAIN = "STENO_354_V4_DUE_FULL_CHAIN"
+ENV_V4_BIDIR_BRIDGE = "STENO_354_V4_BIDIR_BRIDGE"
 
 V4_FACET_ENUM: frozenset[str] = frozenset({"due", "pref", "rule", "fact", "rel", "log"})
 V4_DUE_STATUS_ENUM: frozenset[str] = frozenset({"active", "rescheduled", "cancelled", "done"})
@@ -90,6 +92,21 @@ def v4_due_shield_enabled() -> bool:
     high-precision due slots, and pairs latest_due + earliest commitment turn (max 2 turns/ev).
     """
     return _is_env_on(ENV_V4_DUE_SHIELD)
+
+
+def v4_due_full_chain_enabled() -> bool:
+    """Opt-in 3.5.4 Switch S2 (default OFF = 0): strictly for ALREADY-PASSED high-precision
+    v4 due-today activations (zero extra false alarms), deliver up to 3 real dialogue turns
+    (latest + earliest + middle) of the event chain instead of truncating to 1 turn.
+    """
+    return _is_env_on(ENV_V4_DUE_FULL_CHAIN)
+
+
+def v4_bidir_bridge_enabled() -> bool:
+    """Opt-in 3.5.4 Switch S3 (default OFF = 0): compact bidirectional same-ev closure
+    (2 <= ev turns <= 5), also pulling the earliest origin turn when Top-4 hits a later update.
+    """
+    return _is_env_on(ENV_V4_BIDIR_BRIDGE)
 
 
 def v4_metadata_passthrough_enabled() -> bool:
@@ -658,15 +675,20 @@ def build_v4_event_index(
                 and _is_high_precision_due_activation(latest_due, entries, dialogue_by_id, today_iso)
             ):
                 shield_on = v4_due_shield_enabled()
-                if shield_on:
-                    # Strict no-note-ID fallback + pair latest_due turn with earliest commitment turn of same ev
+                full_chain_on = v4_due_full_chain_enabled()
+                if shield_on or full_chain_on:
                     latest_real = [r for r in latest_due.resolved_user_rids if r in dialogue_by_id]
                     all_real = sorted(
                         [r for r in all_ev_rids if r in dialogue_by_id and dialogue_by_id[r].user_text],
                         key=lambda r: (dialogue_by_id[r].turn if dialogue_by_id[r].turn is not None else 0, r),
                     )
                     if not latest_real and not all_real:
-                        ev_active_targets = ()
+                        if shield_on:
+                            ev_active_targets = ()
+                        else:
+                            active_today = True
+                            ev_active_targets = (latest_due.rec.record_id,)
+                            active_today_targets_all.update(ev_active_targets)
                     else:
                         active_today = True
                         chosen: list[str] = []
@@ -674,7 +696,13 @@ def build_v4_event_index(
                         chosen.append(primary_rid)
                         if all_real and all_real[0] != primary_rid:
                             chosen.append(all_real[0])
-                        ev_active_targets = tuple(chosen[:2])
+                        if full_chain_on and len(all_real) >= 3:
+                            # Include representative middle turn (captures intermediate details/confirmations)
+                            mid_rid = all_real[len(all_real) // 2]
+                            if mid_rid not in chosen:
+                                chosen.append(mid_rid)
+                        max_t = 3 if full_chain_on else 2
+                        ev_active_targets = tuple(chosen[:max_t])
                         active_today_targets_all.update(ev_active_targets)
                         active_today_targets_all.add(latest_due.rec.record_id)
                 else:
@@ -889,9 +917,11 @@ def arbitrate_due_reserved_clues(
     ordered = sorted(merged.items(), key=_sort_key)
     selected: dict[str, str] = {}
     ev_counts: dict[str, int] = {}
-    max_per_ev = 2 if v4_due_shield_enabled() else 1
+    full_chain_on = v4_due_full_chain_enabled()
+    max_per_ev = 3 if full_chain_on else (2 if v4_due_shield_enabled() else 1)
+    eff_limit = max(limit, 5) if full_chain_on else limit
     for rid, clue in ordered:
-        if len(selected) >= limit:
+        if len(selected) >= eff_limit:
             break
         ev_k = (
             f"ev:{v4_idx.rid_primary_ev[rid]}"
@@ -951,18 +981,21 @@ def apply_v4_due_incremental(
 
     added_evs = 0
     shield_pair = v4_due_shield_enabled()
+    full_chain_on = v4_due_full_chain_enabled()
+    multi_turn_emit = shield_pair or full_chain_on
+    max_clue_sub = 3 if full_chain_on else 2
     for act in v4_idx.active_today_activations:
         if added_evs >= eff_max_events:
             break
         # Do not stack if native DueTimeIndex already hit a real dialogue turn of this ev
-        # (unless shield pairing adds the missing earliest commitment turn from act.target_rids).
+        # (unless shield/full_chain pairing adds the missing turns from act.target_rids).
         if set(act.target_rids) <= native_hit_rids:
             continue
-        if (native_dialogue_hits & act.all_ev_rids) and not shield_pair:
+        if (native_dialogue_hits & act.all_ev_rids) and not multi_turn_emit:
             continue
         eligible_targets = [
             rid for rid in act.target_rids
-            if rid not in blocked and (not shield_pair or rid not in native_hit_rids)
+            if rid not in blocked and (not multi_turn_emit or rid not in native_hit_rids)
         ]
         if not eligible_targets:
             continue
@@ -972,7 +1005,7 @@ def apply_v4_due_incremental(
             if not bypass_score_overwrite:
                 sc = ev_boost - 0.002 * sub_idx
                 out_ranked[rid] = max(out_ranked.get(rid, 0.0), sc)
-            if sub_idx == 0 or (bypass_score_overwrite and shield_pair and sub_idx < 2):
+            if sub_idx == 0 or (bypass_score_overwrite and multi_turn_emit and sub_idx < max_clue_sub):
                 if rid not in out_clues:
                     out_clues[rid] = act.clue_text
             else:
@@ -1189,6 +1222,56 @@ def apply_v4_event_bridge_l2(
 
             bridged_items.append(cand_item)
             bridged_roots.add(target_rid)
+
+    # Opt-in Switch S3: compact bidirectional origin closure (2 <= ev turns <= 5) for Top-4
+    if v4_bidir_bridge_enabled() and len(bridged_items) < MAX_V4_BRIDGE_ITEMS:
+        for head_it in top_head[:4]:
+            if len(bridged_items) >= MAX_V4_BRIDGE_ITEMS:
+                break
+            h_rid = head_it.span.root_id or head_it.item_id
+            for ev_name in idx.rid_to_evs.get(h_rid, ()):
+                if len(bridged_items) >= MAX_V4_BRIDGE_ITEMS:
+                    break
+                st = idx.states_by_ev.get(ev_name)
+                if st is None:
+                    continue
+                dlg_rids = sorted(
+                    [r for r in st.all_ev_rids if r in idx.dialogue_records_by_id and idx.dialogue_records_by_id[r].user_text],
+                    key=lambda r: (idx.dialogue_records_by_id[r].turn if idx.dialogue_records_by_id[r].turn is not None else 0, r),
+                )
+                if not (2 <= len(dlg_rids) <= 5):
+                    continue
+                for trid in (dlg_rids[0], dlg_rids[-1]):
+                    if trid in top_head_roots or trid in top10_roots or trid in bridged_roots:
+                        continue
+                    cand_item = base_by_root.get(trid) or base_by_id.get(trid)
+                    if cand_item is None:
+                        rec = idx.dialogue_records_by_id.get(trid)
+                        if rec is None:
+                            continue
+                        cand_item = EvidenceItem(
+                            item_id=rec.record_id,
+                            channel=ChannelKind.DIALOGUE,
+                            span=_make_span(rec),
+                            text=_format_dialogue_text(rec, pair_enabled=view.profile.enable_dialogue_pairing),
+                            user_text=rec.user_text,
+                            assistant_text=rec.assistant_text,
+                            session_id=rec.session_id,
+                            turn=rec.turn,
+                            timestamp=rec.timestamp,
+                            known_at=rec.known_at,
+                            score=float(adj_scores.get(rec.record_id, 0.0)),
+                            entity_keys=rec.entity_keys,
+                            supersedes_ids=rec.supersedes_ids,
+                            embedding=rec.embedding,
+                            allow_assistant_compress=bool(rec.assistant_text),
+                            is_daily_index=rec.is_daily_index,
+                            metadata={"_note_body": False, "_v4_event_bridged": True},
+                        )
+                        cand_item = annotate_v4_item_features([cand_item], idx, top3_items=top3_items)[0]
+                    bridged_items.append(cand_item)
+                    bridged_roots.add(trid)
+                    break
 
     if not bridged_items:
         return list(primary_list), [], []

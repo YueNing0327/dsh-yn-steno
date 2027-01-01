@@ -13,6 +13,7 @@ from ..diagnostic_events import trace_scores
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import threading
 from time import perf_counter
@@ -81,7 +82,11 @@ from .models import (
     sides,
     top_cut,
 )
-from .sem_rsa import apply_sem_rsa_rerank, sem_rsa_rerank_enabled
+from .sem_rsa import (
+    apply_sem_rsa_rerank,
+    is_evidence_pool_assistant_heavy_doc_qa,
+    sem_rsa_rerank_enabled,
+)
 from .weights import (
     DELTA_SHA256,
     FULL_SHA256,
@@ -401,6 +406,34 @@ class D2H2Scorer:
             raw = raw_t[0].numpy().astype(np.float64)
             require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid score")
 
+            # Opt-in 3.5.4 Switch S1 for Unified5 + D2H2Scorer: scale-preserving pre-cliff fusion
+            if (
+                len(raw) >= 2
+                and os.getenv("STENO_354_PRECLIFF_FUSION", "0").strip().lower() in {"1", "true", "yes", "on"}
+            ):
+                raw_w = os.getenv("STENO_354_PRECLIFF_U5_WEIGHT", "0.35").strip()
+                try:
+                    u5_w = max(0.0, min(1.0, float(raw_w)))
+                except ValueError:
+                    u5_w = 0.35
+                u5_by_tid = {
+                    int(c.turn_id): float(c.features.get("fusion_score", 0.0))
+                    for c in mp.candidates
+                    if "fusion_score" in c.features
+                }
+                if len(u5_by_tid) == len(current.candidates):
+                    u5_arr = np.asarray(
+                        [u5_by_tid[int(c["tid"])] for c in current.candidates],
+                        dtype=np.float64,
+                    )
+                    mu_d = float(np.mean(raw))
+                    sd_d = float(np.std(raw))
+                    sd_u = float(np.std(u5_arr))
+                    if sd_d > 1e-9 and sd_u > 1e-9:
+                        z_d = np.clip((raw - mu_d) / sd_d, -4.5, 4.5)
+                        z_u = np.clip((u5_arr - float(np.mean(u5_arr))) / sd_u, -4.5, 4.5)
+                        raw = np.clip(mu_d + sd_d * ((1.0 - u5_w) * z_d + u5_w * z_u), -79.0, 79.0)
+
             sem_rsa_meta: dict[str, Any] | None = None
             if sem_rsa_rerank_enabled():
                 raw, sem_rsa_meta = apply_sem_rsa_rerank(
@@ -413,7 +446,28 @@ class D2H2Scorer:
                 )
                 require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
 
-            scores = top_cut(current, raw, top_k, query=query)
+            skip_topcut_docqa = False
+            if (
+                len(raw) >= 2
+                and os.getenv("STENO_354_PRECLIFF_DOCQA_PURE_TOP", "0").strip().lower() in _TRUTHY_ENV
+            ):
+                raw_ord_ids = [
+                    current.ids[i]
+                    for i in sorted(
+                        range(len(current.ids)),
+                        key=lambda i: (-float(raw[i]), int(current.candidates[i]["tid"])),
+                    )
+                ]
+                skip_topcut_docqa = is_evidence_pool_assistant_heavy_doc_qa(evidence_map, raw_ord_ids)
+
+            if skip_topcut_docqa:
+                order_dq = sorted(
+                    range(len(current.ids)),
+                    key=lambda i: (-float(raw[i]), int(current.candidates[i]["tid"])),
+                )[:120]
+                scores = {current.ids[i]: float(raw[i]) for i in order_dq}
+            else:
+                scores = top_cut(current, raw, top_k, query=query)
             require(set(scores) <= set(current.ids) and len(scores) == min(len(current.ids), 120), "scope")
 
             if preserve_last_id is not None:
@@ -764,6 +818,39 @@ class SinglePoolPriorScorer:
                 raw = b_prior_t[0].numpy().astype(np.float64)
                 require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid prior score")
 
+                # Opt-in 3.5.4 Switch S1: Pre-cliff continuous fusion of Unified5 native fusion_score + raw prior
+                precliff_on = (
+                    resolved_mode == "unified5"
+                    and os.getenv("STENO_354_PRECLIFF_FUSION", "0").strip().lower() in {"1", "true", "yes", "on"}
+                )
+                precliff_no_cliff = False
+                if precliff_on and len(raw) >= 2:
+                    raw_w = os.getenv("STENO_354_PRECLIFF_U5_WEIGHT", "0.55").strip()
+                    try:
+                        u5_w = max(0.0, min(1.0, float(raw_w)))
+                    except ValueError:
+                        u5_w = 0.55
+                    u5_by_tid = {
+                        int(c.turn_id): float(c.features.get("fusion_score", 0.0))
+                        for c in mp.candidates
+                    }
+                    u5_arr = np.asarray(
+                        [u5_by_tid.get(int(c["tid"]), 0.0) for c in pool_obj.candidates],
+                        dtype=np.float64,
+                    )
+                    mu_p = float(np.mean(raw))
+                    sd_p = float(np.std(raw))
+                    sd_u = float(np.std(u5_arr))
+                    if sd_p > 1e-9 and sd_u > 1e-9:
+                        z_p = np.clip((raw - mu_p) / sd_p, -4.5, 4.5)
+                        z_u = np.clip((u5_arr - float(np.mean(u5_arr))) / sd_u, -4.5, 4.5)
+                        raw = np.clip(mu_p + sd_p * ((1.0 - u5_w) * z_p + u5_w * z_u), -79.0, 79.0)
+                    elif sd_u > 1e-9:
+                        raw = np.clip((u5_arr - float(np.mean(u5_arr))) / sd_u, -4.5, 4.5)
+                    precliff_no_cliff = (
+                        os.getenv("STENO_354_PRECLIFF_NO_CLIFF", "0").strip().lower() in {"1", "true", "yes", "on"}
+                    )
+
                 sem_rsa_meta: dict[str, Any] | None = None
                 if sem_rsa_rerank_enabled():
                     raw, sem_rsa_meta = apply_sem_rsa_rerank(
@@ -776,7 +863,29 @@ class SinglePoolPriorScorer:
                     )
                     require(bool(np.isfinite(raw).all()) and float(np.max(np.abs(raw))) < 80.0, "invalid sem_rsa score")
 
-                scores = top_cut(pool_obj, raw, top_k, query=query)
+                skip_topcut_docqa = False
+                if (
+                    not precliff_no_cliff
+                    and len(raw) >= 2
+                    and os.getenv("STENO_354_PRECLIFF_DOCQA_PURE_TOP", "0").strip().lower() in _TRUTHY_ENV
+                ):
+                    raw_ord_ids = [
+                        pool_obj.ids[i]
+                        for i in sorted(
+                            range(len(pool_obj.ids)),
+                            key=lambda i: (-float(raw[i]), int(pool_obj.candidates[i]["tid"])),
+                        )
+                    ]
+                    skip_topcut_docqa = is_evidence_pool_assistant_heavy_doc_qa(evidence_map, raw_ord_ids)
+
+                if precliff_no_cliff or skip_topcut_docqa:
+                    order_pc = sorted(
+                        range(len(pool_obj.ids)),
+                        key=lambda i: (-float(raw[i]), int(pool_obj.candidates[i]["tid"])),
+                    )[:120]
+                    scores = {pool_obj.ids[i]: float(raw[i]) for i in order_pc}
+                else:
+                    scores = top_cut(pool_obj, raw, top_k, query=query)
                 require(set(scores) <= set(pool_obj.ids) and len(scores) == min(len(pool_obj.ids), 120), "scope")
 
                 if preserve_last_id is not None:
