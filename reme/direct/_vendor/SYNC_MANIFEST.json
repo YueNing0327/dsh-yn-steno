@@ -1,16 +1,16 @@
 {
   "files": {
     "steno_direct/ingest.py": {
-      "bytes": 48685,
+      "bytes": 51832,
       "file": "ingest.py",
       "package": "steno_direct",
-      "sha256": "3be86c2bcdb922140067c13c8f7775673557523c986116857b3f8a10ca68b752"
+      "sha256": "614b71cfc41aa8ff7d13b8d841e3fd835eed927bf38b520467639a32bbf915e0"
     },
     "steno_direct/models.py": {
-      "bytes": 27124,
+      "bytes": 31276,
       "file": "models.py",
       "package": "steno_direct",
-      "sha256": "26a45e37c0d40a919a43de2b0d7bc2d4fa5f724a9fb813f565584ff7998c10de"
+      "sha256": "517a097ae7c4537266dc7ef5b2835c35dbe19b059798c4e9ac90b329f043f97b"
     },
     "steno_direct/queue.py": {
       "bytes": 14113,
@@ -49,10 +49,10 @@
       "sha256": "52553c92efbb6b32c12d1bac4c737e85b2d53019fb00c54d0f3337b123218e6c"
     },
     "steno_model_adapter/prompt.py": {
-      "bytes": 31929,
+      "bytes": 37697,
       "file": "prompt.py",
       "package": "steno_model_adapter",
-      "sha256": "0280d22ebe93f0902e6d4c762bb7c778184d152ae82a512e3c617e0954863d91"
+      "sha256": "fe9e90af9ed499680c6d03360d36b2a9fb348a65cb1a2ff07e79104d204ed446"
     },
     "steno_model_adapter/resolver.py": {
       "bytes": 29038,

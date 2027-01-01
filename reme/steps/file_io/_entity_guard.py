@@ -8,18 +8,24 @@ and free of circular imports. Kept 1:1 aligned with
 
 from __future__ import annotations
 
+from datetime import date
 import re
 from typing import Any
 
 MAX_ENTITIES_PER_NOTE = 5
 MAX_ENTITY_LEN = 40
 MAX_EV_LEN = 40
+MAX_ORIGIN_TURNS = 16
+V4_FACET_ENUM: frozenset[str] = frozenset({"due", "pref", "rule", "fact", "rel", "log"})
+V4_DUE_STATUS_ENUM: frozenset[str] = frozenset({"active", "rescheduled", "cancelled", "done"})
+_DUE_ALLOWED_KEYS: frozenset[str] = frozenset({"d", "s", "prev"})
+_ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 WRITE_GENERIC_ENTITY_BLOCKLIST: frozenset[str] = frozenset(
     {
         # Chinese generic nouns, work/chat fillers, and vague compounds
         "工作", "项目", "会议", "例会", "任务", "文件", "记录", "日程", "计划", "安排",
-        "提醒", "待办", "事项", "方案", "报告", "总结", "备忘", "笔记", "文档", "资料",
+        "提醒", "预约", "活动", "截止", "待办", "事项", "方案", "报告", "总结", "备忘", "笔记", "文档", "资料",
         "信息", "数据", "内容", "细节", "问题", "情况", "状态", "进度", "结果", "原因",
         "方式", "方法", "办法", "建议", "意见", "决定", "想法", "目标", "需求", "要求",
         "偏好", "习惯", "规则", "约定", "联系", "沟通", "讨论", "聊天", "对话", "消息",
@@ -179,3 +185,89 @@ def normalize_event_key(
     if _is_generic_entity_phrase(norm):
         return None
     return norm
+
+
+def _validate_iso_calendar_date(raw: Any) -> str | None:
+    if type(raw) is not str or not _ISO_DATE_EXACT_RE.match(raw):
+        return None
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return raw
+
+
+def normalize_due_object(raw: Any, *, strict_type: bool = False) -> dict[str, str] | None:
+    """Validate and normalize Write-10 v4 ``due`` metadata (``{d, s[, prev]}``)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        if strict_type:
+            raise ValueError("due must be null or an object with keys d, s (optional prev)")
+        return None
+    extra_keys = set(raw.keys()) - _DUE_ALLOWED_KEYS
+    if extra_keys and strict_type:
+        raise ValueError(f"due contains unexpected keys: {sorted(extra_keys)!r}")
+    d_val = _validate_iso_calendar_date(raw.get("d"))
+    s_raw = raw.get("s")
+    s_val = s_raw.strip().lower() if type(s_raw) is str else ""
+    if not d_val or s_val not in V4_DUE_STATUS_ENUM:
+        if strict_type:
+            raise ValueError("due requires valid YYYY-MM-DD 'd' and 's' in active|rescheduled|cancelled|done")
+        return None
+    out: dict[str, str] = {"d": d_val, "s": s_val}
+    if "prev" in raw and raw["prev"] is not None:
+        prev_val = _validate_iso_calendar_date(raw["prev"])
+        if not prev_val:
+            if strict_type:
+                raise ValueError("due.prev must be a valid YYYY-MM-DD date")
+        elif prev_val != d_val:
+            out["prev"] = prev_val
+    return out
+
+
+def normalize_facet(raw: Any, *, strict_type: bool = False) -> str | None:
+    """Validate and normalize Write-10 v4 facet ``fc`` (due|pref|rule|fact|rel|log)."""
+    if raw is None:
+        return None
+    if type(raw) is not str:
+        if strict_type:
+            raise ValueError("fc must be a string or null")
+        return None
+    val = raw.strip().lower()
+    if not val:
+        return None
+    if val not in V4_FACET_ENUM:
+        if strict_type:
+            raise ValueError(f"fc must be one of {sorted(V4_FACET_ENUM)!r}, got {raw!r}")
+        return None
+    return val
+
+
+def normalize_origin_turns(
+    raw: Any,
+    *,
+    strict_type: bool = False,
+    max_turns: int = MAX_ORIGIN_TURNS,
+) -> list[int]:
+    """Validate and normalize Write-10 v4 origin turn numbers ``ot``."""
+    if raw is None:
+        return []
+    if strict_type:
+        if type(raw) is not list:
+            raise ValueError("ot must be a JSON array of positive integers")
+        items: list[Any] = raw
+    else:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            items = [raw]
+        elif isinstance(raw, (list, tuple, set)):
+            items = list(raw)
+        else:
+            return []
+    out: set[int] = set()
+    for val in items:
+        if type(val) is int and val > 0:
+            out.add(val)
+        elif strict_type:
+            raise ValueError(f"each item in ot must be a positive integer, got {val!r}")
+    return sorted(out)[: max(0, int(max_turns))]

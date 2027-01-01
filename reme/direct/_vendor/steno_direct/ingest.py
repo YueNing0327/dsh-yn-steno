@@ -19,6 +19,7 @@ from datetime import datetime
 from itertools import islice
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import frontmatter
@@ -49,7 +50,10 @@ from .models import (
     digest,
     extract_terms,
     normalize_and_filter_entities,
+    normalize_due_object,
     normalize_event_key,
+    normalize_facet,
+    normalize_origin_turns,
     normalize_rel_path,
     now_iso,
     parse_aware_time,
@@ -63,6 +67,11 @@ from .models import (
 _NOTES_OPEN = "<!-- notes:auto -->"
 _NOTES_CLOSE = "<!-- /notes:auto -->"
 _TIME_ALIASES = ("created_at", "time", "timestamp", "time_created", "createdAt", "timeCreated")
+_DUE_CHANGE_CUE_RE = re.compile(
+    r"取消|作废|撤销|改期|改到|改成|改为|推迟|提前到|顺延|延期|延后|替换|换成|提醒|预约|日程|截止|"
+    r"\b(?:cancel(?:led|ed)?|reschedul\w*|postpon\w*|remind\w*|deadline|appointment)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_message_text(msg: dict[str, Any]) -> str:
@@ -215,11 +224,16 @@ class CandidateBank:
             seq_ok = (old.session_id != turn.session_id) or (old.publish_seq < turn.turn_seq)
             return (closure is None or closure > clock) and known <= clock and seq_ok
 
-        relevance: Counter[int] = Counter()
+        relevance: dict[int, float] = defaultdict(float)
         for token in set(extract_terms(turn.user)):
             for k in self.index.get(token, ()):
                 if eligible(k):
-                    relevance[k] += 1
+                    relevance[k] += 1.0
+        if relevance and _DUE_CHANGE_CUE_RE.search(turn.user):
+            for k in list(relevance.keys()):
+                due_obj = self.notes[k][0].due
+                if isinstance(due_obj, dict) and due_obj.get("s") in {"active", "rescheduled"}:
+                    relevance[k] *= 1.25
         lexical = sorted(relevance, key=lambda k: (-relevance[k], -k))
         recent = (k for k in reversed(range(len(self.notes))) if k not in relevance and eligible(k))
         selected = lexical[:MAX_CANDIDATES]
@@ -248,6 +262,10 @@ def build_five_field_order_payload(
             anchor["ev"] = rec.ev
         if rec.entities:
             anchor["ent"] = list(rec.entities)
+        if rec.due:
+            anchor["due"] = dict(rec.due)
+        if rec.fc:
+            anchor["fc"] = rec.fc
         if anchor:
             prior_anchors[alias] = anchor
     if prior_anchors:
@@ -308,7 +326,7 @@ def validate_and_materialize_actions(
         entry_keys = set(entry.keys())
         if not FIVE_FIELDS.issubset(entry_keys) or not entry_keys.issubset(ALLOWED_ACTION_FIELDS):
             raise ValueError(
-                f"action[{idx}] must contain required keys item, text, target, op, src (optional: ent, ev)"
+                f"action[{idx}] must contain required keys item, text, target, op, src (optional: ent, ev, due, fc, ot)"
             )
         if "ent" in entry and "entities" in entry:
             raise ValueError(f"action[{idx}] must not specify both 'ent' and 'entities'")
@@ -358,6 +376,21 @@ def validate_and_materialize_actions(
         except ValueError as exc:
             raise ValueError(f"action[{idx}]: {exc}") from None
 
+        try:
+            due_val = normalize_due_object(entry.get("due"), strict_type=("due" in entry))
+        except ValueError as exc:
+            raise ValueError(f"action[{idx}]: {exc}") from None
+
+        try:
+            fc_val = normalize_facet(entry.get("fc"), strict_type=("fc" in entry))
+        except ValueError as exc:
+            raise ValueError(f"action[{idx}]: {exc}") from None
+
+        try:
+            raw_ot = normalize_origin_turns(entry.get("ot"), strict_type=("ot" in entry))
+        except ValueError as exc:
+            raise ValueError(f"action[{idx}]: {exc}") from None
+
         supersedes: list[str] = []
         if op_val in INDEPENDENT_OPERATIONS:
             if target_alias is not None:
@@ -366,6 +399,9 @@ def validate_and_materialize_actions(
             if op_val == "none":
                 filtered_ent = []
                 ev_val = None
+                due_val = None
+                fc_val = None
+                raw_ot = []
         else:
             if type(target_alias) is not str or target_alias not in prior:
                 raise ValueError(f"action[{idx}] references unavailable candidate target: {target_alias!r}")
@@ -389,6 +425,34 @@ def validate_and_materialize_actions(
                     )
                 elif not filtered_ent:
                     filtered_ent = list(parent.entities[:MAX_ENTITIES_PER_NOTE])
+            # Write-10 v4: deterministic due transition & facet inheritance on updates.
+            if parent.due:
+                if op_val in {"cancel", "drop"}:
+                    if due_val is None:
+                        due_val = {"d": parent.due["d"], "s": "cancelled"}
+                    elif due_val["s"] not in {"cancelled", "done"}:
+                        due_val = {**due_val, "s": "cancelled"}
+                elif op_val in {"edit", "replace"} and due_val is not None:
+                    if due_val["d"] != parent.due["d"]:
+                        next_due = dict(due_val)
+                        if next_due["s"] == "active":
+                            next_due["s"] = "rescheduled"
+                        next_due.setdefault("prev", parent.due["d"])
+                        due_val = next_due
+            if fc_val is None and parent.fc:
+                fc_val = parent.fc
+
+        if due_val is not None and fc_val is None:
+            fc_val = "due"
+
+        # Anchor origin turns strictly within causal bounds (<= turn.turn_seq) for v4 structured notes.
+        has_v4_struct = bool(ev_val or due_val or fc_val or raw_ot)
+        ot_val: list[int] = []
+        if op_val != "none" and has_v4_struct:
+            bounded_ot = {t for t in raw_ot if t <= turn.turn_seq}
+            if turn.turn_seq > 0:
+                bounded_ot.add(turn.turn_seq)
+            ot_val = sorted(bounded_ot)
 
         rec_hash = digest([request_sha256, entry, known_dt.isoformat()])
         record_id = f"steno-direct-v1-{rec_hash[:24]}"
@@ -423,6 +487,9 @@ def validate_and_materialize_actions(
                 request_sha256=request_sha256,
                 entities=filtered_ent,
                 ev=ev_val,
+                due=due_val,
+                fc=fc_val,
+                ot=ot_val,
             )
         )
     return records
@@ -463,6 +530,12 @@ def render_direct_summary_markdown(record: DirectRecord, *, target_note_path: st
         meta["entities"] = list(record.entities)
     if record.ev:
         meta["ev"] = record.ev
+    if record.due:
+        meta["due"] = dict(record.due)
+    if record.fc:
+        meta["fc"] = record.fc
+    if record.ot:
+        meta["ot"] = list(record.ot)
 
     lines = [
         f"# {record.item}",

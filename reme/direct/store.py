@@ -578,6 +578,12 @@ def render_reme_direct_summary_markdown(
         meta["entities"] = list(record.entities)
     if record.ev:
         meta["ev"] = record.ev
+    if record.due:
+        meta["due"] = dict(record.due)
+    if record.fc:
+        meta["fc"] = record.fc
+    if record.ot:
+        meta["ot"] = list(record.ot)
 
     lines = [
         f"# {record.item}",

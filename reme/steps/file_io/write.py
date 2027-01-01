@@ -3,7 +3,13 @@
 import frontmatter
 
 from ._base import _FileIOStep
-from ._entity_guard import normalize_and_filter_entities, normalize_event_key
+from ._entity_guard import (
+    normalize_and_filter_entities,
+    normalize_due_object,
+    normalize_event_key,
+    normalize_facet,
+    normalize_origin_turns,
+)
 from ._file_io import detect_file_encoding, write_file_create_only, write_file_safe
 from ...utils.files.path_lock import get_path_lock
 from ._path import check_path_permission, NON_MD_WARNING, gate_md, resolve_path
@@ -82,6 +88,21 @@ class WriteStep(_FileIOStep):
                         cleaned_ev = normalize_event_key(v, strict_type=False)
                         if cleaned_ev:
                             meta[key_str] = cleaned_ev
+                        continue
+                    if key_str == "due":
+                        cleaned_due = normalize_due_object(v, strict_type=False)
+                        if cleaned_due:
+                            meta[key_str] = cleaned_due
+                        continue
+                    if key_str == "fc":
+                        cleaned_fc = normalize_facet(v, strict_type=False)
+                        if cleaned_fc:
+                            meta[key_str] = cleaned_fc
+                        continue
+                    if key_str == "ot":
+                        cleaned_ot = normalize_origin_turns(v, strict_type=False)
+                        if cleaned_ot:
+                            meta[key_str] = cleaned_ot
                         continue
                     meta[key_str] = v
             # Layer explicit name/description on top (always wins).

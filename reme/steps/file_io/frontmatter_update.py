@@ -14,7 +14,13 @@ file's frontmatter (existing keys overwritten, missing keys inserted).
 import frontmatter
 
 from ._base import _FileIOStep, frontmatter_target
-from ._entity_guard import normalize_and_filter_entities, normalize_event_key
+from ._entity_guard import (
+    normalize_and_filter_entities,
+    normalize_due_object,
+    normalize_event_key,
+    normalize_facet,
+    normalize_origin_turns,
+)
 from ._file_io import write_file_safe
 from ...core.registry import R
 
@@ -61,7 +67,7 @@ class FrontmatterUpdateStep(_FileIOStep):
                     payload["error"] = key_error
                 else:
                     sanitized_meta = dict(metadata)
-                    drop_ev = False
+                    drop_keys: list[str] = []
                     for ent_key in ("entities", "entity_keys"):
                         if ent_key in sanitized_meta and sanitized_meta[ent_key] is not None:
                             sanitized_meta[ent_key] = normalize_and_filter_entities(
@@ -74,11 +80,27 @@ class FrontmatterUpdateStep(_FileIOStep):
                             sanitized_meta["ev"] = cleaned_ev
                         else:
                             sanitized_meta.pop("ev", None)
-                            drop_ev = True
+                            drop_keys.append("ev")
+                    if "due" in sanitized_meta and sanitized_meta["due"] is not None:
+                        cleaned_due = normalize_due_object(sanitized_meta["due"], strict_type=False)
+                        if cleaned_due is not None:
+                            sanitized_meta["due"] = cleaned_due
+                        else:
+                            sanitized_meta.pop("due", None)
+                            drop_keys.append("due")
+                    if "fc" in sanitized_meta and sanitized_meta["fc"] is not None:
+                        cleaned_fc = normalize_facet(sanitized_meta["fc"], strict_type=False)
+                        if cleaned_fc is not None:
+                            sanitized_meta["fc"] = cleaned_fc
+                        else:
+                            sanitized_meta.pop("fc", None)
+                            drop_keys.append("fc")
+                    if "ot" in sanitized_meta and sanitized_meta["ot"] is not None:
+                        sanitized_meta["ot"] = normalize_origin_turns(sanitized_meta["ot"], strict_type=False)
                     post = frontmatter.loads(target.read_text(encoding="utf-8"))
                     post.metadata.update(sanitized_meta)
-                    if drop_ev:
-                        post.metadata.pop("ev", None)
+                    for dk in drop_keys:
+                        post.metadata.pop(dk, None)
                     await write_file_safe(target, frontmatter.dumps(post))
                     try:
                         await self._index_file_changes([target])
