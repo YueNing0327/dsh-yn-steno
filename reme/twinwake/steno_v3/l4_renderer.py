@@ -11,7 +11,9 @@ from __future__ import annotations
 from .diagnostic_events import Stage, observed
 
 from dataclasses import replace
+from datetime import date, datetime
 from functools import lru_cache
+import os
 import re
 from typing import Callable, Mapping, Sequence
 
@@ -34,6 +36,54 @@ ANTI_FABRICATION_CONTRACT = (
     "2. 作答时自然带出与问题紧邻的关键数字、金额、规格、对象关系及动作/未落地状态。\n"
     "3. 若记忆未记载相关细节，或已过计划/约定日期但无后续结果记录，如实说明未知或暂无后续，严禁编造。"
 )
+
+ANTI_FABRICATION_CONTRACT_EN = (
+    "[Answer Contract]\n"
+    "1. If the user's numbers, dates, or premise conflict with memory, correct them first.\n"
+    "2. Include adjacent exact numbers, amounts, specs, relationships, and open status.\n"
+    "3. If details are absent or a scheduled date passed with no follow-up, say unknown/unconfirmed; never fabricate."
+)
+
+ENV_L4_CONTRACT_V2 = "STENO_354_L4_CONTRACT_V2"
+_TRUTHY_L4 = frozenset({"1", "true", "on", "yes"})
+
+
+def is_l4_contract_v2_enabled() -> bool:
+    return os.getenv(ENV_L4_CONTRACT_V2, "0").strip().lower() in _TRUTHY_L4
+
+
+def _is_english_dominant(query: str, items: Sequence[EvidenceItem]) -> bool:
+    """Return True when query and top evidence are predominantly English (for bilingual contract switch)."""
+    sample = query or ""
+    for it in items[:4]:
+        if it.user_text:
+            sample += " " + it.user_text[:120]
+        elif it.text:
+            sample += " " + it.text[:120]
+    cjk = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff")
+    ascii_alpha = sum(1 for ch in sample if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    return ascii_alpha >= 16 and ascii_alpha >= max(4 * cjk, 16)
+
+
+def _is_past_due_unconfirmed(item: EvidenceItem, now_date: date | None) -> bool:
+    """Return True when a structured due item's date strictly passed without completion/cancellation."""
+    if now_date is None or not isinstance(item.metadata, Mapping):
+        return False
+    st_tag = item.metadata.get("status_tag")
+    if st_tag in ("cancelled", "superseded"):
+        return False
+    due = item.metadata.get("due")
+    if not isinstance(due, Mapping):
+        return False
+    if str(due.get("s") or "").lower() not in ("active", "rescheduled"):
+        return False
+    d_str = str(due.get("d") or "")
+    if len(d_str) != 10:
+        return False
+    try:
+        return date.fromisoformat(d_str) < now_date
+    except ValueError:
+        return False
 
 _INLINE_DATE_NOTE_RE = re.compile(r"[(（]\s*\d{4}-\d{2}-\d{2}(?:\s+周[一二三四五六日])?\s*[)）]")
 
@@ -125,6 +175,12 @@ _STATUS_LABELS = {
     "cancelled": "已取消",
 }
 
+_STATUS_LABELS_EN = {
+    "superseded": "OUTDATED→UPDATED",
+    "latest_update": "LATEST",
+    "cancelled": "CANCELLED",
+}
+
 
 class DisplayOverrides(dict[str, str]):
     """Keep the existing folded-text mapping separate from compact header & bijective timestamp masks.
@@ -144,12 +200,22 @@ class DisplayOverrides(dict[str, str]):
         self.ts_overrides: dict[str, str] = dict(ts_overrides) if ts_overrides else {}
 
 
-def _format_item_block(item: EvidenceItem, text_overrides: Mapping[str, str]) -> str:
+def _format_item_block(
+    item: EvidenceItem,
+    text_overrides: Mapping[str, str],
+    *,
+    english_mode: bool = False,
+    now_date: date | None = None,
+    contract_v2: bool = False,
+) -> str:
     st_tag = item.metadata.get("status_tag") if isinstance(item.metadata, Mapping) else None
     if st_tag == "latest_update" and setting("STENO_351_UPDATE_BADGE") in ("explicit", "strict_lexical"):
         # Re-establish the authority of a Five4 head against surviving display items below.
         st_tag = None
-    st_suffix = f" | {_STATUS_LABELS[st_tag]}" if st_tag in _STATUS_LABELS else ""
+    labels = _STATUS_LABELS_EN if (contract_v2 and english_mode) else _STATUS_LABELS
+    st_suffix = f" | {labels[st_tag]}" if st_tag in labels else ""
+    if contract_v2 and _is_past_due_unconfirmed(item, now_date):
+        st_suffix += " | past-due·unconfirmed" if english_mode else " | 已过期·未见后续"
     if isinstance(text_overrides, DisplayOverrides) and item.item_id in text_overrides.ts_overrides:
         ts = text_overrides.ts_overrides[item.item_id]
     else:
@@ -212,14 +278,20 @@ def render_draft(
     include_contract: bool = True,
     contradiction_pairs: Sequence[tuple[EvidenceItem, EvidenceItem]] = (),
     suppressed_targets: frozenset[str] = frozenset(),
+    query: str = "",
+    now_date: date | None = None,
 ) -> tuple[str, tuple[DeliveredSpan, ...]]:
     """Pure single-pass renderer shared by L3 Cost Oracle and L4 Final Delivery."""
+    contract_v2 = is_l4_contract_v2_enabled()
+    english_mode = contract_v2 and _is_english_dominant(query, p1_primary)
     sections: list[tuple[str, list[tuple[EvidenceItem | None, str]]]] = []
 
     if p2_broad:
         sections.append(
             (
-                "【跨时段主题事实脉络（早/中/晚三时段覆盖，细节以原话为准）】",
+                "[Cross-Period Topic Timeline (Early/Mid/Late Coverage)]"
+                if english_mode
+                else "【跨时段主题事实脉络（早/中/晚三时段覆盖，细节以原话为准）】",
                 [(it, it.text) for it in p2_broad],
             )
         )
@@ -231,25 +303,51 @@ def render_draft(
         key=lambda it: chronology_key(it.timestamp, it.turn, it.item_id),
     )
     mem_entries: list[tuple[EvidenceItem | None, str]] = [
-        (it, _format_item_block(it, text_overrides)) for it in ordered_mem
+        (
+            it,
+            _format_item_block(
+                it,
+                text_overrides,
+                english_mode=english_mode,
+                now_date=now_date,
+                contract_v2=contract_v2,
+            ),
+        )
+        for it in ordered_mem
     ]
     if mem_entries:
-        sections.append(("【相关记忆】", mem_entries))
+        sections.append(("[Relevant Memory]" if english_mode else "【相关记忆】", mem_entries))
 
     if p2_events:
         sections.append(
             (
-                "【关键状态与事件演进】",
+                "[Key Status & Event Evolution]" if english_mode else "【关键状态与事件演进】",
                 [(it, it.text) for it in p2_events],
             )
         )
 
     verbatim_all = list(p1_anchored) + list(p2_verbatim)
     if verbatim_all:
+        if english_mode:
+            v_title = "[Relevant User Quotes]" if all(it.user_text for it in verbatim_all) else "[Relevant Source Text]"
+        else:
+            v_title = "【相关用户原话】" if all(it.user_text for it in verbatim_all) else "【相关原文】"
         sections.append(
             (
-                "【相关用户原话】" if all(it.user_text for it in verbatim_all) else "【相关原文】",
-                [(it, _format_item_block(it, text_overrides)) for it in verbatim_all],
+                v_title,
+                [
+                    (
+                        it,
+                        _format_item_block(
+                            it,
+                            text_overrides,
+                            english_mode=english_mode,
+                            now_date=now_date,
+                            contract_v2=contract_v2,
+                        ),
+                    )
+                    for it in verbatim_all
+                ],
             )
         )
 
@@ -266,13 +364,25 @@ def render_draft(
         if clue_text.strip() and cited and all(cid in present_keys for cid in cited)
     ]
     if valid_clues:
-        sections.append(("【今日事项线索】", [(None, c) for c in valid_clues]))
+        sections.append(("[Due Today]" if english_mode else "【今日事项线索】", [(None, c) for c in valid_clues]))
 
     if p3_recent:
         sections.append(
             (
-                "【最近对话】",
-                [(it, _format_item_block(it, text_overrides)) for it in p3_recent],
+                "[Recent Dialogue]" if english_mode else "【最近对话】",
+                [
+                    (
+                        it,
+                        _format_item_block(
+                            it,
+                            text_overrides,
+                            english_mode=english_mode,
+                            now_date=now_date,
+                            contract_v2=contract_v2,
+                        ),
+                    )
+                    for it in p3_recent
+                ],
             )
         )
 
@@ -291,7 +401,8 @@ def render_draft(
         )
 
     if include_contract and sections:
-        sections.append(("", [(None, ANTI_FABRICATION_CONTRACT)]))
+        contract_text = ANTI_FABRICATION_CONTRACT_EN if english_mode else ANTI_FABRICATION_CONTRACT
+        sections.append(("", [(None, contract_text)]))
 
     if not sections:
         return "", ()
@@ -312,7 +423,19 @@ def render_draft(
             cursor += len(title) + 1
         for e_idx, (item, block_text) in enumerate(entries):
             if e_idx > 0:
-                sep = "\n" if title in ("【跨时段主题事实脉络（早/中/晚三时段覆盖，细节以原话为准）】", "【关键状态与事件演进】", "【今日事项线索】") else "\n\n"
+                sep = (
+                    "\n"
+                    if title
+                    in (
+                        "【跨时段主题事实脉络（早/中/晚三时段覆盖，细节以原话为准）】",
+                        "[Cross-Period Topic Timeline (Early/Mid/Late Coverage)]",
+                        "【关键状态与事件演进】",
+                        "[Key Status & Event Evolution]",
+                        "【今日事项线索】",
+                        "[Due Today]",
+                    )
+                    else "\n\n"
+                )
                 out_chunks.append(sep)
                 cursor += len(sep)
             start = cursor
@@ -372,6 +495,8 @@ def dry_run_tokens(
     text_overrides: Mapping[str, str],
     include_contract: bool = True,
     _draft_counter: Callable[[str], int] | None = None,
+    query: str = "",
+    now_date: date | None = None,
 ) -> int:
     text, _ = render_draft(
         p1_primary=p1_primary,
@@ -384,6 +509,8 @@ def dry_run_tokens(
         p3_recent=p3_recent,
         text_overrides=text_overrides,
         include_contract=include_contract,
+        query=query,
+        now_date=now_date,
     )
     return count_tokens(text) if _draft_counter is None else _draft_counter(text)
 
@@ -547,6 +674,8 @@ def commit_and_render(
             ),
             text_overrides=plan.text_overrides,
             include_contract=view.profile.include_contract,
+            query=view.query,
+            now_date=view.now.date() if isinstance(view.now, datetime) else None,
         )
         tok = count_tokens(text)
         if tok > budget:
@@ -596,6 +725,7 @@ def commit_and_render(
         )
 
     cpairs = _detect_self_contradictions(plan.p1_primary, view.query) if plan.p1_primary else []
+    view_now_date = view.now.date() if isinstance(view.now, datetime) else None
     text, spans = render_draft(
         p1_primary=plan.p1_primary,
         p1_anchored=plan.p1_anchored,
@@ -608,6 +738,8 @@ def commit_and_render(
         text_overrides=plan.text_overrides,
         include_contract=view.profile.include_contract,
         contradiction_pairs=cpairs,
+        query=view.query,
+        now_date=view_now_date,
     )
     tok = count_tokens(text)
     if tok > budget and cpairs:
@@ -623,6 +755,8 @@ def commit_and_render(
             p3_recent=plan.p3_recent,
             text_overrides=plan.text_overrides,
             include_contract=view.profile.include_contract,
+            query=view.query,
+            now_date=view_now_date,
         )
         tok = count_tokens(text)
     if tok > budget:

@@ -284,6 +284,49 @@ class _LazyFieldedPostings(Mapping):
         return res
 
 
+class _LazyIdfMap(Mapping):
+    """Read-only lazy BM25 IDF map: avoids computing 25k math.log() calls on every snapshot."""
+
+    __slots__ = ("_n_docs", "_df", "_cache")
+
+    def __init__(self, n_docs: int, df_counter: Mapping[str, int]) -> None:
+        self._n_docs = n_docs
+        self._df = df_counter
+        self._cache: dict[str, float] = {}
+
+    def __len__(self) -> int:
+        return len(self._df)
+
+    def __bool__(self) -> bool:
+        return bool(self._df)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._df
+
+    def __iter__(self):
+        return iter(self._df)
+
+    def __getitem__(self, key: str) -> float:
+        val = self._cache.get(key)
+        if val is not None:
+            return val
+        df = self._df[key]
+        val = math.log((self._n_docs - df + 0.5) / (df + 0.5) + 1.0)
+        self._cache[key] = val
+        return val
+
+    def get(self, key: str, default: Any = None) -> Any:
+        val = self._cache.get(key)
+        if val is not None:
+            return val
+        df = self._df.get(key)
+        if df is None:
+            return default
+        val = math.log((self._n_docs - df + 0.5) / (df + 0.5) + 1.0)
+        self._cache[key] = val
+        return val
+
+
 class FieldedBM25FClean:
     """Fielded BM25F over visible turns (`user`, `head`, `assistant`) + flat BM25 fallback."""
 
@@ -302,20 +345,13 @@ class FieldedBM25FClean:
         nonoverlap_dual_asst: bool = False,
         asst_tail_cap: int = 600,
         use_cjk_stop_override: bool | None = None,
+        reuse_from: "FieldedBM25FClean | None" = None,
     ) -> None:
         self.n_docs = len(turns)
         self.k1 = float(k1)
         self.nonoverlap_dual_asst = bool(nonoverlap_dual_asst)
-        self.asst_head_tfs: list[Mapping[str, int]] = []
-        self.asst_tail_tfs: list[Mapping[str, int]] = []
-        self.asst_tail_nums: list[frozenset[str]] = []
-
-        doc_tfs = []
-        flat_fields: list[tuple[str, str]] = []
-        len_u = [0.0] * self.n_docs
-        len_h = [0.0] * self.n_docs
-        len_a = [0.0] * self.n_docs
-        df_counter: Counter[str] = Counter()
+        self._asst_char_cap = int(asst_char_cap)
+        self._asst_tail_cap = int(asst_tail_cap)
 
         from ._p0b1_tracks import is_fix4_lex_graph_enabled
 
@@ -325,11 +361,55 @@ class FieldedBM25FClean:
             if use_cjk_stop_override is not None
             else (True if nonoverlap_dual_asst else use_dual_asst)
         )
+        self._eff_cjk_stop = eff_cjk_stop
+        self._use_dual_asst = use_dual_asst
         use_fast_cache = (tokenize_lexical is _ORIG_TOKENIZE_LEXICAL) and (
             _extract_head_tokens is _ORIG_EXTRACT_HEAD_TOKENS
         )
+
+        can_reuse = (
+            reuse_from is not None
+            and reuse_from.n_docs <= self.n_docs
+            and reuse_from.nonoverlap_dual_asst == self.nonoverlap_dual_asst
+            and reuse_from._asst_char_cap == self._asst_char_cap
+            and reuse_from._asst_tail_cap == self._asst_tail_cap
+            and reuse_from._eff_cjk_stop == self._eff_cjk_stop
+            and reuse_from._use_dual_asst == self._use_dual_asst
+        )
+
+        if can_reuse:
+            assert reuse_from is not None
+            start_idx = reuse_from.n_docs
+            doc_tfs = list(reuse_from._doc_tfs)
+            flat_fields = list(reuse_from._flat_fields)
+            len_u = list(reuse_from._len_u)
+            len_h = list(reuse_from._len_h)
+            len_a = list(reuse_from._len_a)
+            sum_u = reuse_from._sum_u
+            sum_h = reuse_from._sum_h
+            sum_a = reuse_from._sum_a
+            df_counter = reuse_from._df_counter.copy()
+            self.asst_head_tfs = list(reuse_from.asst_head_tfs)
+            self.asst_tail_tfs = list(reuse_from.asst_tail_tfs)
+            self.asst_tail_nums = list(reuse_from.asst_tail_nums)
+        else:
+            start_idx = 0
+            doc_tfs = []
+            flat_fields = []
+            len_u = []
+            len_h = []
+            len_a = []
+            sum_u = 0.0
+            sum_h = 0.0
+            sum_a = 0.0
+            df_counter = Counter()
+            self.asst_head_tfs = []
+            self.asst_tail_tfs = []
+            self.asst_tail_nums = []
+
+        tail_turns = turns[start_idx:]
         if nonoverlap_dual_asst and use_fast_cache:
-            for idx, t in enumerate(turns):
+            for t in tail_turns:
                 user = _safe_str(t.get("user"))
                 a_raw = _safe_str(t.get("assistant"))
                 d = _safe_str(t.get("date") or _safe_str(t.get("time"))[:10])
@@ -349,16 +429,19 @@ class FieldedBM25FClean:
                     user, a_raw, d, asst_char_cap, asst_tail_cap, eff_cjk_stop
                 )
                 flat_fields.append((user, assistant))
-                len_u[idx] = lu
-                len_h[idx] = lh
-                len_a[idx] = la
+                len_u.append(lu)
+                len_h.append(lh)
+                len_a.append(la)
+                sum_u += lu
+                sum_h += lh
+                sum_a += la
                 df_counter.update(terms)
                 doc_tfs.append((cu, ch, ca))
                 self.asst_head_tfs.append(head_tf)
                 self.asst_tail_tfs.append(tail_tf)
                 self.asst_tail_nums.append(tail_nums)
         elif nonoverlap_dual_asst:
-            for idx, t in enumerate(turns):
+            for t in tail_turns:
                 user = _safe_str(t.get("user"))
                 u_toks = tokenize_lexical(user)
                 h_toks = _extract_head_tokens(t)
@@ -380,9 +463,15 @@ class FieldedBM25FClean:
                 ca = MappingProxyType(ca_c)
                 tail_nums = frozenset(_ASST_TAIL_NUM_RE.findall(a_tail)) if a_tail else frozenset()
 
-                len_u[idx] = float(len(u_toks))
-                len_h[idx] = float(len(h_toks))
-                len_a[idx] = float(len(h_a_toks) + len(t_a_toks))
+                lu = float(len(u_toks))
+                lh = float(len(h_toks))
+                la = float(len(h_a_toks) + len(t_a_toks))
+                len_u.append(lu)
+                len_h.append(lh)
+                len_a.append(la)
+                sum_u += lu
+                sum_h += lh
+                sum_a += la
 
                 terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
                 df_counter.update(terms)
@@ -391,7 +480,7 @@ class FieldedBM25FClean:
                 self.asst_tail_tfs.append(tail_tf)
                 self.asst_tail_nums.append(tail_nums)
         elif use_fast_cache:
-            for idx, t in enumerate(turns):
+            for t in tail_turns:
                 user = _safe_str(t.get("user"))
                 a_raw = _safe_str(t.get("assistant"))
                 d = _safe_str(t.get("date") or _safe_str(t.get("time"))[:10])
@@ -399,13 +488,16 @@ class FieldedBM25FClean:
                     user, a_raw, d, asst_char_cap, use_dual_asst, use_dual_asst
                 )
                 flat_fields.append((user, assistant))
-                len_u[idx] = lu
-                len_h[idx] = lh
-                len_a[idx] = la
+                len_u.append(lu)
+                len_h.append(lh)
+                len_a.append(la)
+                sum_u += lu
+                sum_h += lh
+                sum_a += la
                 df_counter.update(terms)
                 doc_tfs.append((cu, ch, ca))
         else:
-            for idx, t in enumerate(turns):
+            for t in tail_turns:
                 user = _safe_str(t.get("user"))
                 u_toks = tokenize_lexical(user)
                 h_toks = _extract_head_tokens(t)
@@ -421,29 +513,47 @@ class FieldedBM25FClean:
                 ch = Counter(h_toks)
                 ca = Counter(a_toks)
 
-                len_u[idx] = float(len(u_toks))
-                len_h[idx] = float(len(h_toks))
-                len_a[idx] = float(len(a_toks))
+                lu = float(len(u_toks))
+                lh = float(len(h_toks))
+                la = float(len(a_toks))
+                len_u.append(lu)
+                len_h.append(lh)
+                len_a.append(la)
+                sum_u += lu
+                sum_h += lh
+                sum_a += la
 
                 # Reuse the same union in both passes, including its original term order.
                 terms = tuple(set(cu.keys()) | set(ch.keys()) | set(ca.keys()))
                 df_counter.update(terms)
                 doc_tfs.append((cu, ch, ca))
 
-        avg_u = max((sum(len_u) / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
-        avg_h = max((sum(len_h) / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
-        avg_a = max((sum(len_a) / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
+        self._len_u = len_u
+        self._len_h = len_h
+        self._len_a = len_a
+        self._sum_u = sum_u
+        self._sum_h = sum_h
+        self._sum_a = sum_a
+        self._df_counter = df_counter
 
-        self.idfs: dict[str, float] = {
-            term: math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0) for term, df in df_counter.items()
-        }
+        avg_u = max((sum_u / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
+        avg_h = max((sum_h / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
+        avg_a = max((sum_a / self.n_docs) if self.n_docs > 0 else 1.0, 1.0)
+
+        self.idfs: Mapping[str, float] = _LazyIdfMap(self.n_docs, df_counter)
 
         self._w_user = float(w_user)
         self._w_head = float(w_head)
         self._w_asst = float(w_asst)
-        self._norm_u = [(1.0 - b_user) + b_user * (lu / avg_u) for lu in len_u]
-        self._norm_h = [(1.0 - b_head) + b_head * (lh / avg_h) for lh in len_h]
-        self._norm_a = [(1.0 - b_asst) + b_asst * (la / avg_a) for la in len_a]
+        inv_avg_u = b_user / avg_u
+        inv_avg_h = b_head / avg_h
+        inv_avg_a = b_asst / avg_a
+        one_m_bu = 1.0 - b_user
+        one_m_bh = 1.0 - b_head
+        one_m_ba = 1.0 - b_asst
+        self._norm_u = [one_m_bu + lu * inv_avg_u for lu in len_u]
+        self._norm_h = [one_m_bh + lh * inv_avg_h for lh in len_h]
+        self._norm_a = [one_m_ba + la * inv_avg_a for la in len_a]
         self._doc_tfs = doc_tfs
         self.postings: Mapping[str, tuple[Any, Any]] = _LazyFieldedPostings(self)
 
@@ -1121,24 +1231,55 @@ def _document_anchors(text, day):
 class TemporalAnchorTrackClean:
     """Deterministic temporal index + soft proximity kernel + timeline stratification."""
 
-    def __init__(self, turns: Sequence[dict[str, Any]], turn_sessions: Sequence[str]) -> None:
+    def __init__(
+        self,
+        turns: Sequence[dict[str, Any]],
+        turn_sessions: Sequence[str],
+        *,
+        reuse_from: "TemporalAnchorTrackClean | None" = None,
+    ) -> None:
         self.n_docs = len(turns)
         self.turn_sessions = list(turn_sessions)
 
-        self.utt_ord: list[int | None] = []
-        self.utt_year: list[int | None] = []
-        self.utt_month: list[int | None] = []
-        self.utt_weekday: list[int | None] = []
-        self.mentioned_intervals: list[list[tuple[int, int, int]]] = []
-        self.mentioned_months: list[set[int]] = []
-        self.mentioned_years: list[set[int]] = []
-        self.mentioned_weekdays: list[set[int]] = []
-        self.has_explicit_anchor: Any = np.zeros(self.n_docs, dtype=np.float64) if _HAS_NUMPY else [0.0] * self.n_docs
+        can_reuse = reuse_from is not None and reuse_from.n_docs <= self.n_docs
+        if can_reuse:
+            assert reuse_from is not None
+            start_idx = reuse_from.n_docs
+            self.utt_ord = list(reuse_from.utt_ord)
+            self.utt_year = list(reuse_from.utt_year)
+            self.utt_month = list(reuse_from.utt_month)
+            self.utt_weekday = list(reuse_from.utt_weekday)
+            self.mentioned_intervals = list(reuse_from.mentioned_intervals)
+            self.mentioned_months = list(reuse_from.mentioned_months)
+            self.mentioned_years = list(reuse_from.mentioned_years)
+            self.mentioned_weekdays = list(reuse_from.mentioned_weekdays)
+            if _HAS_NUMPY:
+                arr = np.zeros(self.n_docs, dtype=np.float64)
+                if start_idx > 0:
+                    arr[:start_idx] = reuse_from.has_explicit_anchor[:start_idx]
+                self.has_explicit_anchor = arr
+            else:
+                self.has_explicit_anchor = list(reuse_from.has_explicit_anchor) + [0.0] * (self.n_docs - start_idx)
+            self.session_to_indices: dict[str, list[int]] = dict(reuse_from.session_to_indices)
+            copied_sessions: set[str] = set()
+            sess_min_ord: dict[str, int] = dict(reuse_from._sess_min_ord)
+        else:
+            start_idx = 0
+            self.utt_ord = []
+            self.utt_year = []
+            self.utt_month = []
+            self.utt_weekday = []
+            self.mentioned_intervals = []
+            self.mentioned_months = []
+            self.mentioned_years = []
+            self.mentioned_weekdays = []
+            self.has_explicit_anchor = np.zeros(self.n_docs, dtype=np.float64) if _HAS_NUMPY else [0.0] * self.n_docs
+            self.session_to_indices = {}
+            copied_sessions = set()
+            sess_min_ord = {}
 
-        self.session_to_indices: dict[str, list[int]] = defaultdict(list)
-        sess_min_ord: dict[str, int] = {}
-
-        for idx, t in enumerate(turns):
+        for idx in range(start_idx, self.n_docs):
+            t = turns[idx]
             d_obj = _parse_utc_date(t.get("spoken_at") or t.get("time") or t.get("date"))
             ord_v = _date_to_ordinal(d_obj)
             self.utt_ord.append(ord_v)
@@ -1148,19 +1289,27 @@ class TemporalAnchorTrackClean:
 
             text = f"{_safe_str(t.get('user'))}\n{_safe_str(t.get('assistant'))[:800]}"
             intervals, months, years, weekdays = _document_anchors(text, d_obj)
-            self.mentioned_intervals.append(list(intervals))
-            self.mentioned_months.append(set(months))
-            self.mentioned_years.append(set(years))
-            self.mentioned_weekdays.append(set(weekdays))
+            self.mentioned_intervals.append(intervals)
+            self.mentioned_months.append(months)
+            self.mentioned_years.append(years)
+            self.mentioned_weekdays.append(weekdays)
             if intervals or months or years or weekdays:
                 self.has_explicit_anchor[idx] = 1.0
 
             sess = self.turn_sessions[idx]
-            self.session_to_indices[sess].append(idx)
+            if sess not in self.session_to_indices:
+                self.session_to_indices[sess] = [idx]
+                copied_sessions.add(sess)
+            else:
+                if sess not in copied_sessions:
+                    self.session_to_indices[sess] = list(self.session_to_indices[sess])
+                    copied_sessions.add(sess)
+                self.session_to_indices[sess].append(idx)
             if ord_v is not None:
                 if sess not in sess_min_ord or ord_v < sess_min_ord[sess]:
                     sess_min_ord[sess] = ord_v
 
+        self._sess_min_ord = sess_min_ord
         self.chrono_sessions: list[str] = sorted(
             self.session_to_indices.keys(),
             key=lambda s: (sess_min_ord.get(s, 10**9), s),

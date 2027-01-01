@@ -13,6 +13,7 @@ from __future__ import annotations
 from .diagnostic_events import Stage, observed
 
 from collections import Counter, OrderedDict, defaultdict
+from functools import lru_cache
 from hashlib import blake2b
 import math
 import re
@@ -130,6 +131,7 @@ def get_bm25f_doc_cache_stats() -> dict[str, int]:
         }
 
 
+@lru_cache(maxsize=32768)
 def _bm25f_doc_cache_key(
     record_id: str, source_version: str, u_text: str, e_text: str, a_text: str,
 ) -> tuple[str, str, str, str]:
@@ -140,6 +142,24 @@ def _bm25f_doc_cache_key(
     h.update(b"\x1f")
     h.update(a_text.encode("utf-8", errors="replace"))
     return (_BM25F_TOKENIZER_CONFIG_ID, record_id, source_version, h.hexdigest())
+
+
+def _compute_doc_bm25f_entry(u_text: str, e_text: str, a_text: str) -> tuple[dict[str, float], float]:
+    u_toks = bilingual_tokens(u_text) if u_text else []
+    e_toks = bilingual_tokens(e_text) if e_text else []
+    a_toks = bilingual_tokens(a_text) if a_text else []
+
+    u_tf = Counter(u_toks)
+    if not e_toks and not a_toks:
+        weighted_tf = {t: 1.85 * count for t, count in u_tf.items()}
+    else:
+        e_tf, a_tf = Counter(e_toks), Counter(a_toks)
+        weighted_tf = {
+            t: 1.85 * u_tf.get(t, 0) + 0.90 * e_tf.get(t, 0) + 0.72 * a_tf.get(t, 0)
+            for t in set(u_tf) | set(e_tf) | set(a_tf)
+        }
+    w_len = 1.85 * len(u_toks) + 0.90 * len(e_toks) + 0.72 * len(a_toks) + 1.0
+    return (weighted_tf, w_len)
 
 
 def _get_or_build_doc_bm25f_entry(rec: AuthorizedRecord) -> tuple[dict[str, float], float]:
@@ -162,21 +182,7 @@ def _document_terms(
             _BM25F_DOC_CACHE_STATS["hits"] += 1
             return cached
 
-    u_toks = bilingual_tokens(u_text) if u_text else []
-    e_toks = bilingual_tokens(e_text) if e_text else []
-    a_toks = bilingual_tokens(a_text) if a_text else []
-
-    u_tf = Counter(u_toks)
-    if not e_toks and not a_toks:
-        weighted_tf = {t: 1.85 * count for t, count in u_tf.items()}
-    else:
-        e_tf, a_tf = Counter(e_toks), Counter(a_toks)
-        weighted_tf = {
-            t: 1.85 * u_tf.get(t, 0) + 0.90 * e_tf.get(t, 0) + 0.72 * a_tf.get(t, 0)
-            for t in set(u_tf) | set(e_tf) | set(a_tf)
-        }
-    w_len = 1.85 * len(u_toks) + 0.90 * len(e_toks) + 0.72 * len(a_toks) + 1.0
-    entry = (weighted_tf, w_len)
+    entry = _compute_doc_bm25f_entry(u_text, e_text, a_text)
 
     with _BM25F_DOC_CACHE_LOCK:
         _BM25F_DOC_CACHE_STATS["misses"] += 1
@@ -203,33 +209,72 @@ def _bm25f_scores(query: str, records: Sequence[AuthorizedRecord]) -> list[float
     q_set = set(q_tokens)
     n_docs = len(records)
     df: dict[str, int] = defaultdict(int)
-    doc_entries: list[tuple[dict[str, float], float]] = []
+    doc_entries: list[tuple[dict[str, float], float] | None] = [None] * n_docs
+    misses: list[tuple[int, tuple[str, str, str, str], str, str, str]] = []
+
+    # Single lock acquisition for batch cache lookup (preserves exact hit/miss stats).
+    cache = _BM25F_DOC_CACHE
+    cache_get = cache.get
+    with _BM25F_DOC_CACHE_LOCK:
+        hits = 0
+        for idx, rec in enumerate(records):
+            u_text = rec.user_text or rec.raw_text
+            e_text = " ".join(rec.entity_keys) if rec.entity_keys else ""
+            a_text = rec.assistant_text[:900] if rec.assistant_text else ""
+            key = _bm25f_doc_cache_key(rec.record_id, rec.source_version, u_text, e_text, a_text)
+            cached = cache_get(key)
+            if cached is not None:
+                doc_entries[idx] = cached
+                hits += 1
+            else:
+                misses.append((idx, key, u_text, e_text, a_text))
+        if hits:
+            _BM25F_DOC_CACHE_STATS["hits"] += hits
+
+    if misses:
+        computed = [(idx, key, _compute_doc_bm25f_entry(u_t, e_t, a_t)) for idx, key, u_t, e_t, a_t in misses]
+        with _BM25F_DOC_CACHE_LOCK:
+            _BM25F_DOC_CACHE_STATS["misses"] += len(computed)
+            for idx, key, entry in computed:
+                doc_entries[idx] = entry
+                cache[key] = entry
+                cache.move_to_end(key)
+            while len(cache) > _BM25F_DOC_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+                _BM25F_DOC_CACHE_STATS["evictions"] += 1
 
     total_len = 0.0
-    for rec in records:
-        weighted_tf, w_len = _get_or_build_doc_bm25f_entry(rec)
+    for entry in doc_entries:
+        assert entry is not None
+        weighted_tf, w_len = entry
         for t in q_set:
             if t in weighted_tf:
                 df[t] += 1
         total_len += w_len
-        doc_entries.append((weighted_tf, w_len))
 
     avg_len = max(1.0, total_len / n_docs)
     k1 = 1.2
     b = 0.75
+    k1_p1 = k1 + 1.0
+    one_m_b = 1.0 - b
+    b_over_avg = b / avg_len
+    q_idf_pairs = [
+        (t, math.log(1.0 + (n_docs - f_df + 0.5) / (f_df + 0.5)))
+        for t in q_tokens
+        if (f_df := df.get(t, 0)) > 0
+    ]
+    if not q_idf_pairs:
+        return [0.0] * n_docs
     scores: list[float] = []
-    for weighted_tf, w_len in doc_entries:
+    for entry in doc_entries:
+        assert entry is not None
+        weighted_tf, w_len = entry
         s = 0.0
-        for t in q_tokens:
-            f_df = df.get(t, 0)
-            if f_df <= 0:
-                continue
+        k1_norm = k1 * (one_m_b + b_over_avg * w_len)
+        for t, idf in q_idf_pairs:
             tf = weighted_tf.get(t, 0.0)
-            if tf <= 0.0:
-                continue
-            idf = math.log(1.0 + (n_docs - f_df + 0.5) / (f_df + 0.5))
-            denom = tf + k1 * (1.0 - b + b * (w_len / avg_len))
-            s += idf * (tf * (k1 + 1.0)) / denom
+            if tf > 0.0:
+                s += idf * (tf * k1_p1) / (tf + k1_norm)
         scores.append(s)
     return scores
 

@@ -598,7 +598,7 @@ class SinglePoolPriorScorer:
         v4_event_index: Any = None,
     ) -> tuple[Any, Any]:
         if pool_mode == "unified5":
-            snap, eff_q, now_str = v12_bridge._build_unified_v12_snapshot(
+            snap, eff_q, now_str, _ = v12_bridge._get_or_build_unified_v12_snapshot(
                 evidence_map, now=now, q_vec=q_vec, cutoff_turn=cutoff_turn
             )
             eff_cfg = unified_cfg if unified_cfg is not None else UnifiedRecallConfig.for_pool(

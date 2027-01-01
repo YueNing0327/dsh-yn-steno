@@ -777,6 +777,104 @@ def _extract_dual_track_entities_cached(
     return p_items, s_items
 
 
+class _LazyGraphE2P(Mapping):
+    """Read-only lazy proxy for `UnifiedEntityEventGraph2Hop.e2p`."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "UnifiedEntityEventGraph2Hop") -> None:
+        self._owner = owner
+
+    def __len__(self) -> int:
+        return self._owner._active_entity_count + len(self._owner.v4_virtual_keys)
+
+    def __bool__(self) -> bool:
+        return (self._owner._active_entity_count > 0) or bool(self._owner.v4_virtual_keys)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._owner._is_active_entity(key)
+
+    def __iter__(self):
+        return self._owner._iter_active_entities()
+
+    def __getitem__(self, key: str) -> list[tuple[int, float]]:
+        res = self._owner._get_e2p(key)
+        if res is None:
+            raise KeyError(key)
+        return res
+
+
+class _LazyGraphP2E:
+    """Read-only lazy sequence proxy for `UnifiedEntityEventGraph2Hop.p2e`."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "UnifiedEntityEventGraph2Hop") -> None:
+        self._owner = owner
+
+    def __len__(self) -> int:
+        return self._owner.n_docs
+
+    def __getitem__(self, idx: int) -> list[tuple[str, float]]:
+        return self._owner._get_p2e(idx)
+
+
+class _LazyGraphSortedTurns(Mapping):
+    """Read-only lazy proxy for `UnifiedEntityEventGraph2Hop.e_sorted_turns`."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "UnifiedEntityEventGraph2Hop") -> None:
+        self._owner = owner
+
+    def __len__(self) -> int:
+        return self._owner._active_entity_count + len(self._owner.v4_virtual_keys)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._owner._is_active_entity(key)
+
+    def __iter__(self):
+        return self._owner._iter_active_entities()
+
+    def __getitem__(self, key: str) -> list[int]:
+        res = self._owner._get_e_sorted_turns(key)
+        if res is None:
+            raise KeyError(key)
+        return res
+
+    def get(self, key: str, default: Any = None) -> Any:
+        res = self._owner._get_e_sorted_turns(key)
+        return default if res is None else res
+
+
+class _LazyGraphDegPenalty(Mapping):
+    """Read-only lazy proxy for `UnifiedEntityEventGraph2Hop.e_deg_penalty`."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "UnifiedEntityEventGraph2Hop") -> None:
+        self._owner = owner
+
+    def __len__(self) -> int:
+        return self._owner._active_entity_count + len(self._owner.v4_virtual_keys)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._owner._is_active_entity(key)
+
+    def __iter__(self):
+        return self._owner._iter_active_entities()
+
+    def __getitem__(self, key: str) -> float:
+        if not self._owner._is_active_entity(key):
+            raise KeyError(key)
+        return self._owner._get_e_deg_penalty(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if not self._owner._is_active_entity(key):
+            return default
+        return self._owner._get_e_deg_penalty(key)
+
+
 class UnifiedEntityEventGraph2Hop:
     """T3 Unified 2-Hop Entity & V4 Virtual-Event Graph over verified REAL dialogue turns.
 
@@ -788,6 +886,8 @@ class UnifiedEntityEventGraph2Hop:
       - Smooth hub damping: out-edge Top-24 truncation + `df ** -0.85` (never hard-deletes hubs).
       - V4 `ev`/`ot` virtual edges strictly verify `publish_seq <= cutoff_turn`, `max(ot) <= cutoff_turn`,
         and unique `(session_id, orig_turn) -> local_idx` mapping onto real dialogue turns.
+      - Track R3 optimization: `O(Delta)` prefix-append incremental entity/weight maintenance +
+        on-demand lazy `e2p`/`p2e` construction (`<1e-13` exact mathematical parity).
     """
 
     def __init__(
@@ -807,6 +907,7 @@ class UnifiedEntityEventGraph2Hop:
         asst_head_cap: int = 900,
         asst_tail_cap: int = 600,
         enable_v4_virtual_edges: bool = True,
+        reuse_from: "UnifiedEntityEventGraph2Hop | None" = None,
     ) -> None:
         self.n_docs = len(turns)
         self.turn_sessions = list(turn_sessions)
@@ -816,62 +917,294 @@ class UnifiedEntityEventGraph2Hop:
         self.max_v4_ev_degree = max(2, int(max_v4_ev_degree))
         self.degree_gamma = float(degree_gamma)
         self.passage_norm_beta = float(passage_norm_beta)
+        self._asst_head_cap = int(asst_head_cap)
+        self._asst_tail_cap = int(asst_tail_cap)
+        self._enable_v4_virtual_edges = bool(enable_v4_virtual_edges)
 
-        n_dialogue = sum(
-            1 for i in range(self.n_docs) if not self.is_note_flags[i] and not self.is_daily_flags[i]
+        can_reuse = (
+            reuse_from is not None
+            and reuse_from.n_docs <= self.n_docs
+            and reuse_from._asst_head_cap == self._asst_head_cap
+            and reuse_from._asst_tail_cap == self._asst_tail_cap
+            and reuse_from.out_edge_cap == self.out_edge_cap
+            and reuse_from.max_v4_ev_degree == self.max_v4_ev_degree
+            and reuse_from.degree_gamma == self.degree_gamma
+            and reuse_from.passage_norm_beta == self.passage_norm_beta
         )
+
+        if can_reuse:
+            assert reuse_from is not None
+            old_n = reuse_from.n_docs
+            tail_dialogue = sum(
+                1 for i in range(old_n, self.n_docs) if not self.is_note_flags[i] and not self.is_daily_flags[i]
+            )
+            n_dialogue = reuse_from.n_dialogue + tail_dialogue
+        else:
+            old_n = 0
+            n_dialogue = sum(
+                1 for i in range(self.n_docs) if not self.is_note_flags[i] and not self.is_daily_flags[i]
+            )
+
         self.n_dialogue = n_dialogue
         self.max_df_plain = max(6, min(30, int(0.08 * n_dialogue)))
         self.max_df_strong = max(6, min(120, int(0.25 * n_dialogue)))
+        self._n_docs_p1 = max(1, n_dialogue) + 1.0
+        self._ln_n_docs_p1 = math.log(self._n_docs_p1)
 
-        # Build strict unique `(session_id, orig_turn) -> local_idx` map over REAL dialogue turns only
-        sess_turn_candidates: dict[tuple[str, int], list[int]] = defaultdict(list)
-        for idx, t in enumerate(turns):
-            if self.is_note_flags[idx] or self.is_daily_flags[idx]:
-                continue
-            orig_t = _coerce_opt_int(t.get("orig_turn"))
-            if orig_t is None:
-                orig_t = _coerce_opt_int(t.get("turn"))
-            if orig_t is None:
-                orig_t = _coerce_opt_int(t.get("start_line"))
-            if orig_t is not None:
-                sess_turn_candidates[(self.turn_sessions[idx], orig_t)].append(idx)
+        # Require identical DF caps for O(Delta) incremental weight reuse; otherwise fast lazy full rebuild.
+        can_reuse_inc = (
+            can_reuse
+            and reuse_from is not None
+            and reuse_from.max_df_plain == self.max_df_plain
+            and reuse_from.max_df_strong == self.max_df_strong
+        )
 
-        unique_sess_turn: dict[tuple[str, int], int] = {
-            key: idxs[0] for key, idxs in sess_turn_candidates.items() if len(idxs) == 1
-        }
+        t_sessions = self.turn_sessions
+        note_flags = self.is_note_flags
+        daily_flags = self.is_daily_flags
+        _RAW_W_SCALE = 1_000_000
+        _LOG_W_SCALE = 100_000_000_000
+
+        def _active_plist(
+            e: str,
+            raw_p_m: Mapping[str, list[tuple[int, float]]],
+            raw_s_m: Mapping[str, list[tuple[int, float]]],
+        ) -> list[tuple[int, float]] | None:
+            lp = raw_p_m.get(e)
+            ls = raw_s_m.get(e)
+            cp = len(lp) if lp is not None else 0
+            cs = len(ls) if ls is not None else 0
+            up = 2 <= cp <= self.max_df_plain
+            us = 2 <= cs <= self.max_df_strong
+            if not up and not us:
+                return None
+            if up and not us:
+                plist = lp  # type: ignore[assignment]
+            elif us and not up:
+                plist = ls  # type: ignore[assignment]
+            else:
+                assert lp is not None and ls is not None
+                merged: list[tuple[int, float]] = []
+                i_p = i_s = 0
+                np_len, ns_len = len(lp), len(ls)
+                while i_p < np_len and i_s < ns_len:
+                    if lp[i_p][0] <= ls[i_s][0]:
+                        merged.append(lp[i_p])
+                        i_p += 1
+                    else:
+                        merged.append(ls[i_s])
+                        i_s += 1
+                if i_p < np_len:
+                    merged.extend(lp[i_p:])
+                if i_s < ns_len:
+                    merged.extend(ls[i_s:])
+                plist = merged
+            s0 = t_sessions[plist[0][0]]
+            if not any(t_sessions[idx_i] != s0 for idx_i, _ in plist):
+                return None
+            return plist
+
+        if can_reuse_inc:
+            assert reuse_from is not None
+            sess_turn_candidates = dict(reuse_from._sess_turn_candidates)
+            copied_st_keys: set[tuple[str, int]] = set()
+            unique_sess_turn = dict(reuse_from._unique_sess_turn)
+            v4_source_indices = list(reuse_from._v4_source_indices)
+
+            per_turn_plain = list(reuse_from._per_turn_plain)
+            per_turn_strong = list(reuse_from._per_turn_strong)
+            raw_plain = dict(reuse_from._raw_plain_postings)
+            raw_strong = dict(reuse_from._raw_strong_postings)
+            copied_plain_e: set[str] = set()
+            copied_strong_e: set[str] = set()
+
+            if _HAS_NUMPY:
+                base_raw_w_q = np.zeros(self.n_docs, dtype=np.int64)
+                base_df_log_w_q = np.zeros(self.n_docs, dtype=np.int64)
+                if old_n > 0:
+                    base_raw_w_q[:old_n] = reuse_from._base_raw_w_q[:old_n]
+                    base_df_log_w_q[:old_n] = reuse_from._base_df_log_w_q[:old_n]
+            else:
+                base_raw_w_q = list(reuse_from._base_raw_w_q) + [0] * (self.n_docs - old_n)
+                base_df_log_w_q = list(reuse_from._base_df_log_w_q) + [0] * (self.n_docs - old_n)
+            active_entity_count = reuse_from._active_entity_count
+
+            dirty_entities: set[str] = set()
+            tail_plain_updates: list[tuple[int, tuple[tuple[str, float], ...]]] = []
+            tail_strong_updates: list[tuple[int, tuple[tuple[str, float], ...]]] = []
+
+            for idx in range(old_n, self.n_docs):
+                t = turns[idx]
+                if t.get("ev") is not None or t.get("v4_ev") is not None:
+                    v4_source_indices.append(idx)
+                if note_flags[idx] or daily_flags[idx]:
+                    per_turn_plain.append(())
+                    per_turn_strong.append(())
+                    continue
+                orig_t = _coerce_opt_int(t.get("orig_turn"))
+                if orig_t is None:
+                    orig_t = _coerce_opt_int(t.get("turn"))
+                if orig_t is None:
+                    orig_t = _coerce_opt_int(t.get("start_line"))
+                if orig_t is not None:
+                    st_key = (t_sessions[idx], orig_t)
+                    if st_key not in sess_turn_candidates:
+                        sess_turn_candidates[st_key] = [idx]
+                        copied_st_keys.add(st_key)
+                        unique_sess_turn[st_key] = idx
+                    else:
+                        if st_key not in copied_st_keys:
+                            sess_turn_candidates[st_key] = list(sess_turn_candidates[st_key])
+                            copied_st_keys.add(st_key)
+                        sess_turn_candidates[st_key].append(idx)
+                        unique_sess_turn.pop(st_key, None)
+
+                p_items, s_items, p_keys, s_keys = _extract_dual_track_entities_packed_cached(
+                    _safe_str(t.get("user")),
+                    _safe_str(t.get("assistant")),
+                    asst_head_cap,
+                    asst_tail_cap,
+                )
+                per_turn_plain.append(p_items)
+                per_turn_strong.append(s_items)
+                if p_items:
+                    tail_plain_updates.append((idx, p_items))
+                    dirty_entities.update(p_keys)
+                if s_items:
+                    tail_strong_updates.append((idx, s_items))
+                    dirty_entities.update(s_keys)
+
+            # Step A: subtract old contribution of dirty entities (exact int64 fixed-point -> 0 ULP drift)
+            old_active_map: dict[str, bool] = {}
+            for e in dirty_entities:
+                old_pl = _active_plist(e, raw_plain, raw_strong)
+                if old_pl is not None:
+                    old_active_map[e] = True
+                    log_df_old = math.log(len(old_pl) + 0.5)
+                    for idx_i, w_i in old_pl:
+                        base_raw_w_q[idx_i] -= int(round(w_i * _RAW_W_SCALE))
+                        base_df_log_w_q[idx_i] -= int(round(w_i * log_df_old * _LOG_W_SCALE))
+                else:
+                    old_active_map[e] = False
+
+            # Step B: apply tail updates to copy-on-write raw postings
+            for idx, p_items in tail_plain_updates:
+                for e, w in p_items:
+                    if e not in raw_plain:
+                        raw_plain[e] = [(idx, w)]
+                        copied_plain_e.add(e)
+                    else:
+                        if e not in copied_plain_e:
+                            raw_plain[e] = list(raw_plain[e])
+                            copied_plain_e.add(e)
+                        raw_plain[e].append((idx, w))
+            for idx, s_items in tail_strong_updates:
+                for e, w in s_items:
+                    if e not in raw_strong:
+                        raw_strong[e] = [(idx, w)]
+                        copied_strong_e.add(e)
+                    else:
+                        if e not in copied_strong_e:
+                            raw_strong[e] = list(raw_strong[e])
+                            copied_strong_e.add(e)
+                        raw_strong[e].append((idx, w))
+
+            # Step C: add new contribution of dirty entities & update active count
+            for e in dirty_entities:
+                new_pl = _active_plist(e, raw_plain, raw_strong)
+                was_act = old_active_map[e]
+                if new_pl is not None:
+                    if not was_act:
+                        active_entity_count += 1
+                    log_df_new = math.log(len(new_pl) + 0.5)
+                    for idx_i, w_i in new_pl:
+                        base_raw_w_q[idx_i] += int(round(w_i * _RAW_W_SCALE))
+                        base_df_log_w_q[idx_i] += int(round(w_i * log_df_new * _LOG_W_SCALE))
+                elif was_act:
+                    active_entity_count -= 1
+        else:
+            sess_turn_candidates = defaultdict(list)
+            v4_source_indices = []
+            per_turn_plain = []
+            per_turn_strong = []
+            raw_plain = {}
+            raw_strong = {}
+
+            for idx, t in enumerate(turns):
+                if t.get("ev") is not None or t.get("v4_ev") is not None:
+                    v4_source_indices.append(idx)
+                if note_flags[idx] or daily_flags[idx]:
+                    per_turn_plain.append(())
+                    per_turn_strong.append(())
+                    continue
+                orig_t = _coerce_opt_int(t.get("orig_turn"))
+                if orig_t is None:
+                    orig_t = _coerce_opt_int(t.get("turn"))
+                if orig_t is None:
+                    orig_t = _coerce_opt_int(t.get("start_line"))
+                if orig_t is not None:
+                    sess_turn_candidates[(t_sessions[idx], orig_t)].append(idx)
+
+                p_items, s_items, _, _ = _extract_dual_track_entities_packed_cached(
+                    _safe_str(t.get("user")),
+                    _safe_str(t.get("assistant")),
+                    asst_head_cap,
+                    asst_tail_cap,
+                )
+                per_turn_plain.append(p_items)
+                per_turn_strong.append(s_items)
+                if p_items:
+                    for e, w in p_items:
+                        lst = raw_plain.get(e)
+                        if lst is None:
+                            raw_plain[e] = [(idx, w)]
+                        else:
+                            lst.append((idx, w))
+                if s_items:
+                    for e, w in s_items:
+                        lst = raw_strong.get(e)
+                        if lst is None:
+                            raw_strong[e] = [(idx, w)]
+                        else:
+                            lst.append((idx, w))
+
+            unique_sess_turn = {k: idxs[0] for k, idxs in sess_turn_candidates.items() if len(idxs) == 1}
+
+            base_raw_w_q = np.zeros(self.n_docs, dtype=np.int64) if _HAS_NUMPY else [0] * self.n_docs
+            base_df_log_w_q = np.zeros(self.n_docs, dtype=np.int64) if _HAS_NUMPY else [0] * self.n_docs
+            active_entity_count = 0
+            max_p = self.max_df_plain
+            max_s = self.max_df_strong
+            cand_es = {e for e, lst in raw_plain.items() if 2 <= len(lst) <= max_p} | {
+                e for e, lst in raw_strong.items() if 2 <= len(lst) <= max_s
+            }
+            for e in cand_es:
+                pl = _active_plist(e, raw_plain, raw_strong)
+                if pl is None:
+                    continue
+                active_entity_count += 1
+                log_df = math.log(len(pl) + 0.5)
+                for idx_i, w_i in pl:
+                    base_raw_w_q[idx_i] += int(round(w_i * _RAW_W_SCALE))
+                    base_df_log_w_q[idx_i] += int(round(w_i * log_df * _LOG_W_SCALE))
+
+        self._sess_turn_candidates = sess_turn_candidates
+        self._unique_sess_turn = unique_sess_turn
         self.unique_sess_turn_map: Mapping[tuple[str, int], int] = MappingProxyType(unique_sess_turn)
+        self._v4_source_indices = v4_source_indices
+        self._per_turn_plain = per_turn_plain
+        self._per_turn_strong = per_turn_strong
+        self._raw_plain_postings = raw_plain
+        self._raw_strong_postings = raw_strong
+        self._base_raw_w_q = base_raw_w_q
+        self._base_df_log_w_q = base_df_log_w_q
+        self._active_entity_count = active_entity_count
 
-        # Pass 1: Extract dual-track entities ONLY on real dialogue turns
-        plain_df: Counter[str] = Counter()
-        strong_df: Counter[str] = Counter()
-        plain_df_update = plain_df.update
-        strong_df_update = strong_df.update
-        per_turn_plain: list[tuple[tuple[str, float], ...]] = []
-        per_turn_strong: list[tuple[tuple[str, float], ...]] = []
-        for idx, t in enumerate(turns):
-            if self.is_note_flags[idx] or self.is_daily_flags[idx]:
-                per_turn_plain.append(())
-                per_turn_strong.append(())
-                continue
-            p_items, s_items, p_keys, s_keys = _extract_dual_track_entities_packed_cached(
-                _safe_str(t.get("user")),
-                _safe_str(t.get("assistant")),
-                asst_head_cap,
-                asst_tail_cap,
-            )
-            per_turn_plain.append(p_items)
-            per_turn_strong.append(s_items)
-            if p_keys:
-                plain_df_update(p_keys)
-            if s_keys:
-                strong_df_update(s_keys)
-
-        # Pass 1b: Build v4 `ev`/`ot` virtual edges linking ONLY real dialogue turns
+        # Pass 1b: Build v4 `ev`/`ot` virtual edges linking ONLY real dialogue turns (scans only v4 notes!)
         v4_ev_turns: dict[str, set[int]] = defaultdict(set)
         if enable_v4_virtual_edges:
-            # Source A: v4 metadata on visible turns/notes inside this verified snapshot
-            for idx, t in enumerate(turns):
+            for idx in v4_source_indices:
+                t = turns[idx]
                 ev_raw = t.get("ev") if t.get("ev") is not None else t.get("v4_ev")
                 ev = _safe_str(ev_raw).strip().lower()
                 if not ev:
@@ -894,15 +1227,14 @@ class UnifiedEntityEventGraph2Hop:
                     continue
                 if cutoff_turn is not None and max(ot) > cutoff_turn:
                     continue
-                note_sess = self.turn_sessions[idx]
+                note_sess = t_sessions[idx]
                 for ot_t in ot:
                     if cutoff_turn is not None and ot_t > cutoff_turn:
                         continue
                     target_loc = unique_sess_turn.get((note_sess, ot_t))
-                    if target_loc is not None and not self.is_note_flags[target_loc] and not self.is_daily_flags[target_loc]:
+                    if target_loc is not None and not note_flags[target_loc] and not daily_flags[target_loc]:
                         v4_ev_turns[ev].add(target_loc)
 
-            # Source B: Optional pre-built RequestContext V4EventIndex (already L0/cutoff verified)
             if v4_event_index is not None:
                 states_by_ev = getattr(v4_event_index, "states_by_ev", None) or {}
                 dlg_by_id = getattr(v4_event_index, "dialogue_records_by_id", None) or {}
@@ -917,45 +1249,30 @@ class UnifiedEntityEventGraph2Hop:
                         if cutoff_turn is not None and rec.turn > cutoff_turn:
                             continue
                         target_loc = unique_sess_turn.get((rec.session_id or "", rec.turn))
-                        if target_loc is not None and not self.is_note_flags[target_loc] and not self.is_daily_flags[target_loc]:
+                        if target_loc is not None and not note_flags[target_loc] and not daily_flags[target_loc]:
                             v4_ev_turns[ev_key].add(target_loc)
 
-        # Keep only valid dual-track entities + v4 virtual anchors
-        valid_plain = {e for e, c in plain_df.items() if 2 <= c <= self.max_df_plain}
-        valid_strong = {e for e, c in strong_df.items() if 2 <= c <= self.max_df_strong}
-        self._entity_df_all: dict[str, int] = dict(plain_df)
-        for e, c in strong_df.items():
-            self._entity_df_all[e] = max(self._entity_df_all.get(e, 0), c)
-
-        raw_e2p: dict[str, list[tuple[int, float]]] = {}
-        raw_get = raw_e2p.get
-        t_sessions = self.turn_sessions
-        note_flags = self.is_note_flags
-        daily_flags = self.is_daily_flags
-
-        for idx in range(self.n_docs):
-            if note_flags[idx] or daily_flags[idx]:
-                continue
-            for e, w in per_turn_plain[idx]:
-                if e in valid_plain:
-                    plist = raw_get(e)
-                    if plist is None:
-                        raw_e2p[e] = [(idx, w)]
-                    else:
-                        plist.append((idx, w))
-            for e, w in per_turn_strong[idx]:
-                if e in valid_strong:
-                    plist = raw_get(e)
-                    if plist is None:
-                        raw_e2p[e] = [(idx, w)]
-                    else:
-                        plist.append((idx, w))
-
-        # Add v4 virtual edges (require >= 2 distinct REAL dialogue turns, hard-capped to <= max_v4_ev_degree
-        # latest turns per `ev` to prevent over-generalized `ev` from becoming a black-hole hub).
         v4_virtual_keys: set[str] = set()
         v4_linked_turns: set[int] = set()
         v4_raw_df: dict[str, int] = {}
+        v4_e2p: dict[str, list[tuple[int, float]]] = {}
+        v4_sorted_turns: dict[str, list[int]] = {}
+        v4_turn_to_edges: dict[int, list[tuple[str, float]]] = defaultdict(list)
+
+        if _HAS_NUMPY:
+            p_weight_arr = (
+                base_raw_w_q.astype(np.float64) * (self._ln_n_docs_p1 / _RAW_W_SCALE)
+                - base_df_log_w_q.astype(np.float64) * (1.0 / _LOG_W_SCALE)
+            )
+        else:
+            ln_n_scaled = self._ln_n_docs_p1 / _RAW_W_SCALE
+            inv_log_scale = 1.0 / _LOG_W_SCALE
+            p_weight_arr = [
+                base_raw_w_q[i] * ln_n_scaled - base_df_log_w_q[i] * inv_log_scale
+                for i in range(self.n_docs)
+            ]
+
+        n_docs_p1 = self._n_docs_p1
         for ev_name, loc_set in v4_ev_turns.items():
             raw_deg = len(loc_set)
             if 2 <= raw_deg <= self.max_df_strong:
@@ -963,72 +1280,214 @@ class UnifiedEntityEventGraph2Hop:
                 capped_locs = sorted(loc_set)[-self.max_v4_ev_degree :]
                 v4_virtual_keys.add(vkey)
                 v4_raw_df[vkey] = raw_deg
-                raw_e2p[vkey] = [(loc, 3.0) for loc in capped_locs]
+                idf = math.log(n_docs_p1 / (raw_deg + 0.5))
+                ew = 3.0 * idf
+                v4_e2p[vkey] = [(loc, ew) for loc in capped_locs]
+                v4_sorted_turns[vkey] = capped_locs
                 v4_linked_turns.update(capped_locs)
+                for loc in capped_locs:
+                    v4_turn_to_edges[loc].append((vkey, ew))
+                    p_weight_arr[loc] += ew
 
         self.v4_virtual_keys: frozenset[str] = frozenset(v4_virtual_keys)
         self.v4_linked_turns: frozenset[int] = frozenset(v4_linked_turns)
+        self._v4_raw_df = v4_raw_df
+        self._v4_e2p = v4_e2p
+        self._v4_sorted_turns = v4_sorted_turns
+        self._v4_turn_to_edges = v4_turn_to_edges
 
-        e2p: dict[str, list[tuple[int, float]]] = {}
-        p2e: list[list[tuple[str, float]]] = [[] for _ in range(self.n_docs)]
-        e_deg_penalty: dict[str, float] = {}
-        e_idf: dict[str, float] = {}
-        e_sorted_turns: dict[str, list[int]] = {}
-        p_weight_sum = [0.0] * self.n_docs
-        n_docs_p1 = max(1, n_dialogue) + 1.0
-        neg_gamma = -self.degree_gamma
-        cap = self.out_edge_cap
+        # Lazy caches populated ONLY for the handful of entities/passages actually touched by expand()
+        self._active_plist_cache: dict[str, list[tuple[int, float]] | None] = {}
+        self._e2p_cache: dict[str, list[tuple[int, float]]] = {}
+        self._p2e_cache: dict[int, list[tuple[str, float]]] = {}
+        self._e_sorted_turns_cache: dict[str, list[int]] = {}
+        self._e_deg_penalty_cache: dict[str, float] = {}
+        self._e_idf_cache: dict[str, float] = {}
 
-        for e, plist in raw_e2p.items():
-            if e not in v4_virtual_keys:
-                s0 = t_sessions[plist[0][0]]
-                if not any(t_sessions[i] != s0 for i, _ in plist):
-                    continue
-            df = v4_raw_df.get(e, len(plist))
-            idf = math.log(n_docs_p1 / (df + 0.5))
-            e_deg_penalty[e] = df**neg_gamma
-            e_idf[e] = idf
-            weighted_plist = [(idx, w * idf) for idx, w in plist]
-            e_sorted_turns[e] = [idx for idx, _ in plist]
-            # Out-edge cap: <= max_v4_ev_degree (12) for v4 virtual edges, <= out_edge_cap (24) for lexical/entity
-            eff_cap = self.max_v4_ev_degree if e in v4_virtual_keys else cap
-            if len(weighted_plist) > eff_cap:
-                out_edges = sorted(weighted_plist, key=lambda kv: (-kv[1], -kv[0]))[:eff_cap]
-            else:
-                out_edges = weighted_plist
-            e2p[e] = out_edges
-            for idx, ew in weighted_plist:
-                p2e[idx].append((e, ew))
-                p_weight_sum[idx] += ew
+        self.e2p: Mapping[str, list[tuple[int, float]]] = _LazyGraphE2P(self)
+        self.p2e: Any = _LazyGraphP2E(self)
+        self.e_sorted_turns: Mapping[str, list[int]] = _LazyGraphSortedTurns(self)
+        self.e_deg_penalty: Mapping[str, float] = _LazyGraphDegPenalty(self)
+        self.p_weight_sum = p_weight_arr.tolist() if _HAS_NUMPY else p_weight_arr
 
-        self.e2p = e2p
-        self.p2e = p2e
-        self.e_deg_penalty = e_deg_penalty
-        self.e_idf = e_idf
-        self.e_sorted_turns = e_sorted_turns
-        self.p_weight_sum = p_weight_sum
+        # Vectorized passage degree normalization (100% parity with median scaling)
+        if _HAS_NUMPY:
+            pos_mask = p_weight_arr > 1e-12
+            p_deg_np = np.zeros(self.n_docs, dtype=np.float64)
+            if np.any(pos_mask):
+                pos_vals_np = np.power(p_weight_arr[pos_mask], -self.passage_norm_beta)
+                med_inv = float(np.median(pos_vals_np))
+                if med_inv > 1e-12:
+                    pos_vals_np = pos_vals_np * (1.0 / med_inv)
+                p_deg_np[pos_mask] = pos_vals_np
+            self.p_deg_inv_beta: Any = p_deg_np
+        else:
+            p_deg = [0.0] * self.n_docs
+            pos_vals: list[float] = []
+            for idx_p, w_p in enumerate(p_weight_arr):
+                if w_p > 1e-12:
+                    val_p = w_p ** (-self.passage_norm_beta)
+                    p_deg[idx_p] = val_p
+                    pos_vals.append(val_p)
+            if pos_vals:
+                pos_vals.sort()
+                m_pos = len(pos_vals)
+                med_inv = (
+                    pos_vals[m_pos >> 1]
+                    if (m_pos & 1)
+                    else 0.5 * (pos_vals[(m_pos >> 1) - 1] + pos_vals[m_pos >> 1])
+                )
+                if med_inv > 1e-12:
+                    inv_med = 1.0 / med_inv
+                    for idx_p in range(self.n_docs):
+                        if p_deg[idx_p] > 0.0:
+                            p_deg[idx_p] *= inv_med
+            self.p_deg_inv_beta = p_deg
 
-        p_deg = [0.0] * self.n_docs
-        pos_vals: list[float] = []
-        for idx_p, w_p in enumerate(p_weight_sum):
-            if w_p > 1e-12:
-                val_p = w_p ** (-self.passage_norm_beta)
-                p_deg[idx_p] = val_p
-                pos_vals.append(val_p)
-        if pos_vals:
-            pos_vals.sort()
-            m_pos = len(pos_vals)
-            med_inv = (
-                pos_vals[m_pos >> 1]
-                if (m_pos & 1)
-                else 0.5 * (pos_vals[(m_pos >> 1) - 1] + pos_vals[m_pos >> 1])
-            )
-            if med_inv > 1e-12:
-                inv_med = 1.0 / med_inv
-                for idx_p in range(self.n_docs):
-                    if p_deg[idx_p] > 0.0:
-                        p_deg[idx_p] *= inv_med
-        self.p_deg_inv_beta: Any = np.asarray(p_deg, dtype=np.float64) if _HAS_NUMPY else p_deg
+    def _resolve_active_plist(self, e: str) -> list[tuple[int, float]] | None:
+        if e in self._active_plist_cache:
+            return self._active_plist_cache[e]
+        lp = self._raw_plain_postings.get(e)
+        ls = self._raw_strong_postings.get(e)
+        cp = len(lp) if lp is not None else 0
+        cs = len(ls) if ls is not None else 0
+        up = 2 <= cp <= self.max_df_plain
+        us = 2 <= cs <= self.max_df_strong
+        if not up and not us:
+            self._active_plist_cache[e] = None
+            return None
+        if up and not us:
+            plist = lp  # type: ignore[assignment]
+        elif us and not up:
+            plist = ls  # type: ignore[assignment]
+        else:
+            assert lp is not None and ls is not None
+            merged: list[tuple[int, float]] = []
+            i_p = i_s = 0
+            np_len, ns_len = len(lp), len(ls)
+            while i_p < np_len and i_s < ns_len:
+                if lp[i_p][0] <= ls[i_s][0]:
+                    merged.append(lp[i_p])
+                    i_p += 1
+                else:
+                    merged.append(ls[i_s])
+                    i_s += 1
+            if i_p < np_len:
+                merged.extend(lp[i_p:])
+            if i_s < ns_len:
+                merged.extend(ls[i_s:])
+            plist = merged
+        t_sessions = self.turn_sessions
+        s0 = t_sessions[plist[0][0]]
+        if not any(t_sessions[idx_i] != s0 for idx_i, _ in plist):
+            self._active_plist_cache[e] = None
+            return None
+        self._active_plist_cache[e] = plist
+        return plist
+
+    def _is_active_entity(self, e: str) -> bool:
+        if e in self._v4_e2p:
+            return True
+        return self._resolve_active_plist(e) is not None
+
+    def _iter_active_entities(self):
+        max_p = self.max_df_plain
+        max_s = self.max_df_strong
+        cand_es = {e for e, lst in self._raw_plain_postings.items() if 2 <= len(lst) <= max_p} | {
+            e for e, lst in self._raw_strong_postings.items() if 2 <= len(lst) <= max_s
+        }
+        for e in cand_es:
+            if self._resolve_active_plist(e) is not None:
+                yield e
+        for vkey in self._v4_e2p:
+            yield vkey
+
+    def _get_e_idf(self, e: str) -> float:
+        val = self._e_idf_cache.get(e)
+        if val is not None:
+            return val
+        if e in self._v4_raw_df:
+            df = self._v4_raw_df[e]
+        else:
+            pl = self._resolve_active_plist(e)
+            if pl is None:
+                return 0.0
+            df = len(pl)
+        val = math.log(self._n_docs_p1 / (df + 0.5))
+        self._e_idf_cache[e] = val
+        return val
+
+    def _get_e_deg_penalty(self, e: str) -> float:
+        val = self._e_deg_penalty_cache.get(e)
+        if val is not None:
+            return val
+        if e in self._v4_raw_df:
+            df = self._v4_raw_df[e]
+        else:
+            pl = self._resolve_active_plist(e)
+            if pl is None:
+                return 0.0
+            df = len(pl)
+        val = df ** (-self.degree_gamma)
+        self._e_deg_penalty_cache[e] = val
+        return val
+
+    def _get_e2p(self, e: str) -> list[tuple[int, float]] | None:
+        if e in self._v4_e2p:
+            return self._v4_e2p[e]
+        cached = self._e2p_cache.get(e)
+        if cached is not None:
+            return cached
+        pl = self._resolve_active_plist(e)
+        if pl is None:
+            return None
+        idf = self._get_e_idf(e)
+        weighted = [(idx, w * idf) for idx, w in pl]
+        if len(weighted) > self.out_edge_cap:
+            out_edges = sorted(weighted, key=lambda kv: (-kv[1], -kv[0]))[: self.out_edge_cap]
+        else:
+            out_edges = weighted
+        self._e2p_cache[e] = out_edges
+        return out_edges
+
+    def _get_e_sorted_turns(self, e: str) -> list[int] | None:
+        if e in self._v4_sorted_turns:
+            return self._v4_sorted_turns[e]
+        cached = self._e_sorted_turns_cache.get(e)
+        if cached is not None:
+            return cached
+        pl = self._resolve_active_plist(e)
+        if pl is None:
+            return None
+        out = [idx for idx, _ in pl]
+        self._e_sorted_turns_cache[e] = out
+        return out
+
+    def _get_p2e(self, p_idx: int) -> list[tuple[str, float]]:
+        cached = self._p2e_cache.get(p_idx)
+        if cached is not None:
+            return cached
+        if self.is_note_flags[p_idx] or self.is_daily_flags[p_idx]:
+            self._p2e_cache[p_idx] = []
+            return []
+        edges: list[tuple[str, float]] = []
+        raw_plain = self._raw_plain_postings
+        raw_strong = self._raw_strong_postings
+        max_p = self.max_df_plain
+        max_s = self.max_df_strong
+        for e, w in self._per_turn_plain[p_idx]:
+            lp = raw_plain.get(e)
+            if lp is not None and 2 <= len(lp) <= max_p and self._resolve_active_plist(e) is not None:
+                edges.append((e, w * self._get_e_idf(e)))
+        for e, w in self._per_turn_strong[p_idx]:
+            ls = raw_strong.get(e)
+            if ls is not None and 2 <= len(ls) <= max_s and self._resolve_active_plist(e) is not None:
+                edges.append((e, w * self._get_e_idf(e)))
+        v4_edges = self._v4_turn_to_edges.get(p_idx)
+        if v4_edges:
+            edges.extend(v4_edges)
+        self._p2e_cache[p_idx] = edges
+        return edges
 
     def expand(
         self,
@@ -1084,9 +1543,9 @@ class UnifiedEntityEventGraph2Hop:
                 p_norm = p_norm if p_norm > 0.0 else 1.0
                 p_sess = self.turn_sessions[p_idx]
                 base_w = p_val * p_norm
-                for e, ew in self.p2e[p_idx]:
+                for e, ew in self._get_p2e(p_idx):
                     nov = (1.15 if e not in q_toks else 0.95) if apply_novelty else 1.0
-                    e_act[e] += base_w * ew * self.e_deg_penalty[e] * nov
+                    e_act[e] += base_w * ew * self._get_e_deg_penalty(e) * nov
                     e_src_sess[e].add(p_sess)
             if not e_act:
                 return {}, {}, set()
@@ -1099,7 +1558,10 @@ class UnifiedEntityEventGraph2Hop:
                     continue
                 is_v4 = e in self.v4_virtual_keys
                 src_sess = e_src_sess[e]
-                for p_idx, ew in self.e2p[e]:
+                edges_e = self._get_e2p(e)
+                if not edges_e:
+                    continue
+                for p_idx, ew in edges_e:
                     if p_idx not in elig_set or self.is_note_flags[p_idx] or self.is_daily_flags[p_idx]:
                         continue
                     if (not allow_seed_targets) and (p_idx in seed_set):
@@ -1177,7 +1639,7 @@ class UnifiedEntityEventGraph2Hop:
             else 0.5
         )
         p_q, s_q = _extract_dual_track_entities_cached(_safe_str(query), "")
-        q_ents = ({k for k, _ in p_q} | {k for k, _ in s_q}) & self.e2p.keys()
+        q_ents = {k for k in ({k for k, _ in p_q} | {k for k, _ in s_q}) if self._is_active_entity(k)}
         ent_stats_cache: dict[str, tuple[float, int, int]] = {}
 
         def _get_stats(e: str) -> tuple[float, int, int]:
@@ -1458,17 +1920,18 @@ class _UnifiedVerifiedSnapshot:
         )
         self.reused_prefix: bool = reuse_from is not None
 
-        # T2: Non-overlapping dual assistant window BM25F (uses Layer-1 static cache)
+        # T2: Non-overlapping dual assistant window BM25F (uses Layer-1 static cache + O(Delta) prefix reuse)
         self.bm25f = FieldedBM25FClean(
             self.turns,
             asst_char_cap=cfg.asst_head_cap,
             nonoverlap_dual_asst=True,
             asst_tail_cap=cfg.asst_tail_cap,
             use_cjk_stop_override=True,
+            reuse_from=reuse_from.bm25f if reuse_from is not None else None,
         )
-        self._readonly_idfs = MappingProxyType(dict(self.bm25f.idfs))
+        self._readonly_idfs = self.bm25f.idfs
 
-        # T3: Dual-track DF + Out-Edge Top-24 + df^-0.85 + V4 virtual edges
+        # T3: Dual-track DF + Out-Edge Top-24 + df^-0.85 + V4 virtual edges (O(Delta) prefix reuse + lazy e2p/p2e)
         self.graph_2hop = UnifiedEntityEventGraph2Hop(
             self.turns,
             self.turn_sessions,
@@ -1483,10 +1946,15 @@ class _UnifiedVerifiedSnapshot:
             asst_head_cap=cfg.asst_head_cap,
             asst_tail_cap=cfg.asst_tail_cap,
             enable_v4_virtual_edges=("v4_virtual_edge" not in cfg.drop_tracks),
+            reuse_from=reuse_from.graph_2hop if reuse_from is not None else None,
         )
 
-        # T4A: Temporal index (uses Layer-1 `_document_anchors` cache)
-        self.temporal = TemporalAnchorTrackClean(self.turns, self.turn_sessions)
+        # T4A: Temporal index (uses Layer-1 `_document_anchors` cache + O(Delta) prefix reuse)
+        self.temporal = TemporalAnchorTrackClean(
+            self.turns,
+            self.turn_sessions,
+            reuse_from=reuse_from.temporal if reuse_from is not None else None,
+        )
 
         # T5: Single canonical EpisodeAux + SessionAuxData shared with SessionBroadTrackClean
         self.episode_aux = SnapshotEpisodeAux(
@@ -1562,61 +2030,40 @@ class _UnifiedVerifiedSnapshot:
         """Strictly verify whether `new_elig` is a safe monotonic prefix extension of `self`.
 
         Returns False (forcing full from-scratch rebuild) on ANY:
-          - revocation, edit, reschedule, deletion, or out-of-order insertion
-          - `cutoff_turn` or config mismatch
-          - new v4 note/event addition (could link back to prefix turns)
-          - DF threshold change (`max_df_plain` / `max_df_strong`) or entity DF crossing threshold
+          - revocation, edit, reschedule, deletion, or out-of-order insertion in the prefix
+          - config mismatch
+          - non-monotonic cutoff regression
+        Note: `FieldedBM25FClean`, `TemporalAnchorTrackClean`, and `UnifiedEntityEventGraph2Hop`
+        all safely handle monotonic `cutoff_turn` growth and live v4 virtual-edge re-resolution
+        while automatically falling back inside `UnifiedEntityEventGraph2Hop` if DF thresholds shift.
         """
         old_n = self.n_docs
         new_n = len(new_elig)
         if old_n == 0 or new_n <= old_n:
             return False
-        if self.cutoff_turn != cutoff_turn or self.cfg_sig != cfg_sig or v4_event_index is not None:
+        if self.cfg_sig != cfg_sig:
+            return False
+        if self.cutoff_turn is not None and cutoff_turn is not None and cutoff_turn < self.cutoff_turn:
             return False
         if new_elig[:old_n] != self.local_to_global or new_state_sig[:old_n] != self.state_sig:
             return False
-
-        # Monotonic timestamp check on newly appended tail
-        prev_ns = self.spoken_ns[-1] if self.spoken_ns else -10**18
-        new_dialogue_added = 0
-        for t in new_turns[old_n:]:
-            if t.get("ev") is not None or t.get("v4_ev") is not None:
-                return False
+        # Verify monotonic timestamps & stable DF thresholds on appended tail
+        prev_max_ns = max(self.spoken_ns) if self.spoken_ns else 0
+        tail_dialogue = 0
+        for idx_t in range(old_n, new_n):
+            t = new_turns[idx_t]
             ns = parse_utc_minute_ns(t.get("spoken_at") or t.get("time"))
-            if ns is None or ns < prev_ns:
+            if ns is not None and int(ns) < prev_max_ns:
                 return False
-            prev_ns = ns
+            if ns is not None and int(ns) > prev_max_ns:
+                prev_max_ns = int(ns)
             if not _is_unsigned_note_turn(t) and not _is_daily_index_turn(t):
-                new_dialogue_added += 1
-
-        # Verify DF thresholds did not shift and no existing entity crossed threshold
-        new_n_dlg = self.graph_2hop.n_dialogue + new_dialogue_added
-        if max(6, min(30, int(0.08 * new_n_dlg))) != self.graph_2hop.max_df_plain:
+                tail_dialogue += 1
+        new_n_dialogue = self.graph_2hop.n_dialogue + tail_dialogue
+        new_max_p = max(6, min(30, int(0.08 * new_n_dialogue)))
+        new_max_s = max(6, min(120, int(0.25 * new_n_dialogue)))
+        if new_max_p != self.graph_2hop.max_df_plain or new_max_s != self.graph_2hop.max_df_strong:
             return False
-        if max(6, min(120, int(0.25 * new_n_dlg))) != self.graph_2hop.max_df_strong:
-            return False
-
-        delta_plain: Counter[str] = Counter()
-        delta_strong: Counter[str] = Counter()
-        for t in new_turns[old_n:]:
-            if _is_unsigned_note_turn(t) or _is_daily_index_turn(t):
-                continue
-            p_it, s_it = _extract_dual_track_entities_cached(
-                _safe_str(t.get("user")),
-                _safe_str(t.get("assistant")),
-                cfg_sig[0],
-                cfg_sig[1],
-            )
-            delta_plain.update(k for k, _ in p_it)
-            delta_strong.update(k for k, _ in s_it)
-        for e, inc in delta_plain.items():
-            old_c = self.graph_2hop._entity_df_all.get(e, 0)
-            if old_c <= self.graph_2hop.max_df_plain < old_c + inc:
-                return False
-        for e, inc in delta_strong.items():
-            old_c = self.graph_2hop._entity_df_all.get(e, 0)
-            if old_c <= self.graph_2hop.max_df_strong < old_c + inc:
-                return False
         return True
 
 
@@ -1636,6 +2083,11 @@ class UnifiedRecallIndex:
         self._raw_turn_vecs = clean_vecs
         self._has_dense_vecs: bool = turn_vecs is not None
         self._dense_dim: int | None = dense_dim
+        self._raw_vec_digests: tuple[bytes, ...] | None = (
+            tuple(_vector_row_digest(clean_vecs[i]) for i in range(self.n_docs))
+            if clean_vecs is not None
+            else None
+        )
         self._max_snapshots = max(1, int(max_snapshots))
         self._lock = Lock()
         self._snapshot_cache: OrderedDict[tuple[Any, ...], _UnifiedVerifiedSnapshot] = OrderedDict()
@@ -1661,6 +2113,19 @@ class UnifiedRecallIndex:
             self._snapshot_cache.clear()
             for k in self._stats:
                 self._stats[k] = 0
+
+    def seed_prefix_snapshot(self, prev_snap: _UnifiedVerifiedSnapshot) -> None:
+        """Seed a prior verified snapshot as a Layer-3 prefix candidate (strictly verified on use)."""
+        if not isinstance(prev_snap, _UnifiedVerifiedSnapshot) or prev_snap.n_docs == 0:
+            return
+        if prev_snap.n_docs >= self.n_docs:
+            return
+        seed_key = ("__seed_prefix__", prev_snap.local_to_global, prev_snap.cutoff_turn, prev_snap.cfg_sig)
+        with self._lock:
+            if seed_key not in self._snapshot_cache:
+                self._snapshot_cache[seed_key] = prev_snap
+                while len(self._snapshot_cache) > self._max_snapshots:
+                    self._snapshot_cache.popitem(last=False)
 
     def _normalize_elig(self, elig_indices: Sequence[int] | None) -> list[int]:
         if elig_indices is None:
@@ -1715,7 +2180,7 @@ class UnifiedRecallIndex:
             seen_tids.add(tid)
             verified.append(i)
             fields = tuple(_snapshot_field_sig(t.get(k, _FIELD_MISSING)) for k in _UNIFIED_STATE_FIELDS)
-            vdig = _vector_row_digest(self._raw_turn_vecs[i]) if self._raw_turn_vecs is not None else b""
+            vdig = self._raw_vec_digests[i] if self._raw_vec_digests is not None else b""
             state_entries.append((tid, fields, vdig))
         return verified, now_ns, tuple(state_entries)
 

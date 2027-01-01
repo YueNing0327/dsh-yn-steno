@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from hashlib import blake2b
 import json
 import os
@@ -78,9 +79,31 @@ def floor_datetime_to_minute(dt: datetime) -> datetime:
     return dt.replace(second=0, microsecond=0)
 
 
+@lru_cache(maxsize=32768)
+def _parse_iso_timestamp_str_cached(s: str, strict: bool) -> datetime | None:
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        if strict:
+            return None
+        # Legacy timestamps may include a non-ISO suffix after YYYY-MM-DD.
+        if len(s) >= 10:
+            try:
+                dt = datetime.fromisoformat(s[:10])
+                return dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+    return None
+
+
 def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        return _parse_iso_timestamp_str_cached(value.strip(), strict)
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     if isinstance(value, date):
@@ -92,23 +115,6 @@ def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
             return datetime.fromtimestamp(sec, tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        try:
-            dt = datetime.fromisoformat(s)
-            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            if strict:
-                return None
-            # Legacy timestamps may include a non-ISO suffix after YYYY-MM-DD.
-            if len(s) >= 10:
-                try:
-                    dt = datetime.fromisoformat(s[:10])
-                    return dt.replace(tzinfo=timezone.utc)
-                except ValueError:
-                    return None
     return None
 
 

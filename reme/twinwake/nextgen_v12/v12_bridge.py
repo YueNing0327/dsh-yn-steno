@@ -63,6 +63,8 @@ class _InFlightV12Build:
 
 _V12_SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], _CachedV12Snapshot] = OrderedDict()
 _V12_SNAPSHOT_INFLIGHT: dict[tuple[Any, ...], _InFlightV12Build] = {}
+_UNIFIED_SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], _CachedV12Snapshot] = OrderedDict()
+_UNIFIED_SNAPSHOT_INFLIGHT: dict[tuple[Any, ...], _InFlightV12Build] = {}
 _V12_SNAPSHOT_CACHE_EPOCH: int = 0
 _V12_SNAPSHOT_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "evictions": 0, "coalesced": 0}
 _VEC_DIGEST_CACHE_MAXSIZE = 32768
@@ -83,11 +85,12 @@ def get_v12_adapter() -> ReMeTwinWakeV12Adapter:
 
 
 def clear_v12_snapshot_cache() -> None:
-    """Clear the process-wide V12 index snapshot LRU cache."""
+    """Clear the process-wide V12 & Unified5 index snapshot LRU caches."""
     global _V12_SNAPSHOT_CACHE_EPOCH
     with _SNAPSHOT_CACHE_LOCK:
         _V12_SNAPSHOT_CACHE_EPOCH += 1
         _V12_SNAPSHOT_CACHE.clear()
+        _UNIFIED_SNAPSHOT_CACHE.clear()
         _V12_SNAPSHOT_CACHE_STATS["hits"] = 0
         _V12_SNAPSHOT_CACHE_STATS["misses"] = 0
         _V12_SNAPSHOT_CACHE_STATS["evictions"] = 0
@@ -733,6 +736,113 @@ def _build_unified_v12_snapshot(
         has_clamped_time=has_clamped_time,
     )
     return snapshot, eff_q_vec, now_str
+
+
+def _get_or_build_unified_v12_snapshot(
+    evidence: Mapping[str, Any],
+    *,
+    now: datetime,
+    q_vec: Any,
+    cutoff_turn: int | None = None,
+) -> tuple[_CachedV12Snapshot, list[float] | None, str, bool]:
+    """Process-wide singleflight LRU cache for `UnifiedRecallIndex` with safe Layer-3 prefix seeding.
+
+    - Exact corpus/cutoff hit -> O(1) return (0 ms rebuild).
+    - Monotonic prefix append (e.g. live chat growing turn-by-turn) -> seeds the previous verified
+      `_UnifiedVerifiedSnapshot` into the new `UnifiedRecallIndex`, where `can_prefix_reuse_for()`
+      cryptographically validates every prefix turn/vector/timestamp before O(Delta) incremental reuse.
+    - Any edit, revocation, reschedule, or mismatch falls back cleanly to a full rebuild.
+    """
+    now_utc = _to_utc(now)
+    now_str = _format_utc_iso(now_utc)
+    clean_q_vec = _coerce_finite_vec(q_vec)
+    q_dim = len(clean_q_vec) if clean_q_vec is not None else None
+    cache_key = ("unified5",) + _compute_evidence_snapshot_key(
+        evidence, now_utc=now_utc, q_dim=q_dim, cutoff_turn=cutoff_turn
+    )
+
+    while True:
+        inflight: _InFlightV12Build | None = None
+        is_builder = False
+        build_epoch = 0
+        prefix_seed_snap = None
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _UNIFIED_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None and _snapshot_time_ok(cached, now_utc, now_str):
+                _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                _V12_SNAPSHOT_CACHE_STATS["hits"] += 1
+                eff_q_vec = clean_q_vec if cached.has_dense_vecs else None
+                return cached, eff_q_vec, now_str, True
+
+            existing_inflight = _UNIFIED_SNAPSHOT_INFLIGHT.get(cache_key)
+            if existing_inflight is not None:
+                inflight = existing_inflight
+            else:
+                build_epoch = _V12_SNAPSHOT_CACHE_EPOCH
+                inflight = _InFlightV12Build(event=threading.Event())
+                _UNIFIED_SNAPSHOT_INFLIGHT[cache_key] = inflight
+                is_builder = True
+                # Look for the largest strictly shorter cached unified snapshot as a Layer-3 prefix seed
+                ev_len = len(evidence)
+                best_n = 0
+                for prev_cached in reversed(_UNIFIED_SNAPSHOT_CACHE.values()):
+                    prev_n = len(prev_cached.tid_to_cid)
+                    if best_n < prev_n < ev_len:
+                        prev_idx = prev_cached.mp_index
+                        prev_lock = getattr(prev_idx, "_lock", None)
+                        prev_sc = getattr(prev_idx, "_snapshot_cache", None)
+                        if prev_lock is not None and prev_sc:
+                            with prev_lock:
+                                for vsnap in reversed(prev_sc.values()):
+                                    if getattr(vsnap, "n_docs", 0) == prev_n:
+                                        prefix_seed_snap = vsnap
+                                        best_n = prev_n
+                                        break
+
+        if not is_builder and inflight is not None:
+            inflight.event.wait()
+            snap = inflight.snapshot
+            if snap is not None and _snapshot_time_ok(snap, now_utc, now_str):
+                with _SNAPSHOT_CACHE_LOCK:
+                    if _UNIFIED_SNAPSHOT_CACHE.get(cache_key) is snap:
+                        _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                    _V12_SNAPSHOT_CACHE_STATS["hits"] += 1
+                    _V12_SNAPSHOT_CACHE_STATS["coalesced"] += 1
+                eff_q_vec = clean_q_vec if snap.has_dense_vecs else None
+                return snap, eff_q_vec, now_str, True
+            continue
+
+        try:
+            snapshot, eff_q_vec, built_now_str = _build_unified_v12_snapshot(
+                evidence,
+                now=now,
+                q_vec=q_vec,
+                cutoff_turn=cutoff_turn,
+            )
+            if prefix_seed_snap is not None and hasattr(snapshot.mp_index, "seed_prefix_snapshot"):
+                snapshot.mp_index.seed_prefix_snapshot(prefix_seed_snap)
+        except BaseException as exc:
+            if inflight is not None:
+                inflight.error = exc
+            raise
+        else:
+            with _SNAPSHOT_CACHE_LOCK:
+                _V12_SNAPSHOT_CACHE_STATS["misses"] += 1
+                if _V12_SNAPSHOT_CACHE_EPOCH == build_epoch:
+                    _UNIFIED_SNAPSHOT_CACHE[cache_key] = snapshot
+                    _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                    while len(_UNIFIED_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
+                        _UNIFIED_SNAPSHOT_CACHE.popitem(last=False)
+                        _V12_SNAPSHOT_CACHE_STATS["evictions"] += 1
+            if inflight is not None:
+                inflight.snapshot = snapshot
+            return snapshot, eff_q_vec, built_now_str, False
+        finally:
+            if inflight is not None:
+                with _SNAPSHOT_CACHE_LOCK:
+                    if _UNIFIED_SNAPSHOT_INFLIGHT.get(cache_key) is inflight:
+                        _UNIFIED_SNAPSHOT_INFLIGHT.pop(cache_key, None)
+                inflight.event.set()
 
 
 def _make_trace(
