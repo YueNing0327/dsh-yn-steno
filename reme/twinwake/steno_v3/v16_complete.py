@@ -455,6 +455,23 @@ class StenoCompleteV16Engine:
                     if not view.live_auth_checker(key, rec.path, rec.source_version):
                         raise PermissionError(f"withdrawn candidate: {key}")
 
+        def _d2_scores(q):
+            d2 = get_default_d2_h2_scorer()
+            snap, mp = q["pool"]
+            k120 = min(120, len(mp.candidates))
+            old120 = replace(mp, candidates=mp.candidates[:k120], turn_ids=mp.turn_ids[:k120])
+            return d2.score_evidence_map(
+                evidence_map=q["evidence_map"],
+                query=q["query"],
+                q_vec=q["q_vec"],
+                now=q["now"],
+                old_pool=(snap, old120),
+                new_pool=(snap, mp),
+                top_k=int(q.get("top_k", 18)),
+                correction_protect=True,
+                preserve_last_id=q.get("preserve_last_id"),
+            )
+
         eff_mode = mode
         if eff_mode == "auto":
             if not self.has_reranker:
@@ -466,23 +483,9 @@ class StenoCompleteV16Engine:
                 eff_mode = detect_scene(q0["evidence_map"], ids0)
 
         if eff_mode in ("v17_single_view", "v17_pack") and self._v17 is not None:
-            d2 = get_default_d2_h2_scorer()
             q0 = rows[0]
             snap, mp = q0["pool"]
-            k120 = min(120, len(mp.candidates))
-            old120 = replace(mp, candidates=mp.candidates[:k120], turn_ids=mp.turn_ids[:k120])
-            d2_sc = d2.score_evidence_map(
-                evidence_map=q0["evidence_map"],
-                query=q0["query"],
-                q_vec=q0["q_vec"],
-                now=q0["now"],
-                old_pool=(snap, old120),
-                new_pool=(snap, mp),
-                top_k=int(q0.get("top_k", 18)),
-                correction_protect=True,
-                preserve_last_id=q0.get("preserve_last_id"),
-            )
-
+            d2_sc = _d2_scores(q0)
             pool_ids = [snap.tid_to_cid[int(c.turn_id)] for c in mp.candidates]
             pool_ids.sort(key=lambda rid: -float(d2_sc.get(rid, -1e6)))
             # Full 120-candidate 0.6B reranking + sentence-level pruning (aligns 1:1 with D2 emit_cap=120)
@@ -502,9 +505,21 @@ class StenoCompleteV16Engine:
                 })
 
             now_iso = q0["now"].isoformat() if hasattr(q0["now"], "isoformat") else str(q0["now"])
-            ranked = self._v17.score_and_prune_candidates(
-                q0["query"], now_iso, cands, use_memory_view=False
-            )
+            try:
+                ranked = self._v17.score_and_prune_candidates(
+                    q0["query"], now_iso, cands, use_memory_view=False
+                )
+            except RuntimeError as exc:
+                if mode != "auto":
+                    raise
+                # Only the optional GPU pass may degrade; never retry an authorization failure.
+                receipt, stats = self.run_authorized_view(
+                    view, rows, mode="cpu_w2", refill_vectors=refill_vectors,
+                    due_request=due_request, enable_calendar=enable_calendar, top_n=top_n,
+                )
+                stats["fallback_reason"] = "v18_1_inference:" + type(exc).__name__
+                stats["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                return receipt, stats
 
             # Live L0 authorization re-check before packing/commit
             def _is_auth(rid: str) -> bool:
@@ -608,12 +623,16 @@ class StenoCompleteV16Engine:
 
                 pruned_view = replace(view, records=tuple(pruned_records), profile=eff_profile)
                 base_pipe = StenoV3Pipeline(pruned_view.profile, due_request=due_request)
+                # Keep the primary 0.6B score and every secondary query's D2 votes in one packing pass.
+                secondary = [_d2_scores(q) for q in rows[1:]]
+                if secondary:
+                    eff_r4_ids = tuple(dict.fromkeys((*eff_r4_ids, *(rid for sc in secondary for rid in sc))))
                 receipt = base_pipe.run_multi_query_view(
                     pruned_view,
-                    [q0["query"]],
+                    [q["query"] for q in rows],
                     original_query=view.query,
-                    query_embeddings=[q0["q_vec"]],
-                    external_rank_scores_list=[handoff],
+                    query_embeddings=[q["q_vec"] for q in rows],
+                    external_rank_scores_list=[handoff, *secondary],
                     r4_ids=eff_r4_ids,
                     refill_vectors=refill_vectors,
                 )
@@ -711,24 +730,7 @@ class StenoCompleteV16Engine:
             }
 
         # CPU fallback: Verified 3.5.4 W2_lam78 (Unified5 + D2H2 Pre-Cliff + Tail-MMR 0.78 + Due Full-Chain)
-        d2 = get_default_d2_h2_scorer()
-        scores_list = []
-        for q in rows:
-            snap, mp = q["pool"]
-            k120 = min(120, len(mp.candidates))
-            old120 = replace(mp, candidates=mp.candidates[:k120], turn_ids=mp.turn_ids[:k120])
-            sc = d2.score_evidence_map(
-                evidence_map=q["evidence_map"],
-                query=q["query"],
-                q_vec=q["q_vec"],
-                now=q["now"],
-                old_pool=(snap, old120),
-                new_pool=(snap, mp),
-                top_k=int(q.get("top_k", 18)),
-                correction_protect=True,
-                preserve_last_id=q.get("preserve_last_id"),
-            )
-            scores_list.append(sc)
+        scores_list = [_d2_scores(q) for q in rows]
         pipe = StenoV3Pipeline(view.profile, due_request=due_request)
         receipt = pipe.run_multi_query_view(
             view,

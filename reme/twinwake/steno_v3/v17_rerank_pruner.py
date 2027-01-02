@@ -223,7 +223,7 @@ class StenoV17RerankPruner:
         self.suffix_ids = self.tok.encode(suffix, add_special_tokens=False)
         self.body_lim = 1024 - len(self.prefix_ids) - len(self.suffix_ids)
 
-        ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
         self.version = str(ckpt.get("version") or "sent_pruner_v17.1")
         self.is_res = self.version.startswith("sent_pruner_v17_res")
         arch = dict(ckpt["arch"])

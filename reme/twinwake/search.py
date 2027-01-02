@@ -22,6 +22,7 @@ from .nextgen_v12.v12_bridge import (
 )
 from .steno_v3 import PipelineProfile, TOTAL_BUDGET
 from .steno_v3.due_runtime import DueRequest, DueSnapshotCache, daily_date, due_enabled
+from .steno_v3.production_354 import configure_read_defaults, run_complete
 from .steno_v3.l0_auth import build_authorized_view, build_direct_policy_live_checker
 from .steno_v3.reme_adapter import (
     describe_fusion_strategy,
@@ -718,6 +719,29 @@ async def _run_steno_v3_branch(
         else:
             raw_live_auth_checker = policy_checker
     r4_enabled = is_steno_v3_r4_enabled()
+    use_354 = configure_read_defaults()
+    complete_meta = {}
+
+    async def _complete(q_text, inputs):
+        nonlocal complete_meta
+        if not use_354:
+            return None
+        try:
+            result, complete_meta = await asyncio.to_thread(
+                run_complete, query=q_text, inputs=inputs, evidence_map=union_evidence,
+                now=now, profile=profile, cutoff_turn=cutoff_turn, allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids, scoped_filter_active=scoped_filter_active,
+                live_auth_checker=raw_live_auth_checker, request_id=request_id, due_request=due_request,
+            )
+            return result
+        except PermissionError:
+            # Do not pass a revoked or ambiguous source through a second scorer.
+            raise
+        except Exception as exc:
+            complete_meta = {"reason": "runtime:" + type(exc).__name__}
+            step.logger.warning("Steno 3.5.4 fallback request_id=%s error_type=%s", request_id, type(exc).__name__)
+            return None
+
 
     # Coalesce L0 entry checks across R4 pre-filtering (single or multi-query) and pipeline L0
     # so `live_auth_checker` is invoked at most ONCE per key at entry (ensuring atomic R4==L0
@@ -886,8 +910,9 @@ async def _run_steno_v3_branch(
                 r4_ev_i = {cid: ev_i[cid] for cid in eligible_i}
             else:
                 r4_ev_i = ev_i
-            r4_scores_i, r4_meta_i = await _score_r4_for_query(r4_ev_i, q_i, emb_i)
-            return ev_i, vec_i, fused_i, emb_i, r4_scores_i, r4_meta_i
+            # Keep the legacy path's retrieval/ranking overlap when 3.5.4 is disabled.
+            prior = None if use_354 else await _score_r4_for_query(r4_ev_i, q_i, emb_i)
+            return ev_i, vec_i, fused_i, emb_i, r4_ev_i, prior
 
         fetched = await asyncio.gather(
             *(_fetch_one(idx, q_i) for idx, q_i in enumerate(active_queries))
@@ -898,74 +923,80 @@ async def _run_steno_v3_branch(
 
         # Aggregate strictly in active_queries order so result is 100% deterministic
         # regardless of concurrent task completion order.
-        for ev_i, vec_i, fused_i, emb_i, r4_scores_i, r4_meta_i in fetched:
-            if r4_meta_i.get("r4_reranker_active"):
-                r4_reranker_active = True
-            if r4_meta_i.get("r4_model_version") and r4_meta_i["r4_model_version"] != "none":
-                r4_model_version = str(r4_meta_i["r4_model_version"])
-            r4_scored_count += int(r4_meta_i.get("r4_scored_count") or 0)
-
+        for _, _, fused_i, emb_i, r4_ev_i, _ in fetched:
             for c in fused_i:
-                if c.id in ev_i and (min_score <= 0 or c.score >= min_score):
+                if c.id in r4_ev_i:
                     prev = union_scored.get(c.id)
                     if prev is None or c.score > prev.score:
                         union_scored[c.id] = c
 
-            if min_score > 0:
-                eligible_i = {c.id for c in fused_i if c.id in ev_i and c.score >= min_score}
-                for cid in eligible_i:
-                    union_evidence.setdefault(cid, ev_i[cid])
-            else:
-                for cid, ev_obj in ev_i.items():
-                    union_evidence.setdefault(cid, ev_obj)
+            for cid, ev_obj in r4_ev_i.items():
+                union_evidence.setdefault(cid, ev_obj)
 
-            per_query_raw.append((ev_i, vec_i, fused_i, r4_scores_i))
             query_embs.append(emb_i)
 
-        vec_scores_list = [
-            _compute_full_corpus_vec_scores(
-                {cid: ev_i[cid] for cid in ev_i if cid in union_evidence},
-                emb_i,
-                vec_i,
+        inputs = [(q, row[3], row[4]) for q, row in zip(active_queries, fetched)]
+        receipt = await _complete(query, inputs)
+        if receipt is not None:
+            trace_embedding_active = True
+            trace_vector_hits = sum(len(row[1]) for row in fetched)
+        else:
+            rescored = (
+                await asyncio.gather(*(_score_r4_for_query(ev, q, emb) for q, emb, ev in inputs))
+                if use_354 else [row[5] for row in fetched]
             )
-            for (ev_i, vec_i, _, _), emb_i in zip(per_query_raw, query_embs)
-        ]
-        ext_scores_list: list[dict[str, float] | None] = []
-        for _, _, fused_i, r4_scores_i in per_query_raw:
-            filtered_r4 = {cid: float(sc) for cid, sc in r4_scores_i.items() if cid in union_evidence}
-            if filtered_r4:
-                ext_scores_list.append(filtered_r4)
-            else:
-                native_ext = {
-                    c.id: float(c.score)
-                    for c in fused_i
-                    if c.id in union_evidence and (min_score <= 0 or c.score >= min_score)
-                }
-                ext_scores_list.append(native_ext or None)
-        eff_query_embs = query_embs if any(e is not None for e in query_embs) else None
-        trace_embedding_active = bool(eff_query_embs)
-        trace_vector_hits = sum(len(v) for v in vec_scores_list if v)
+            for (ev_i, vec_i, fused_i, _, _, _), (r4_scores_i, r4_meta_i) in zip(fetched, rescored):
+                per_query_raw.append((ev_i, vec_i, fused_i, r4_scores_i))
+                if r4_meta_i.get("r4_reranker_active"):
+                    r4_reranker_active = True
+                if r4_meta_i.get("r4_model_version") and r4_meta_i["r4_model_version"] != "none":
+                    r4_model_version = str(r4_meta_i["r4_model_version"])
+                r4_scored_count += int(r4_meta_i.get("r4_scored_count") or 0)
 
-        receipt = await asyncio.to_thread(
-            run_reme_multi_with_steno_v3,
-            queries=active_queries,
-            evidence_map=union_evidence,
-            due_request=due_request,
-            original_query=query,
-            now=now,
-            cutoff_turn=cutoff_turn,
-            allowed_paths=allowed_paths,
-            revoked_ids=revoked_ids,
-            scoped_filter_active=scoped_filter_active,
-            live_auth_checker=live_auth_checker,
-            profile=profile,
-            query_embeddings=eff_query_embs,
-            precomputed_vec_scores_list=vec_scores_list,
-            external_rank_scores_list=ext_scores_list,
-            # Fused fallback scores are valid native input, not R4 provenance.
-            r4_ids=(key for _, _, _, r4 in per_query_raw for key in r4),
-            request_id=request_id,
-        )
+            vec_scores_list = [
+                _compute_full_corpus_vec_scores(
+                    {cid: ev_i[cid] for cid in ev_i if cid in union_evidence},
+                    emb_i,
+                    vec_i,
+                )
+                for (ev_i, vec_i, _, _), emb_i in zip(per_query_raw, query_embs)
+            ]
+            ext_scores_list: list[dict[str, float] | None] = []
+            for _, _, fused_i, r4_scores_i in per_query_raw:
+                filtered_r4 = {cid: float(sc) for cid, sc in r4_scores_i.items() if cid in union_evidence}
+                if filtered_r4:
+                    ext_scores_list.append(filtered_r4)
+                else:
+                    native_ext = {
+                        c.id: float(c.score)
+                        for c in fused_i
+                        if c.id in union_evidence and (min_score <= 0 or c.score >= min_score)
+                    }
+                    ext_scores_list.append(native_ext or None)
+            eff_query_embs = query_embs if any(e is not None for e in query_embs) else None
+            trace_embedding_active = bool(eff_query_embs)
+            trace_vector_hits = sum(len(v) for v in vec_scores_list if v)
+
+            receipt = await asyncio.to_thread(
+                run_reme_multi_with_steno_v3,
+                queries=active_queries,
+                evidence_map=union_evidence,
+                due_request=due_request,
+                original_query=query,
+                now=now,
+                cutoff_turn=cutoff_turn,
+                allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids,
+                scoped_filter_active=scoped_filter_active,
+                live_auth_checker=live_auth_checker,
+                profile=profile,
+                query_embeddings=eff_query_embs,
+                precomputed_vec_scores_list=vec_scores_list,
+                external_rank_scores_list=ext_scores_list,
+                # Fused fallback scores are valid native input, not R4 provenance.
+                r4_ids=(key for _, _, _, r4 in per_query_raw for key in r4),
+                request_id=request_id,
+            )
     else:
         single_q = active_queries[0] if len(active_queries) == 1 else query
         if single_q != query:
@@ -991,42 +1022,52 @@ async def _run_steno_v3_branch(
                 else dict(evidence)
             )
             q_vec = await _encode_query(single_q, 0) if union_evidence else None
-        r4_scores_s, r4_meta_s = await _score_r4_for_query(union_evidence, single_q, q_vec)
-        r4_reranker_active = bool(r4_meta_s.get("r4_reranker_active"))
-        if r4_meta_s.get("r4_model_version") and r4_meta_s["r4_model_version"] != "none":
-            r4_model_version = str(r4_meta_s["r4_model_version"])
-        r4_scored_count = int(r4_meta_s.get("r4_scored_count") or 0)
+        receipt = await _complete(single_q, [(single_q, q_vec, union_evidence)])
+        if receipt is not None:
+            trace_embedding_active = True
+            trace_vector_hits = len(vec_s)
+        else:
+            r4_scores_s, r4_meta_s = await _score_r4_for_query(union_evidence, single_q, q_vec)
+            r4_reranker_active = bool(r4_meta_s.get("r4_reranker_active"))
+            if r4_meta_s.get("r4_model_version") and r4_meta_s["r4_model_version"] != "none":
+                r4_model_version = str(r4_meta_s["r4_model_version"])
+            r4_scored_count = int(r4_meta_s.get("r4_scored_count") or 0)
 
-        vec_scores = _compute_full_corpus_vec_scores(union_evidence, q_vec, vec_s)
-        trace_embedding_active = q_vec is not None
-        trace_vector_hits = len(vec_scores) if vec_scores else 0
-        filtered_r4_s = {cid: float(sc) for cid, sc in r4_scores_s.items() if cid in union_evidence}
-        ext_scores = filtered_r4_s or (
-            {
-                c.id: float(c.score)
-                for c in fused_s
-                if c.id in union_evidence and (min_score <= 0 or c.score >= min_score)
-            }
-            or None
-        )
-        receipt = await asyncio.to_thread(
-            run_reme_with_steno_v3,
-            query=single_q,
-            evidence_map=union_evidence,
-            due_request=due_request,
-            now=now,
-            cutoff_turn=cutoff_turn,
-            allowed_paths=allowed_paths,
-            revoked_ids=revoked_ids,
-            scoped_filter_active=scoped_filter_active,
-            live_auth_checker=live_auth_checker,
-            profile=profile,
-            query_embedding=q_vec,
-            precomputed_vec_scores=vec_scores,
-            external_rank_scores=ext_scores,
-            r4_ids=filtered_r4_s.keys(),
-            request_id=request_id,
-        )
+            vec_scores = _compute_full_corpus_vec_scores(union_evidence, q_vec, vec_s)
+            trace_embedding_active = q_vec is not None
+            trace_vector_hits = len(vec_scores) if vec_scores else 0
+            filtered_r4_s = {cid: float(sc) for cid, sc in r4_scores_s.items() if cid in union_evidence}
+            ext_scores = filtered_r4_s or (
+                {
+                    c.id: float(c.score)
+                    for c in fused_s
+                    if c.id in union_evidence and (min_score <= 0 or c.score >= min_score)
+                }
+                or None
+            )
+            receipt = await asyncio.to_thread(
+                run_reme_with_steno_v3,
+                query=single_q,
+                evidence_map=union_evidence,
+                due_request=due_request,
+                now=now,
+                cutoff_turn=cutoff_turn,
+                allowed_paths=allowed_paths,
+                revoked_ids=revoked_ids,
+                scoped_filter_active=scoped_filter_active,
+                live_auth_checker=live_auth_checker,
+                profile=profile,
+                query_embedding=q_vec,
+                precomputed_vec_scores=vec_scores,
+                external_rank_scores=ext_scores,
+                r4_ids=filtered_r4_s.keys(),
+                request_id=request_id,
+            )
+
+    if complete_meta.get("complete_mode"):
+        r4_reranker_active = True
+        r4_model_version = "3.5.4:d2_h2:" + complete_meta["model"]
+        r4_scored_count = sum(complete_meta["pool_sizes"])
 
     commit_ok = bool(receipt.commit_ok and receipt.final_tokens <= budget_cap)
     reject_reason = receipt.commit_reject_reason
@@ -1054,6 +1095,12 @@ async def _run_steno_v3_branch(
                 if it.span.root_id in union_evidence and it.span.root_id not in primary_ids
             )
         )
+        if complete_meta.get("todo1_added"):
+            supplemental_ids = list(dict.fromkeys([
+                *supplemental_ids,
+                *(sp.root_id for sp in receipt.trace.delivered_spans
+                  if sp.item_id.startswith("todo1:") and sp.root_id in union_evidence and sp.root_id not in primary_ids),
+            ]))
         delivered_ids = primary_ids
         answer_text = receipt.text
     else:
@@ -1083,6 +1130,7 @@ async def _run_steno_v3_branch(
         "embedding_model": _emb_model_name,
         "vector_hits": trace_vector_hits,
         "indexed_vector_chunks": _indexed_vec_chunks,
+        **({"steno_354": complete_meta} if complete_meta else {}),
         "r4_reranker_active": r4_reranker_active,
         "r4_model_version": r4_model_version,
         "r4_scored_count": r4_scored_count,

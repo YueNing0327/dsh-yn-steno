@@ -468,6 +468,45 @@ class ExamProductParityTests(unittest.TestCase):
         self.assertEqual(product_resp.answer, exam_receipt.text)
         self.assertEqual(steno_trace["final_tokens"], exam_receipt.final_tokens)
 
+    def test_354_managed_worker_routing(self) -> None:
+        """Causal model absent: still select the unified five-track, D2, single-ledger CPU engine."""
+        from reme.twinwake.steno_v3.r5_d2.weights import is_r5_d2_available
+
+        if not is_r5_d2_available():
+            self.skipTest("Optional torch and D2 weights required")
+        chunks, primary, queries, vectors = _build_realistic_corpus()
+        env = {
+            "STENO_354_ENABLED": "1",
+            "STENO_354_BACKBONE_DIR": str(REPO_ROOT / "absent-model"),
+            "STENO_35_GA_ENABLED": "1",
+            "STENO_351_TAIL_MMR_LAMBDA": "0.64",
+        }
+        for questions in ([primary], queries):
+            store = _ParityFileStore(chunks, vectors)
+            step = _make_search_step(store, {
+                "query": primary, "queries": questions,
+                "live_auth_checker": lambda rid, path, ver: rid != "c_hotel_v1",
+            })
+            with patch.dict(os.environ, env):
+                response = asyncio.run(step.execute())
+                self.assertEqual(os.environ["STENO_351_TAIL_MMR_LAMBDA"], "0.64")
+                self.assertEqual(os.environ["STENO_354_UNIFIED_INDEX"], "1")
+            trace = response.metadata["runtime_trace"]
+            self.assertTrue(trace["commit_ok"])
+            self.assertEqual(trace["steno_354"]["complete_mode"], "cpu_w2")
+            self.assertEqual(trace["steno_354"]["fallback_reason"], "missing_v18_1_assets")
+            self.assertEqual(trace["steno_354"]["pool_sizes"], [17] * len(questions))
+            self.assertNotIn("c_hotel_v1", response.metadata["twinwake"]["selected_source_ids"])
+            self.assertNotIn("Maple Street", response.answer)
+            self.assertIn("Hotel Beta", response.answer)
+            self.assertEqual(count_tokens(response.answer), trace["final_tokens"])
+            self.assertLessEqual(trace["final_tokens"], TOTAL_BUDGET)
+
+    def test_354_opt_out(self) -> None:
+        for key in ("STENO_354_ENABLED", "STENO_35_GA_ENABLED", ENV_STENO_V3_R4, "STENO_354_UNIFIED_INDEX"):
+            with patch.dict(os.environ, {"STENO_354_ENABLED": "1", "STENO_35_GA_ENABLED": "1", key: "0"}):
+                self.assertFalse(tw_search.configure_read_defaults())
+
     def test_search_entry_switch_three_states(self) -> None:
         """Verify all 3 search entry switch states in reme/steps/index/search.py."""
         chunks, primary_query, _queries, q_embs = _build_realistic_corpus()
