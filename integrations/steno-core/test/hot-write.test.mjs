@@ -224,7 +224,7 @@ test('steno_hot_write blocks credentials without false positives and enforces ho
   for (const secret of [
     'Use sk-1234567890abcdef1234567890 for OpenAI',
     'Token is ghp_1234567890abcdef1234567890',
-    '-----BEGIN PRIVATE KEY----- abc',
+    ['-----BEGIN', 'PRIVATE', 'KEY-----', 'abc'].join(' '), // Synthetic PEM marker, no key material.
     'password: super-secret-value',
     '密钥：abc123456',
     'Vertex key AQ.Ab8xxxxxxxxxxxxxxxxxxxxxxxxxx',

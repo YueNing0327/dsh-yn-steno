@@ -50,7 +50,7 @@ export const Config = z.object({
     .volatile(),
   shutdownTimeoutMs: z.natural().min(100).max(60000).default(5000).volatile(),
   autoMemoryEnabled: z.boolean().default(true).volatile(),
-  autoMemoryInterval: z.natural().min(1).max(1000).default(5).volatile(),
+  autoMemoryInterval: z.natural().min(1).max(1000).default(4).volatile(),
   autoMemoryQueueDir: z
     .string()
     .default("")
@@ -116,7 +116,7 @@ const DEFAULT_CONFIG: Readonly<ReMeConfig> = Object.freeze({
   backgroundTimeoutMs: 3600000,
   shutdownTimeoutMs: 5000,
   autoMemoryEnabled: true,
-  autoMemoryInterval: 5,
+  autoMemoryInterval: 4,
   autoMemoryQueueDir: "",
   autoMemoryRetryMs: 1000,
   autoMemoryRetryMaxMs: 60000,
