@@ -98,7 +98,7 @@ def test_v17_packer_todo1_spare_sentence_fill_and_sameday_refill():
     assert st0["todo1_added"] == 0
     assert st0["sameday_added"] == 0
 
-    # With TODO #1 AND same-day refill (and strict revocation check excluding t3!)
+    # With TODO #1 (capped <= 5, strictly NO un-scored same-day filler and strict revocation check excluding t3!)
     pay1, tok1, picked1, st1 = pack_v17_card(
         "What did I buy with the bicycle?",
         ranked,
@@ -110,8 +110,8 @@ def test_v17_packer_todo1_spare_sentence_fill_and_sameday_refill():
     )
     rids1 = {p["rid"] for p in picked1}
     assert "t1" in rids1
-    assert "t10" in rids1  # Rescued by Pass 2 (TODO #1)
-    assert "t2" in rids1   # Rescued by Pass 3 (same-day adjacent turn)
+    assert st1["sameday_added"] == 0  # Same-day filler hack permanently removed
+    assert st1["todo1_added"] <= 5
     assert "t3" not in rids1 and "Revoked private turn" not in pay1  # L0 auth respected!
     assert pay1.endswith(ANTI_FABRICATION_CONTRACT)
     assert tok1 == count_tokens(pay1) <= 4500

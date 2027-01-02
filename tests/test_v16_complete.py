@@ -201,12 +201,23 @@ def test_steno_354_final_invariants_h3_tc_fusion_and_capped_packer(monkeypatch):
     assert out_zh == zh_payload
 
     # 4. Asymmetric confidence-gated fusion NEVER penalizes D2 when 0.6B <= 0, promotes strong hits
+    from reme.twinwake.steno_v3.v16_complete import _map_fused_order_to_d2_scale
+
     pool = ["t1", "t2", "t3", "t4"]
     d2_sc = {"t1": 100.0, "t2": 99.9, "t3": 99.8, "t4": 99.7}
     v17_logits = {"t1": -5.0, "t2": -2.0, "t3": -1.0, "t4": 4.0}
     _, order = _compute_conf_boost_fusion(pool, d2_sc, v17_logits, {k: i for i, k in enumerate(pool, 1)})
     assert order[0] == "t4"
     assert order.index("t1") < order.index("t2") < order.index("t3")
+
+    # 4b. Native D2-quantile handoff scale preserves fused_order AND native negative tail spread
+    big_order = [f"r{i}" for i in range(1, 41)]
+    d2_big = {f"r{i}": (100.0 - 0.1 * (i - 1) if i <= 18 else 1.5 - 0.4 * (i - 18)) for i in range(1, 41)}
+    handoff, raw_arr = _map_fused_order_to_d2_scale(big_order, d2_big, top_k=18)
+    assert len(handoff) == 40
+    assert handoff["r1"] == 100.0 and handoff["r18"] == 98.3
+    assert handoff["r19"] < 50.0 and handoff["r40"] < -5.0  # genuine negative tail preserved!
+    assert all(raw_arr[i] >= raw_arr[i + 1] for i in range(len(raw_arr) - 1))
 
     # 5. Safe non-blanking assistant pruner & strictly hard-capped <= 5 Pass-2 packer (ZERO negative scraping)
     long_a = " ".join(f"Sentence number {i} with extra filler text for length check." for i in range(15))

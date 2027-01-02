@@ -164,6 +164,45 @@ def _compute_conf_boost_fusion(
     return fused, fused_order
 
 
+def _map_fused_order_to_d2_scale(
+    fused_order: Sequence[str],
+    d2_sc: Mapping[str, float],
+    *,
+    top_k: int = 18,
+) -> tuple[dict[str, float], np.ndarray]:
+    """Map `fused_order` cleanly onto native D2 score distribution (preserving negative tail & spread).
+
+    Why: Raw RRF scores `1/(20+r)` squash all tail ranks into `[0.007, 0.025]` (strictly positive,
+    550x narrower than `floor_score = min - 10`), breaking downstream `_tail_smooth_relevance`,
+    `bilingual_temporal` additive boosts, `STENO_TC_ANTI_PAD`, and tail-vs-note budget balance.
+    """
+    d2_tail = sorted((float(v) for v in d2_sc.values() if float(v) < 50.0), reverse=True)
+    if not d2_tail:
+        d2_tail = [0.0 - 0.1 * i for i in range(max(1, len(fused_order)))]
+    tail_hi = d2_tail[0]
+    tail_lo = d2_tail[-1]
+
+    raw_vals: list[float] = []
+    for rk, rid in enumerate(fused_order):
+        if rk < top_k:
+            # Monotonic pre-cliff head value (strictly above tail_hi) for `raw_scores` metadata
+            raw_vals.append(tail_hi + 0.5 + 0.05 * (top_k - rk))
+        else:
+            t_idx = rk - top_k
+            if t_idx < len(d2_tail):
+                raw_vals.append(d2_tail[t_idx])
+            else:
+                raw_vals.append(tail_lo - 0.01 * (t_idx - len(d2_tail) + 1))
+
+    raw_arr = np.asarray(raw_vals, dtype=np.float64)
+    handoff: dict[str, float] = {
+        fused_order[rk]: 100.0 - 0.1 * rk for rk in range(min(top_k, len(fused_order)))
+    }
+    for idx in range(min(120, len(fused_order))):
+        handoff.setdefault(fused_order[idx], float(raw_arr[idx]))
+    return handoff, raw_arr
+
+
 class StenoCompleteV16Engine:
     """Unified Steno 3.5.4 + V17 Complete Engine.
 
@@ -390,13 +429,8 @@ class StenoCompleteV16Engine:
             if eff_mode != "v17_pack":
                 from .r5_d2.features import protect_latest_authorized_in_handoff
 
-                raw_arr = np.array([fused_sc[rid] for rid in fused_order], dtype=np.float64)
                 top_k_val = int(q0.get("top_k", 18))
-                handoff: dict[str, float] = {
-                    fused_order[rk]: 100.0 - 0.1 * rk for rk in range(min(top_k_val, len(fused_order)))
-                }
-                for idx in range(min(120, len(fused_order))):
-                    handoff.setdefault(fused_order[idx], float(raw_arr[idx]))
+                handoff, raw_arr = _map_fused_order_to_d2_scale(fused_order, d2_sc, top_k=top_k_val)
                 if q0.get("preserve_last_id") is not None and q0["preserve_last_id"] in fused_sc:
                     handoff = protect_latest_authorized_in_handoff(
                         handoff,
