@@ -1,0 +1,92 @@
+name: Publish Steno to npm
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: steno-npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'YueNing0327/dsh-yn-steno' &&
+      !github.event.release.draft && !github.event.release.prerelease &&
+      startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      PACKAGE: '@yuening0327/dsh-steno-plugin'
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Fetch the exact release asset and verify its identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version="${TAG#v}"
+          asset="yuening0327-dsh-steno-plugin-$version.tgz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --pattern SHA256SUMS.txt
+          python3 - "$asset" "$version" <<'PY'
+          import hashlib, json, os, pathlib, sys, tarfile
+          asset, version = sys.argv[1:]
+          expected = [line.split()[0] for line in pathlib.Path("SHA256SUMS.txt").read_text().splitlines()
+                      if len(line.split()) == 2 and line.split()[1] == asset]
+          if expected != [hashlib.sha256(pathlib.Path(asset).read_bytes()).hexdigest()]:
+              sys.exit("Missing, ambiguous or incorrect SHA-256")
+          with tarfile.open(asset, "r:gz") as archive:
+              manifests = [item for item in archive if item.name == "package/package.json"]
+              if len(manifests) != 1 or not manifests[0].isfile():
+                  sys.exit("Expected one package manifest")
+              manifest = json.load(archive.extractfile(manifests[0]))
+          if (manifest.get("name") != os.environ["PACKAGE"] or manifest.get("version") != version
+                  or manifest.get("private") or manifest.get("publishConfig", {}) != {"access": "public"}):
+              sys.exit("Unexpected package, version or publish configuration")
+          PY
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Publish once via npm trusted publishing and verify public latest
+        shell: bash
+        run: |
+          set -euo pipefail
+          integrity="sha512-$(openssl dgst -sha512 -binary "$ASSET" | openssl base64 -A)"
+          latest=$(npm view "$PACKAGE" dist-tags.latest --prefer-online)
+          if [[ "$latest" != "$VERSION" ]]; then
+            [[ "$(printf '%s\n' "$latest" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]] || {
+              echo "::error::Refusing to downgrade latest from $latest to $VERSION"
+              exit 1
+            }
+          fi
+          versions=$(npm view "$PACKAGE" versions --json --prefer-online)
+          if jq -e --arg version "$VERSION" 'index($version) != null' <<< "$versions" >/dev/null; then
+            echo "Version already exists; verifying without republishing."
+          else
+            npm publish "./$ASSET" --access public --tag latest --ignore-scripts --provenance
+          fi
+          # npm may acknowledge a publish before the public registry has caught up.
+          for attempt in {1..48}; do
+            if metadata=$(npm view "$PACKAGE@latest" version dist.integrity --json --prefer-online --fetch-retries=0) &&
+               jq -e --arg version "$VERSION" '.version == $version' <<< "$metadata" >/dev/null; then
+              jq -e --arg hash "$integrity" '."dist.integrity" == $hash' <<< "$metadata" >/dev/null
+              echo "Verified $PACKAGE@$VERSION and SHA-512 on npm."
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::Registry has not confirmed latest. Check npm before retrying."
+          exit 1
