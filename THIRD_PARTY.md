@@ -31,4 +31,8 @@ Steno（`dsh-yn-steno`）基于 [AgentScope 的 ReMe](https://github.com/agentsc
 
 ## Steno 3.5.4 可选重排模型 / Optional reranking model
 
-V18.1 使用 [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) 的微调版本，并非直接加载原始底座。插件随附句级剪枝头，不含完整微调底座和训练语料。训练来源包括 [多语相关性数据集](https://huggingface.co/datasets/hotchpotch/qa-context-relevance-multilingual-140k) 的 MS MARCO 子集。请核对[上游数据使用条款](https://github.com/microsoft/msmarco/blob/master/README.md)；本仓库不授予第三方训练数据的使用权。
+V18.1 使用 [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) 的微调版本，并非直接加载原始底座。插件随附句级剪枝头，不含完整微调底座和训练语料。训练来源包括 [多语相关性数据集](https://huggingface.co/datasets/hotchpotch/qa-context-relevance-multilingual-140k) 的 MS MARCO 子集。
+
+**为什么仅限非商业研究？** V18.1 微调使用了 MS MARCO 数据。[微软的数据使用条款](https://github.com/microsoft/msmarco/blob/master/README.md#terms-and-conditions)将该数据集的用途限定为非商业研究，因此本项目将这份微调权重的用途也限定为非商业研究。这个限制不来自 [Qwen 底座](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B)的 Apache 2.0 许可。 这项说明仅针对单独下载的 V18.1 微调权重，不改变仓库代码的许可，也不授予第三方训练数据的使用权。
+
+We fine-tuned V18.1 on data that included MS MARCO. Because [Microsoft’s terms](https://github.com/microsoft/msmarco/blob/master/README.md#terms-and-conditions) limit use of that dataset to non-commercial research, we distribute these fine-tuned weights for non-commercial research only. This is our distribution policy, not a requirement of the [Qwen base model’s Apache 2.0 license](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B). This does not change the repository’s code license or grant rights to the training data.

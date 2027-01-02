@@ -60,7 +60,9 @@ dsh plugin --profile desktop add https://github.com/YueNing0327/dsh-yn-steno/rel
 
 3.5.4 托管后端在满足条件时使用统一候选池和 D2_H2 打分，部分请求还会用 V18.1 重排。前面下载的 0.6B 是向量模型，V18.1 使用的是另一个经过微调的 0.6B 重排底座。发布包附带句级剪枝头，不含完整微调底座。
 
-[下载 V18.1 微调权重](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/qwen3-reranker-0.6b-v18.1.zip)（约 1.2 GB，[SHA-256](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/qwen3-reranker-0.6b-v18.1.zip.sha256)）。解压到运行后端的用户目录 `~/.steno/models/`，确认 `~/.steno/models/qwen3-reranker-0.6b-v18.1/model.safetensors` 存在，重启后端。需要支持 BF16 的 CUDA 和对应的 PyTorch、Transformers。托管环境默认可能装的是 CPU 版 PyTorch，请在[实际后端环境](https://github.com/YueNing0327/dsh-yn-steno/blob/main/integrations/dsh/README_ZH.md)检查 GPU 支持。诊断中 `r4_model_version = 3.5.4:d2_h2:v18.1` 表示该次查询实际用了微调权重。此模型包供非商业研究使用，不含训练集。
+[下载 V18.1 微调权重](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/qwen3-reranker-0.6b-v18.1.zip)（约 1.2 GB，[SHA-256](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/qwen3-reranker-0.6b-v18.1.zip.sha256)）。解压到运行后端的用户目录 `~/.steno/models/`，确认 `~/.steno/models/qwen3-reranker-0.6b-v18.1/model.safetensors` 存在，重启后端。需要支持 BF16 的 CUDA 和对应的 PyTorch、Transformers。托管环境默认可能装的是 CPU 版 PyTorch，请在[实际后端环境](https://github.com/YueNing0327/dsh-yn-steno/blob/main/integrations/dsh/README_ZH.md)检查 GPU 支持。诊断中 `r4_model_version = 3.5.4:d2_h2:v18.1` 表示该次查询实际用了微调权重。模型包不含训练集。
+
+**为什么仅限非商业研究？** V18.1 微调使用了 MS MARCO 数据。[微软的数据使用条款](https://github.com/microsoft/msmarco/blob/master/README.md#terms-and-conditions)将该数据集的用途限定为非商业研究，因此本项目将这份微调权重的用途也限定为非商业研究。这个限制不来自 [Qwen 底座](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B)的 Apache 2.0 许可。
 
 启用向量检索不等于启用显卡重排。即使已经备齐匹配的底座和支持 BF16 的 CUDA 环境，也不代表每次查询都走显卡重排。反过来，某次查询选择了纯检索，也不能单凭这一次结果判断显卡重排不可用。
 
