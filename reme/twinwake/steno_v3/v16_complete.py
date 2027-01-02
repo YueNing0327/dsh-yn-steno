@@ -644,7 +644,11 @@ class StenoCompleteV16Engine:
                     ranked_by_rid,
                     _is_auth,
                 )
+                before_event_calendar = receipt
                 receipt = self._attach_calendar_if_ok(receipt, view, records, enable_calendar)
+                if os.getenv("STENO_EVENT_RESTORE") == "1":
+                    from .event_restore import restore_event_text
+                    receipt = restore_event_text(before_event_calendar, receipt, view, fused_order)
                 return receipt, {
                     "complete_mode": "v17_single_view_unified",
                     "selected_turns": len(receipt.trace.delivered_spans),
