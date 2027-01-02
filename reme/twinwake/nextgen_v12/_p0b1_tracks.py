@@ -28,8 +28,9 @@ Environment switches (4-mode clean matrix):
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 import math
 import os
 import re
@@ -39,12 +40,15 @@ from ._recall_utils import (
     _HAS_NUMPY,
     _extract_query_entities,
     _extract_turn_entities,
+    _extract_turn_entities_items,
+    _extract_turn_entities_with_keys,
     _py_dot,
     _py_unit_vec,
     _resolve_steno_35_env,
     _safe_str,
     np,
     parse_exact_utc_ns,
+    parse_utc_minute_ns,
     steno_35_mode_override,
     tokenize_lexical,
 )
@@ -200,7 +204,10 @@ def get_frontier_recency_k(env: Mapping[str, str] | None = None) -> int:
 
 
 def adaptive_pool_size(n_visible_docs: int) -> int:
-    """Adaptive pool sizing for P0-B1/Frontier: @120 (N<=300), @180 (300<N<=800), @240 (N>800)."""
+    """Adaptive pool sizing: when STENO_354_UNIFIED_POOL_240=1 (3.5.4 H3), cap uniformly at 240
+    (eliminates small-corpus 120 truncation); otherwise preserve legacy 3.5.0 parity (@120/@180/@240)."""
+    if os.getenv("STENO_354_UNIFIED_POOL_240", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return min(max(1, int(n_visible_docs)), 240)
     if n_visible_docs <= 300:
         return 120
     if n_visible_docs <= 800:
@@ -710,6 +717,11 @@ _STATE_UPDATE_CUE_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=65536)
+def _has_state_update_cue_cached(u_txt: str, a_txt300: str) -> bool:
+    return bool(_STATE_UPDATE_CUE_RE.search(u_txt) or _STATE_UPDATE_CUE_RE.search(a_txt300))
+
+
 class TemporalForwardUpdateTrackClean:
     """Anchor-anchored temporal-forward state-update track built strictly inside `_VerifiedVisibleSnapshot`.
 
@@ -733,44 +745,50 @@ class TemporalForwardUpdateTrackClean:
 
         spoken_ns: list[int] = []
         upd_cues: list[bool] = []
-        raw_ent_turns: dict[str, list[int]] = defaultdict(list)
-        per_turn_ents: list[list[str]] = []
+        df_cnt: Counter[str] = Counter()
+        per_turn_ents: list[tuple[str, ...]] = []
 
         for idx, t in enumerate(turns):
-            ns = parse_exact_utc_ns(t.get("spoken_at"))
+            ns = parse_utc_minute_ns(t.get("spoken_at"))
             spoken_ns.append(int(ns) if ns is not None else idx)
             u_txt = _safe_str(t.get("user"))
             a_txt = _safe_str(t.get("assistant"))[:300]
-            upd_cues.append(bool(_STATE_UPDATE_CUE_RE.search(u_txt) or _STATE_UPDATE_CUE_RE.search(a_txt)))
+            upd_cues.append(_has_state_update_cue_cached(u_txt, a_txt))
 
-            ents = _extract_turn_entities(t)
-            ekeys = list(ents.keys())
+            ekeys = _extract_turn_entities_with_keys(t)[1]
             per_turn_ents.append(ekeys)
-            for e in ekeys:
-                raw_ent_turns[e].append(idx)
+            df_cnt.update(ekeys)
 
         self.turn_spoken_ns: tuple[int, ...] = tuple(spoken_ns)
         self.has_update_cue: tuple[bool, ...] = tuple(upd_cues)
 
         # Soft-IDF entity inverted timeline (retains personal core entities up to max(80, 18% N))
         max_df_fwd = max(80, int(0.18 * self.n_docs))
+        valid_fwd = {e for e, c in df_cnt.items() if 2 <= c <= max_df_fwd}
+        raw_ent_turns: dict[str, list[int]] = {}
+        for idx, ekeys in enumerate(per_turn_ents):
+            for e in ekeys:
+                if e in valid_fwd:
+                    lst = raw_ent_turns.get(e)
+                    if lst is None:
+                        raw_ent_turns[e] = [idx]
+                    else:
+                        lst.append(idx)
+
+        is_monotonic = all(spoken_ns[i] <= spoken_ns[i + 1] for i in range(self.n_docs - 1))
         self.ent_timeline: dict[str, list[int]] = {}
-        self.ent_keys: dict[str, list[tuple[int, int]]] = {}
+        self._ent_keys_cache: dict[str, list[tuple[int, int]]] = {}
         self.ent_idf: dict[str, float] = {}
+        n_docs = self.n_docs
+        _log = math.log
         for e, idxs in raw_ent_turns.items():
             df = len(idxs)
-            if df < 2 or df > max_df_fwd:
-                continue
-            ordered = sorted(idxs, key=lambda i: (spoken_ns[i], i))
+            ordered = idxs if is_monotonic else sorted(idxs, key=lambda i: (spoken_ns[i], i))
             self.ent_timeline[e] = ordered
-            self.ent_keys[e] = [(spoken_ns[i], i) for i in ordered]
-            self.ent_idf[e] = math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            self.ent_idf[e] = _log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
 
-        self.turn_ents: list[tuple[str, ...]] = []
-        for ekeys in per_turn_ents:
-            kept = [e for e in ekeys if e in self.ent_idf]
-            kept.sort(key=lambda e: (-self.ent_idf[e], e))
-            self.turn_ents.append(tuple(kept[:12]))
+        self._per_turn_raw_ents: list[tuple[str, ...]] = per_turn_ents
+        self._turn_ents_cache: dict[int, tuple[str, ...]] = {}
 
         # Chronological visible-only session index
         sess_map: dict[str, list[int]] = defaultdict(list)
@@ -779,7 +797,7 @@ class TemporalForwardUpdateTrackClean:
         self.sess_turns: dict[str, list[int]] = {}
         self.turn_pos_in_sess: list[int] = [0] * self.n_docs
         for s, idxs in sess_map.items():
-            ordered = sorted(idxs, key=lambda i: (spoken_ns[i], i))
+            ordered = idxs if is_monotonic else sorted(idxs, key=lambda i: (spoken_ns[i], i))
             self.sess_turns[s] = ordered
             for pos, idx in enumerate(ordered):
                 self.turn_pos_in_sess[idx] = pos
@@ -798,6 +816,24 @@ class TemporalForwardUpdateTrackClean:
                 self._unit_vecs = np.where(norms > 1e-9, self._unit_vecs, np.float32(0.0))
             elif not _HAS_NUMPY and turn_vecs is not None:
                 self._unit_vecs = [_py_unit_vec(v) for v in turn_vecs]
+
+    def _get_ent_keys(self, e: str) -> list[tuple[int, int]]:
+        keys = self._ent_keys_cache.get(e)
+        if keys is None:
+            spoken_ns = self.turn_spoken_ns
+            keys = [(spoken_ns[i], i) for i in self.ent_timeline[e]]
+            self._ent_keys_cache[e] = keys
+        return keys
+
+    def _get_turn_ents(self, idx: int) -> tuple[str, ...]:
+        cached = self._turn_ents_cache.get(idx)
+        if cached is None:
+            ent_idf = self.ent_idf
+            kept = [e for e in self._per_turn_raw_ents[idx] if e in ent_idf]
+            kept.sort(key=lambda e: (-ent_idf[e], e))
+            cached = tuple(kept[:12])
+            self._turn_ents_cache[idx] = cached
+        return cached
 
     def _cos_pair(self, i: int, j: int) -> float:
         if self._unit_vecs is None:
@@ -852,7 +888,7 @@ class TemporalForwardUpdateTrackClean:
         scores_4a: dict[int, float] = {}
         for a in anchors:
             a_key = (self.turn_spoken_ns[a], a)
-            cand_ents = list(self.turn_ents[a])
+            cand_ents = list(self._get_turn_ents(a))
             if q_ents:
                 seen_e = set(cand_ents)
                 for qe in q_ents:
@@ -863,7 +899,7 @@ class TemporalForwardUpdateTrackClean:
                 cand_ents = cand_ents[:12]
 
             for e in cand_ents:
-                keys = self.ent_keys[e]
+                keys = self._get_ent_keys(e)
                 pos = bisect_right(keys, a_key)
                 if pos >= len(keys):
                     continue

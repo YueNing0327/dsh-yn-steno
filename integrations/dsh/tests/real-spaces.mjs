@@ -640,7 +640,7 @@ async function managed() {
     assert(
       first.managed &&
         first.autoMemoryEnabled &&
-        first.autoMemoryInterval === 5,
+        first.autoMemoryInterval === 4,
     );
     assert(!existsSync(join(env.STENO_WORKSPACE_DIR, "router.cjs")));
     a.unauthenticated = await audit.credentialProbe(first);

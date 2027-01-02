@@ -2,7 +2,7 @@
 
 [English](./README.md)
 
-面向 Google Antigravity（反重力）的原生插件：复用共享的 `@steno/client-core` MCP 桥接（六个 `steno_*` 工具），并在插件根目录提供 `hooks.json` 自动挂载 Steno 热层。
+面向 Google Antigravity（反重力）的原生插件：复用共享的 `@steno/client-core` MCP 桥接（七个 `steno_*` 工具），并在插件根目录提供 `hooks.json` 自动挂载 Steno 热层。
 
 ## 为什么需要 `hooks.json`
 
@@ -11,7 +11,7 @@
 本插件包含：
 
 - **`plugin.json`**：反重力原生插件清单。
-- **`mcp_config.json`**：Stdio MCP 配置，暴露六个 `steno_*` 工具（`steno_search`、`steno_load`、`steno_write` 设为 eager，`steno_find`、`steno_list`、`steno_hot` 按需加载）。
+- **`mcp_config.json`**：Stdio MCP 配置，暴露七个 `steno_*` 工具（`steno_search`、`steno_load`、`steno_write`、`steno_hot_write` 设为 eager，`steno_find`、`steno_list`、`steno_hot` 按需加载）。`steno_hot_write` 仅将热层变更原子落盘，不刷新当前会话已注入上下文与前缀缓存，留待下次新会话自然生效。
 - **`hooks.json` + `hooks/inject.mjs`**（单会话仅注入一次）：
   - `SessionStart`：开会话时按反重力严格 protojson 协议（`injectSteps[{ systemMessage: { systemMessage } }]`）自动注入一次当前绑定空间的已发布热层，并记录 `{ injected: true, binding }`。
   - `PreInvocation`：在 `invocationNum !== 0` 时零 I/O 快路径跳过；仅在 `SessionStart` 未触发或上次瞬时失败时于首次 `invocationNum === 0` 兜底补注一次，注入成功后本会话后续轮次永不复注（零网络 I/O）。

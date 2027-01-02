@@ -7,12 +7,14 @@ from typing import Mapping
 from ..rb_v10_distill_bala.bala_packer import verify_substring_fidelity
 from .contracts import ChannelKind, EvidenceItem, RenderReceipt
 from .l4_renderer import _format_item_block
+from .p1_display import inverse_receipt
 
 DIALOGUE_CHANNELS = (ChannelKind.DIALOGUE, ChannelKind.NEIGHBOR, ChannelKind.RECENT)
 
 
 def delivered_items(base: RenderReceipt) -> tuple[EvidenceItem, ...] | None:
     """Bind each native occurrence to one immutable source and one exact L4 block."""
+    base = inverse_receipt(base)
     plan = base.plan
     items = (
         *plan.p1_primary, *plan.p1_anchored, *plan.p2_verbatim, *plan.p2_events,
@@ -46,6 +48,7 @@ def delivered_items(base: RenderReceipt) -> tuple[EvidenceItem, ...] | None:
 
 def compact_projection(base: RenderReceipt, items: tuple[EvidenceItem, ...]) -> dict[str, str]:
     """Independent witness for the one separator L4 may shorten in each full pair."""
+    base = inverse_receipt(base)
     changes = {}
     for item, span in zip(items, base.trace.delivered_spans, strict=True):
         if (
@@ -69,6 +72,7 @@ def compact_projection(base: RenderReceipt, items: tuple[EvidenceItem, ...]) -> 
 
 def only_replacements(before: RenderReceipt, after: RenderReceipt, changes: Mapping[str, str]) -> bool:
     """Project changed blocks by offset; preserve every gap, old source, flag and unchanged byte."""
+    before, after = inverse_receipt(before), inverse_receipt(after)
     if len(before.trace.delivered_spans) != len(after.trace.delivered_spans):
         return False
     cursor = shift = replaced = 0
@@ -93,6 +97,7 @@ def only_replacements(before: RenderReceipt, after: RenderReceipt, changes: Mapp
 
 def only_insertion(before: RenderReceipt, after: RenderReceipt, item: EvidenceItem) -> bool:
     """Remove one new dialogue at its real chronological position and recover the entire prior receipt."""
+    before, after = inverse_receipt(before), inverse_receipt(after)
     old = before.trace.delivered_spans
     new = after.trace.delivered_spans
     if len(new) != len(old) + 1 or after.text.count("【作答契约】") != 1:

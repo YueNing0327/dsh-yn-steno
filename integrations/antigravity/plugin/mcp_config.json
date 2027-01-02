@@ -17,6 +17,9 @@
         },
         "steno_write": {
           "eager": true
+        },
+        "steno_hot_write": {
+          "eager": true
         }
       }
     }

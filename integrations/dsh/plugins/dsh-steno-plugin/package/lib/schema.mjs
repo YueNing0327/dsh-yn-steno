@@ -21,7 +21,7 @@ const spaceFields = {
   name: { type: 'string', description: '显示名（默认取 ID）' },
   workspaceDirs: { type: 'array', items: { type: 'string' }, default: [], description: '绑定的工作目录（绝对路径，含子目录）' },
   autoMemoryEnabled: { type: 'boolean', default: true, description: '自动记忆' },
-  autoMemoryInterval: { type: 'integer', minimum: 1, maximum: 1000, default: 5, description: '每几轮投递自动记忆' },
+  autoMemoryInterval: { type: 'integer', minimum: 1, maximum: 1000, default: 4, description: '每几轮投递自动记忆' },
   autoMemoryRetryMs: { type: 'integer', minimum: 1000, maximum: 60000, default: 1000, description: '投递重试间隔（毫秒）' },
   autoDreamEnabled: { type: 'boolean', default: false, description: '启用本空间后台整理（仅托管）' },
   dreamCron: { type: 'string', default: '0 23 * * *', description: '后台整理计划（五段 cron）' },
@@ -190,12 +190,12 @@ export const CONFIG_JSON_SCHEMA = Object.freeze({
     enableHotTool: {
       type: 'boolean',
       default: true,
-      description: 'Expose the read-only steno_hot tool',
+      description: 'Expose steno_hot (read) and, when writes are enabled, steno_hot_write (disk-only hot-layer persistence)',
     },
     enableWriteTools: {
       type: 'boolean',
       default: true,
-      description: 'Expose steno_write for creating (never overwriting) memory notes and summaries',
+      description: 'Expose steno_write (create-only notes) and steno_hot_write (disk-only hot-layer updates)',
     },
     enableQueryGuide: {
       type: 'boolean',

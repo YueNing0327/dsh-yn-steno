@@ -6,6 +6,8 @@ receipt; induction therefore preserves all of BaseDelivered.
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import islice
@@ -48,6 +50,16 @@ def _p2_monotone_enabled() -> bool:
         return False
     p2 = os.getenv("STENO_34_P2_MONOTONE", "1").strip().lower()
     return p2 not in {"0", "off", "false", "no"}
+
+
+def _p2_slim_enabled() -> bool:
+    return os.getenv("STENO_354_P2_SLIM", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_doc_qa_packet(items: Sequence[EvidenceItem]) -> bool:
+    from .stage1_guards import is_assistant_heavy_doc_qa
+
+    return is_assistant_heavy_doc_qa(items)
 
 
 def target_s3_count(raw_fit: int, offers: int) -> int:
@@ -513,6 +525,7 @@ class _Transaction:
         return replace(result, plan=replace(result.plan, ledger=final))
 
 
+@observed(Stage.REFILL)
 def refill(
     view: AuthorizedView,
     base: RenderReceipt,
@@ -549,10 +562,16 @@ def refill(
             sentences or any(not packed.blocked(offer.item, base.plan) for offer in dialogues)
         ):
             transaction.compact(old)
-        if is_downstream_v2_enabled() and len(sentences) > _PARTIAL_DENOM * _PARTIAL_MAX:
-            # Cliff regime (offers > 512): native `restore` would be rolled back to 0 by
-            # `approve_sentences`. Preserve S2 dialogue refill first, then monotonically
-            # reinvest residual slack in rank-weighted sentence density order.
+        if (
+            is_downstream_v2_enabled() and len(sentences) > _PARTIAL_DENOM * _PARTIAL_MAX
+        ) or (
+            _p2_slim_enabled()
+            and dialogues
+            and not _is_doc_qa_packet(base.plan.p1_primary)
+        ):
+            # Cliff regime (offers > 512) or opt-in P2 slim: preserve S2 dialogue refill first so
+            # ordinary assistant sentence re-expansion does not crowd out missed dialogue turns,
+            # then monotonically reinvest residual slack in rank-weighted sentence density order.
             added = transaction.append(dialogues, pairs)
             restored = transaction.restore_residual_density(sentences, observations)
             return transaction.settle(restored, len(sentences), added, bypass_s3_cliff=True)
@@ -641,6 +660,7 @@ def _sanitize_ts_overrides_for_s1_v2(
     return DisplayOverrides(dict(overrides), overrides.compact_ids, {})
 
 
+@observed(Stage.S1)
 def apply_s1_v2_post_refill(
     view: AuthorizedView,
     rec: RenderReceipt,

@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
+from hashlib import blake2b
+import os
 import re
 import threading
 from typing import Any, Mapping, Sequence
@@ -24,6 +26,7 @@ from .contracts import (
     SpanRef,
 )
 from .l0_auth import parse_iso_timestamp
+from .p1_context import calendar_bind_enabled
 
 _ABS_DATE_RE = re.compile(r"(?P<y>\d{4})[-/年](?P<m>\d{1,2})[-/月](?P<d>\d{1,2})[日号]?")
 _MD_DATE_RE = re.compile(r"(?<!\d)(?P<m>\d{1,2})月(?P<d>\d{1,2})[日号]")
@@ -105,6 +108,14 @@ def resolve_dates_v3(text: str, base_dt: datetime | None) -> list[date]:
     """Resolve explicit, relative, weekday, weekend, and standard festival offset dates."""
     if not text:
         return []
+    if base_dt is not None and calendar_bind_enabled():
+        from .due_time_index import _DAY_AFTER_TOMORROW, _calendar_clock, _resolve_dates_extended
+
+        binding = _calendar_clock(text, base_dt)
+        if binding:
+            return [binding.day] if binding.day and not binding.implicit_day else []
+        if _DAY_AFTER_TOMORROW.search(text):
+            return _resolve_dates_extended(text, base_dt)
     out: list[date] = []
     for m in _ABS_DATE_RE.finditer(text):
         try:
@@ -198,6 +209,9 @@ def _resolve_relative_date(text: str, base_dt: datetime | None) -> date | None:
     """Resolve explicit or relative dates anchored strictly to the physical record timestamp."""
     if not text:
         return None
+    if calendar_bind_enabled():
+        dates = resolve_dates_v3(text, base_dt)
+        return dates[0] if len(dates) == 1 else None
     m = _ABS_DATE_RE.search(text)
     if m:
         try:
@@ -235,14 +249,17 @@ def _item_topic_key(rec: AuthorizedRecord) -> str | None:
 
 _CANCEL_FLAG_CACHE_MAXSIZE = 32768
 _CANCEL_FLAG_CACHE_LOCK = threading.Lock()
-_CANCEL_FLAG_CACHE: OrderedDict[tuple[str, int], bool] = OrderedDict()
+_CANCEL_DIGEST_KEY = os.urandom(16)
+_CANCEL_FLAG_CACHE: OrderedDict[bytes, bool] = OrderedDict()
 
 
 def _text_has_cancel_cue(source_version: str, txt: str) -> bool:
     if not txt:
         return False
     if source_version:
-        key = (source_version, len(txt))
+        # A version can describe an entire file, not just this line. Memoize
+        # the regex input without storing text, caller IDs or a persistent fingerprint.
+        key = blake2b(txt.encode("utf-8", "surrogatepass"), key=_CANCEL_DIGEST_KEY, digest_size=16).digest()
         with _CANCEL_FLAG_CACHE_LOCK:
             cached = _CANCEL_FLAG_CACHE.get(key)
             if cached is not None:
@@ -361,6 +378,10 @@ def build_links_and_status(
             # The explicit head must remain the predecessor for the next update, even on a timestamp tie.
             continue
         last_by_topic[topic] = rec
+        if supersedes_map.get(rec.record_id):
+            # Explicit supersedes_ids / five4_target already resolved; never fabricate
+            # an extra implicit edge onto an unrelated non-superseding add/confirm note.
+            continue
         is_update = op in ("update", "replace", "reschedule", "correct", "correction") or bool(
             _RESCHEDULE_RE.search(txt)
         )
@@ -405,6 +426,30 @@ def evaluate_clockwork_clue(
     status: str | None,
     query_target_dates: Sequence[date] = (),
     suppress_due_for_empathy: bool = False,
+    gate=None,
+    query: str = "",
+) -> str:
+    """Validate both precomputed and native clues before full-arm L1 scoring."""
+    clue = _candidate_clockwork_clue(
+        rec, now_dt=now_dt, status=status, query_target_dates=query_target_dates,
+        suppress_due_for_empathy=suppress_due_for_empathy,
+    )
+    if clue:
+        from .clockwork_gate import ClockGate
+
+        gate = gate or ClockGate.create(query, now_dt)
+        if gate and not gate.decide(clue, rec, status).allow_retrieval_boost:
+            return ""
+    return clue
+
+
+def _candidate_clockwork_clue(
+    rec: AuthorizedRecord,
+    *,
+    now_dt: datetime,
+    status: str | None,
+    query_target_dates: Sequence[date] = (),
+    suppress_due_for_empathy: bool = False,
 ) -> str:
     """Evaluate whether a record warrants an active `【今日事项线索】` without violating Y restraint.
 
@@ -421,6 +466,10 @@ def evaluate_clockwork_clue(
     rec_dt = parse_iso_timestamp(rec.timestamp)
     if rec_dt is None:
         return ""
+    if calendar_bind_enabled() and rec_dt.tzinfo != now_dt.tzinfo:
+        from .due_time_index import _calendar_source
+
+        rec_dt = _calendar_source(rec_dt, now_dt, rec.user_text or rec.raw_text or rec.assistant_text)
     now_d = now_dt.date()
     age_days = (now_d - rec_dt.date()).days
     if age_days < 0 or age_days > 14:
@@ -438,6 +487,12 @@ def evaluate_clockwork_clue(
                 continue
             if d == rec_dt.date() and rec_dt.date() != now_d:
                 continue
+            if (d in due_window or d in conflict_targets) and calendar_bind_enabled():
+                from .due_time_index import _calendar_clock
+
+                binding = _calendar_clock(s, rec_dt)
+                if binding and binding.owner_only:
+                    s = binding.clause
             if d in due_window:
                 delta = (d - now_d).days
                 tag = "今日" if delta == 0 else "明日"

@@ -109,7 +109,7 @@ test('auth failure, unhealthy response and cancelled startup reap only the owned
   assert.equal(existsSync(join(a.dataDir, 'steno-managed.pid')), false);
 });
 
-test('3.5.1 managed backend defaults STENO_35_GA_ENABLED=1, STENO_REEXTRACT_JOINT_06B=1, REME_STENO_DIRECT=1 and respects explicit overrides', async t => {
+test('3.5.3 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side switches, and respects explicit overrides', async t => {
   const { a, b, deps, calls } = fixture(t);
   const hDefault = await startBackend(a, deps);
   t.after(() => hDefault.dispose());
@@ -119,6 +119,17 @@ test('3.5.1 managed backend defaults STENO_35_GA_ENABLED=1, STENO_REEXTRACT_JOIN
   assert.equal(envDefault.REME_STENO_DIRECT, '1');
   assert.equal(envDefault.STENO_35_GA_ENABLED, '1');
   assert.equal(envDefault.STENO_REEXTRACT_JOINT_06B, '1');
+  assert.equal(envDefault.STENO_351_L2_ISOLATE_UNRANKED_NOTES, '1');
+  assert.equal(envDefault.STENO_351_L2_TAIL_MODE, 'hc_mmr');
+  assert.equal(envDefault.STENO_351_TAIL_MMR_LAMBDA, '0.50');
+  assert.equal(envDefault.STENO_351_ASSISTANT_GUARD, 'residual');
+  assert.equal(envDefault.STENO_353_LAST1_UNSIGNED_FIX, '1');
+  assert.equal(envDefault.STENO_353_NARROW_ENV, '1');
+  assert.equal(envDefault.STENO_353_REUSE_BM25, '1');
+  assert.equal(envDefault.STENO_353_DRAFT_BPE, '1');
+  assert.equal(envDefault.STENO_353_DUE_PREFILTER, '1');
+  assert.equal(envDefault.STENO_LIVE_BATCH_SIZE, '4');
+  assert.equal(envDefault.STENO_353_CALENDAR_BIND, undefined);
 
   const hOverride = await startBackend(b, {
     ...deps,
@@ -127,6 +138,15 @@ test('3.5.1 managed backend defaults STENO_35_GA_ENABLED=1, STENO_REEXTRACT_JOIN
       STENO_35_GA_ENABLED: '0',
       STENO_REEXTRACT_JOINT_06B: '0',
       REME_STENO_DIRECT: '0',
+      STENO_351_L2_ISOLATE_UNRANKED_NOTES: '0',
+      STENO_351_L2_TAIL_MODE: 'off',
+      STENO_351_ASSISTANT_GUARD: 'off',
+      STENO_353_LAST1_UNSIGNED_FIX: '0',
+      STENO_353_NARROW_ENV: '0',
+      STENO_353_REUSE_BM25: '0',
+      STENO_353_DRAFT_BPE: '0',
+      STENO_353_DUE_PREFILTER: '0',
+      STENO_LIVE_BATCH_SIZE: '1',
     },
   });
   t.after(() => hOverride.dispose());
@@ -134,6 +154,15 @@ test('3.5.1 managed backend defaults STENO_35_GA_ENABLED=1, STENO_REEXTRACT_JOIN
   assert.equal(envOverride.STENO_35_GA_ENABLED, '0');
   assert.equal(envOverride.STENO_REEXTRACT_JOINT_06B, '0');
   assert.equal(envOverride.REME_STENO_DIRECT, '0');
+  assert.equal(envOverride.STENO_351_L2_ISOLATE_UNRANKED_NOTES, '0');
+  assert.equal(envOverride.STENO_351_L2_TAIL_MODE, 'off');
+  assert.equal(envOverride.STENO_351_ASSISTANT_GUARD, 'off');
+  assert.equal(envOverride.STENO_353_LAST1_UNSIGNED_FIX, '0');
+  assert.equal(envOverride.STENO_353_NARROW_ENV, '0');
+  assert.equal(envOverride.STENO_353_REUSE_BM25, '0');
+  assert.equal(envOverride.STENO_353_DRAFT_BPE, '0');
+  assert.equal(envOverride.STENO_353_DUE_PREFILTER, '0');
+  assert.equal(envOverride.STENO_LIVE_BATCH_SIZE, '1');
 });
 
 test('native shared 0.6B service lifecycle, unified cache modelDir, token hygiene, and SpaceRegistry multi-space wiring', async t => {

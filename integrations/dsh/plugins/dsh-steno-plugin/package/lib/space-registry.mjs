@@ -337,6 +337,12 @@ export class SpaceRegistry {
     return target;
   }
 
+  flushSession(session, disposing) {
+    if (!session || this.#closing) return;
+    // Each writer recognizes only the exact session object it captured.
+    return Promise.all([...this.#spaces.values()].map(space => space.writer?.flushSession(session, disposing)));
+  }
+
   capture(session, event) {
     try {
       const space = this.#select(session);

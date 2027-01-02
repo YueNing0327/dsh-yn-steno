@@ -32,8 +32,11 @@ without editing vendored source files:
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
+from itertools import islice
 import json
 import math
 import os
@@ -47,12 +50,16 @@ import yaml
 
 from ..utils.timezone_utils import resolve_timezone
 from ._vendor.steno_direct.ingest import (
+    CandidateBank,
     DirectIngestEngine as _VendorDirectIngestEngine,
     DirectMemoryStore as _VendorDirectMemoryStore,
+    build_five_field_order_payload,
+    validate_and_materialize_actions,
 )
 from ._vendor.steno_direct.models import (
     CLOSING_OPERATIONS,
     MANAGED_BY,
+    MAX_CANDIDATES,
     SCHEMA_VERSION,
     SOURCE_ORIGIN,
     SUPERSEDING_OPERATIONS,
@@ -63,6 +70,7 @@ from ._vendor.steno_direct.models import (
     canonical_json,
     create_only_write_text,
     digest,
+    extract_terms,
     normalize_rel_path,
     now_iso,
     parse_aware_time,
@@ -565,6 +573,17 @@ def render_reme_direct_summary_markdown(
             meta["related_target_id"] = target_id
             if norm_target_path:
                 meta["related_target_path"] = norm_target_path
+
+    if record.entities:
+        meta["entities"] = list(record.entities)
+    if record.ev:
+        meta["ev"] = record.ev
+    if record.due:
+        meta["due"] = dict(record.due)
+    if record.fc:
+        meta["fc"] = record.fc
+    if record.ot:
+        meta["ot"] = list(record.ot)
 
     lines = [
         f"# {record.item}",
@@ -1122,6 +1141,134 @@ class LockedDirectWorkQueue(DirectWorkQueue):
             return superseded
 
 
+def _resolve_live_batch_size(mode: str, extractor: Any) -> int:
+    """Return merged live extraction batch size (enabled when STENO_LIVE_BATCH_SIZE > 1 on AUTO_MEMORY)."""
+    if mode not in {"auto", "model", "llm"} or not callable(extractor):
+        return 1
+    purpose = getattr(extractor, "purpose", None)
+    purpose_val = getattr(purpose, "value", purpose)
+    if purpose_val != "auto_memory":
+        return 1
+    raw = os.getenv("STENO_LIVE_BATCH_SIZE", "1").strip()
+    if not raw or raw.lower() in {"0", "off", "false", "no"}:
+        return 1
+    if raw.isascii() and raw.isdecimal():
+        return max(1, min(int(raw), 16))
+    return 1
+
+
+def _chunk_live_turns(turns: list[AuthorizedTurn], batch_size: int) -> list[list[AuthorizedTurn]]:
+    """Split turns into consecutive monotonic chunks of at most ``batch_size``."""
+    chunks: list[list[AuthorizedTurn]] = []
+    current: list[AuthorizedTurn] = []
+    for turn in turns:
+        if current:
+            prev = current[-1]
+            if (
+                len(current) >= batch_size
+                or prev.session_id != turn.session_id
+                or parse_aware_time(prev.known_at) > parse_aware_time(turn.known_at)
+            ):
+                chunks.append(current)
+                current = []
+        current.append(turn)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _select_batch_prior(bank: CandidateBank, batch: list[AuthorizedTurn]) -> dict[str, DirectRecord]:
+    """Select up to MAX_CANDIDATES prior records using lexical overlap across all turns in the batch."""
+    first = batch[0]
+    clock = parse_aware_time(batch[-1].known_at)
+
+    def eligible(k: int) -> bool:
+        old, known = bank.notes[k]
+        if old.revoked or old.status == "revoked":
+            return False
+        closure = bank.closed.get(old.record_id)
+        seq_ok = (old.session_id != first.session_id) or (old.publish_seq < first.turn_seq)
+        return (closure is None or closure > clock) and known <= clock and seq_ok
+
+    relevance: Counter[int] = Counter()
+    batch_tokens = set(extract_terms("\n".join(t.user for t in batch)))
+    for token in batch_tokens:
+        for k in bank.index.get(token, ()):
+            if eligible(k):
+                relevance[k] += 1
+    lexical = sorted(relevance, key=lambda k: (-relevance[k], -k))
+    recent = (k for k in reversed(range(len(bank.notes))) if k not in relevance and eligible(k))
+    selected = lexical[:MAX_CANDIDATES]
+    selected.extend(islice(recent, MAX_CANDIDATES - len(selected)))
+    return {f"p{i}": bank.notes[k][0] for i, k in enumerate(selected, 1)}
+
+
+def _build_live_batch_order(
+    batch: list[AuthorizedTurn],
+    prior: dict[str, DirectRecord],
+    *,
+    domain: str,
+    request_id: str | None,
+) -> dict[str, Any]:
+    """Build one merged five-field extraction order covering multiple consecutive turns."""
+    first = batch[0]
+    built = build_five_field_order_payload(first, prior, domain=domain)
+    batch_turns = [["u", t.time, t.user] for t in batch]
+    built["authority"]["sources"] = [t.pointer.to_dict() for t in batch]
+    batch_sha = digest([built["payload"], built["authority"], batch_turns])
+    return {
+        "order_id": f"mb_{batch_sha[:24]}",
+        "request_sha256": batch_sha,
+        "request_id": request_id,
+        "domain": domain,
+        "turn": first.to_dict(),
+        "prior": {alias: rec.to_dict() for alias, rec in prior.items()},
+        "payload": built["payload"],
+        "authority": built["authority"],
+        "batch_turns": batch_turns,
+        "live_batch": True,
+    }
+
+
+def _materialize_live_batch(
+    store: _VendorDirectMemoryStore,
+    batch: list[AuthorizedTurn],
+    prior: dict[str, DirectRecord],
+    batch_sha: str,
+    raw_reply: Any,
+    *,
+    domain: str,
+) -> list[DirectRecord]:
+    """Validate and materialize all per-turn action groups from one merged batch response."""
+    if not isinstance(raw_reply, list) or len(raw_reply) != len(batch):
+        raise ValueError(
+            f"invalid live batch action groups: expected {len(batch)}, got {type(raw_reply).__name__}"
+        )
+    records: list[DirectRecord] = []
+    closed_targets: set[str] = set()
+    end_turn = batch[-1]
+    for turn, actions in zip(batch, raw_reply):
+        if not store.verify_source_pointer(turn.pointer):
+            raise ValueError(f"invalid source pointer for batch turn {turn.turn_key}")
+        validated = validate_and_materialize_actions(
+            turn=turn,
+            prior=prior,
+            request_sha256=digest([batch_sha, turn.sha256, turn.turn_seq]),
+            raw_items=actions,
+            known_at=end_turn.known_at,
+            domain=domain,
+            digest_dir=store.digest_dir,
+            direct_subdir=store.direct_subdir,
+        )
+        for rec in validated:
+            if rec.op[0] in CLOSING_OPERATIONS and rec.target[0] is not None:
+                if rec.target[0] in closed_targets:
+                    raise ValueError(f"duplicate closed target in live batch: {rec.target[0]!r}")
+                closed_targets.add(rec.target[0])
+            records.append(replace(rec, publish_seq=end_turn.turn_seq))
+    return records
+
+
 class RemeDirectIngestEngine(_VendorDirectIngestEngine):
     """Model-aware ingest engine that locks down untrusted inputs and retains recoverable pending orders."""
 
@@ -1247,7 +1394,9 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
         with self.store.mutation_lock():
             committed_sources = self.store.committed_source_identities()
 
-        for idx, turn in enumerate(turns):
+        live_batch_size = _resolve_live_batch_size(mode, extractor)
+        todo_turns: list[AuthorizedTurn] = []
+        for turn in turns:
             turn_ident = self.store.source_turn_identity(turn)
             with self.store.mutation_lock():
                 already_done = turn_ident in committed_sources
@@ -1262,7 +1411,15 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                         )
                     skipped_existing += 1
                     continue
+            todo_turns.append(turn)
 
+        def _process_single_turn(turn: AuthorizedTurn, orig_idx: int) -> None:
+            nonlocal skipped_existing, runtime_error
+            turn_ident = self.store.source_turn_identity(turn)
+            with self.store.mutation_lock():
+                if turn_ident in committed_sources:
+                    skipped_existing += 1
+                    return
                 bank = self.store.build_candidate_bank()
                 prior = bank.prior(turn, parse_aware_time(turn.known_at))
                 order = self.queue.enqueue_turn(turn, prior, domain=domain, request_id=request_id)
@@ -1275,7 +1432,7 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
             if order["already_accepted"]:
                 committed_sources.add(turn_ident)
                 skipped_existing += 1
-                continue
+                return
 
             summary_item = {
                 "order_id": order["order_id"],
@@ -1287,7 +1444,7 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
 
             if mode == "queue_only" or precheck_error is not None or runtime_error is not None:
                 pending_orders.append(summary_item)
-                continue
+                return
 
             raw_reply = None
             if mode == "synthetic":
@@ -1297,8 +1454,8 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                         or receipts.get(turn.turn_key)
                         or receipts.get(order["order_id"])
                     )
-                elif isinstance(receipts, list) and idx < len(receipts):
-                    raw_reply = receipts[idx]
+                elif isinstance(receipts, list) and orig_idx < len(receipts):
+                    raw_reply = receipts[orig_idx]
             elif callable(extractor):
                 try:
                     raw_reply = extractor(order)
@@ -1309,7 +1466,7 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                         "details": exc.details,
                     }
                     pending_orders.append(summary_item)
-                    continue
+                    return
                 except Exception as exc:
                     runtime_error = {
                         "errorCode": "MODEL_CALL_FAILED",
@@ -1317,7 +1474,7 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                         "details": {},
                     }
                     pending_orders.append(summary_item)
-                    continue
+                    return
 
             if raw_reply is not None:
                 res = self.queue.submit_receipt(
@@ -1333,7 +1490,7 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                         "details": {"order_id": order["order_id"]},
                     }
                     pending_orders.append({**summary_item, "status": res.get("status", "rejected")})
-                    continue
+                    return
                 committed_sources.add(turn_ident)
                 if hasattr(self.queue, "supersede_pending_for_source"):
                     self.queue.supersede_pending_for_source(
@@ -1350,6 +1507,84 @@ class RemeDirectIngestEngine(_VendorDirectIngestEngine):
                     "details": {"order_id": order["order_id"]},
                 }
                 pending_orders.append(summary_item)
+
+        if live_batch_size > 1 and precheck_error is None and len(todo_turns) > 1:
+            turn_index = {t.turn_key: i for i, t in enumerate(turns)}
+            for batch in _chunk_live_turns(todo_turns, live_batch_size):
+                if len(batch) == 1 or runtime_error is not None:
+                    for turn in batch:
+                        _process_single_turn(turn, turn_index.get(turn.turn_key, 0))
+                    continue
+
+                with self.store.mutation_lock():
+                    bank = self.store.build_candidate_bank()
+                    prior = _select_batch_prior(bank, batch)
+                batch_order = _build_live_batch_order(
+                    batch,
+                    prior,
+                    domain=domain,
+                    request_id=request_id,
+                )
+                batch_id = batch_order["order_id"]
+                batch_sha = batch_order["request_sha256"]
+                try:
+                    raw_batch_reply = extractor(batch_order)
+                    records = _materialize_live_batch(
+                        self.store,
+                        batch,
+                        prior,
+                        batch_sha,
+                        raw_batch_reply,
+                        domain=domain,
+                    )
+                except ModelAdapterError as exc:
+                    runtime_error = {
+                        "errorCode": exc.error_code,
+                        "error": str(exc),
+                        "details": exc.details,
+                    }
+                    for turn in batch:
+                        _process_single_turn(turn, turn_index.get(turn.turn_key, 0))
+                    continue
+                except Exception as exc:
+                    runtime_error = {
+                        "errorCode": "MODEL_CALL_FAILED",
+                        "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
+                        "details": {"order_id": batch_id},
+                    }
+                    for turn in batch:
+                        _process_single_turn(turn, turn_index.get(turn.turn_key, 0))
+                    continue
+
+                with self.store.mutation_lock():
+                    commit_res = self.store.commit_records(
+                        records,
+                        update_daily_index=update_daily_index,
+                    )
+                    for turn in batch:
+                        turn_ident = self.store.source_turn_identity(turn)
+                        committed_sources.add(turn_ident)
+                        if hasattr(self.queue, "supersede_pending_for_source"):
+                            self.queue.supersede_pending_for_source(
+                                turn_ident,
+                                reason=f"source turn accepted via {batch_id}",
+                            )
+                enqueued_orders.append(
+                    {
+                        "order_id": batch_id,
+                        "request_sha256": batch_sha,
+                        "turn_key": batch[-1].turn_key,
+                        "batch_size": len(batch),
+                        "turn_keys": [t.turn_key for t in batch],
+                        "status": "accepted",
+                    }
+                )
+                committed_records.extend(r.to_dict() for r in records)
+                created_paths.extend(commit_res.get("created_paths") or [])
+        else:
+            turn_index = {t.turn_key: i for i, t in enumerate(turns)}
+            for turn in todo_turns:
+                _process_single_turn(turn, turn_index.get(turn.turn_key, 0))
 
         effective_error = precheck_error or runtime_error
         base_result: dict[str, Any] = {

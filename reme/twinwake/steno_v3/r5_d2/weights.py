@@ -68,9 +68,37 @@ def verify_weights_dir(weights_dir: str | Path | None = None) -> dict[str, str]:
     return digests
 
 
+def verify_prior_weight(weights_dir: str | Path | None = None) -> str:
+    """Fail-closed verification of existence, exact size, and SHA-256 for `prior.pt` only."""
+    root = resolve_weights_dir(weights_dir)
+    p = root / "prior.pt"
+    if not p.is_file():
+        raise ValueError(f"Missing R5 prior.pt weight file: {p}")
+    actual_size = p.stat().st_size
+    expected_size = EXPECTED_WEIGHT_SIZES["prior.pt"]
+    if actual_size != expected_size:
+        raise ValueError(
+            f"R5 prior.pt weight size mismatch: expected {expected_size}, got {actual_size}"
+        )
+    actual_sha = sha256_file(p)
+    if actual_sha != PRIOR_SHA256:
+        raise ValueError(
+            f"R5 prior.pt weight SHA-256 mismatch: expected {PRIOR_SHA256}, got {actual_sha}"
+        )
+    return actual_sha
+
+
 def is_torch_available() -> bool:
     """Check whether PyTorch is importable without importing it."""
     return importlib.util.find_spec("torch") is not None
+
+
+def is_prior_available(weights_dir: str | Path | None = None) -> bool:
+    """Return True iff PyTorch is installed and bundled `prior.pt` exists."""
+    if not is_torch_available():
+        return False
+    root = resolve_weights_dir(weights_dir)
+    return (root / "prior.pt").is_file()
 
 
 def is_r5_d2_available(weights_dir: str | Path | None = None) -> bool:

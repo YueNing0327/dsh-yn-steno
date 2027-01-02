@@ -1,6 +1,6 @@
 /**
- * Unified top-level acceptance test for @yuening0327/dsh-steno-plugin (Steno v3.5.1).
- * Verifies product identity, UTF-8 no-BOM, zero hardcoded host paths, 6 steno_ tools,
+ * Unified top-level acceptance test for @yuening0327/dsh-steno-plugin (Steno v3.5.3).
+ * Verifies product identity, UTF-8 no-BOM, zero hardcoded host paths, 7 steno_ tools,
  * read-only 5-space memory panel mounting, opt-in legacy reme_search alias (no duplicate),
  * and browser client.js module loader ID.
  */
@@ -24,11 +24,11 @@ async function runCheck(label, fn) {
   console.log(`[PASS] ${label}`);
 }
 
-await runCheck('identity: package.json and cordis.patch.yml use @yuening0327/dsh-steno-plugin@3.5.1', async () => {
+await runCheck('identity: package.json and cordis.patch.yml use @yuening0327/dsh-steno-plugin@3.5.3', async () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
   const patch = readFileSync(path.join(root, 'cordis.patch.yml'), 'utf8');
   assert.equal(pkg.name, '@yuening0327/dsh-steno-plugin');
-  assert.equal(pkg.version, '3.5.1');
+  assert.equal(pkg.version, '3.5.3');
   assert.equal(pkg.main, './index.mjs');
   assert.equal(pkg.exports['.'].import, './index.mjs');
   assert.equal(pkg.exports['./client'].default, './client.js');
@@ -68,7 +68,7 @@ await runCheck('hygiene: zero UTF-8 BOM and zero hardcoded host paths in top-lev
   }
 });
 
-await runCheck('unified apply: registers 6 steno_ tools, mounts read-only memory panel, omits reme_search by default', async () => {
+await runCheck('unified apply: registers 7 steno_ tools, mounts read-only memory panel, omits reme_search by default', async () => {
   const tempHome = mkdtempSync(path.join(tmpdir(), 'steno-suite-home-'));
   try {
     const registeredTools = new Map();
@@ -103,6 +103,7 @@ await runCheck('unified apply: registers 6 steno_ tools, mounts read-only memory
     assert.deepEqual(names, [
       'steno_find',
       'steno_hot',
+      'steno_hot_write',
       'steno_list',
       'steno_load',
       'steno_search',
@@ -158,7 +159,7 @@ await runCheck('legacy compatibility: opt-in enableLegacyRemeAlias forwards to S
       },
     );
     assert.deepEqual([...registeredTools.keys()].sort(), [
-      'reme_find', 'reme_hot', 'reme_list', 'reme_load', 'reme_search', 'reme_write',
+      'reme_find', 'reme_hot', 'reme_hot_write', 'reme_list', 'reme_load', 'reme_search', 'reme_write',
     ]);
     const out = await registeredTools.get('reme_search').execute({ query: 'hello' }, { agent: { session } });
     assert.equal(out, 'steno-v3-recalled');

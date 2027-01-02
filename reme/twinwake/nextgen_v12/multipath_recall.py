@@ -22,6 +22,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 import numbers
 from threading import Lock
@@ -102,6 +103,7 @@ from ._recall_tracks import (
     _canonical_quotas_for_pool,
 )
 from ._recall_utils import (
+    NS_PER_MINUTE,
     _FIELD_MISSING,
     _HAS_NUMPY,
     _ISO_DATE_EXACT_RE,
@@ -110,6 +112,7 @@ from ._recall_utils import (
     _deep_freeze,
     _parse_utc_date,
     _pjr_tokenize_lexical,
+    _pjr_tokenize_lexical_cached,
     _py_dot,
     _py_mean_vec,
     _py_norm,
@@ -129,10 +132,12 @@ from ._recall_utils import (
     compute_turn_content_fingerprint,
     explain_turn_ineligibility,
     filter_eligible_indices,
+    floor_utc_ns_to_minute,
     is_turn_eligible,
     np,
     parse_ascii_int_id,
     parse_exact_utc_ns,
+    parse_utc_minute_ns,
     tokenize_lexical,
 )
 
@@ -161,6 +166,7 @@ __all__ = [
     "MultiPathRecallIndex",
     "MultiPathRecallIndexClean",
     "MultiPathResult",
+    "NS_PER_MINUTE",
     "RC2HyperParams",
     "SessionAuxData",
     "SessionBroadTrackClean",
@@ -202,6 +208,7 @@ __all__ = [
     "explain_turn_ineligibility",
     "extract_temporal_anchors",
     "filter_eligible_indices",
+    "floor_utc_ns_to_minute",
     "get_frontier_recency_k",
     "get_mv_sidecar_path",
     "has_broad_summary_cue",
@@ -221,6 +228,7 @@ __all__ = [
     "np",
     "parse_ascii_int_id",
     "parse_exact_utc_ns",
+    "parse_utc_minute_ns",
     "steno_35_mode_override",
     "tokenize_lexical",
     "weighted_interleave_union_capped",
@@ -437,7 +445,7 @@ class MultiPathRecallIndexClean:
         self._snapshot_now_ns: int | None = None
         self.local_to_global: tuple[int, ...] = tuple(range(self.n_docs))
         self._snapshot_cache: OrderedDict[
-            tuple[tuple[int, ...], int | None, tuple[Any, ...], bool, bool, bool, bool],
+            tuple[tuple[int, ...], tuple[Any, ...], bool, bool, bool, bool],
             MultiPathRecallIndexClean,
         ] = OrderedDict()
         self._mv_sidecar_cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
@@ -527,6 +535,17 @@ class MultiPathRecallIndexClean:
                     return z
                 return ()
             return ()
+        if (
+            _HAS_NUMPY
+            and type(all_turn_vecs) is np.ndarray
+            and all_turn_vecs.ndim == 2
+            and all_turn_vecs.shape[1] > 0
+            and all_turn_vecs.dtype == np.float64
+            and not all_turn_vecs.flags.writeable
+            and len(elig_clean) == all_turn_vecs.shape[0]
+            and elig_clean == tuple(range(all_turn_vecs.shape[0]))
+        ):
+            return all_turn_vecs
         if _HAS_NUMPY and type(all_turn_vecs) is np.ndarray:
             if all_turn_vecs.ndim != 2 or all_turn_vecs.shape[1] == 0:
                 raise ValueError(f"[A07] Invalid 2D turn_vecs shape {all_turn_vecs.shape}")
@@ -645,9 +664,11 @@ class MultiPathRecallIndexClean:
         now_ns: int | None,
         state_sig: tuple[Any, ...],
     ) -> tuple["MultiPathRecallIndexClean", bool]:
+        # Static tracks depend ONLY on verified visible turns (`elig_key` + `state_sig`) and
+        # mode flags — never on wall-clock `now_ns` (causality is re-verified live on every
+        # call in `_verify_elig_for_now` before reaching this cache).
         cache_key = (
             elig_key,
-            now_ns,
             state_sig,
             is_p0b1_enabled(),
             is_fix4_lex_graph_enabled(),
@@ -800,17 +821,7 @@ class MultiPathRecallIndexClean:
         t_vis = self.turns[local_idx]
         u_txt = _safe_str(t_vis.get("user"))
         a_txt = _safe_str(t_vis.get("assistant"))[:800]
-        u_sents = (
-            tuple(frozenset(_pjr_tokenize_lexical(s)) for s in _SENT_SPLIT_RE.split(u_txt) if len(s) >= 2)
-            if u_txt
-            else ()
-        )
-        a_sents = (
-            tuple(frozenset(_pjr_tokenize_lexical(s)) for s in _SENT_SPLIT_RE.split(a_txt) if len(s) >= 2)
-            if a_txt
-            else ()
-        )
-        val = (u_sents, a_sents)
+        val = _sent_sets_for_texts_cached(u_txt, a_txt)
         self._snap_sent_sets_cache[local_idx] = val
         return val
 
@@ -1603,7 +1614,17 @@ class MultiPathRecallIndexClean:
         sess_scores_hier: Any = None
         top_sids: list[int] = []
         if rc2_on and aux is not None:
-            sc_aux = aux.get_session_aux()
+            sc_aux = aux.get_session_aux(shared_broad=self.session_broad)
+            if self.session_broad is not None and sc_aux.centroids is not None:
+                can_share = not (
+                    _HAS_NUMPY
+                    and aux.has_vecs
+                    and isinstance(aux.turn_norms, np.ndarray)
+                    and aux.turn_norms.size > 0
+                    and float(np.max(np.abs(aux.turn_norms - 1.0))) > 1e-4
+                )
+                if can_share:
+                    self.session_broad.bind_session_aux(sc_aux)
             doc_sess_cent, sess_scores_hier, top_sids = score_sessions_hierarchical(
                 sc_aux,
                 q_clean,
@@ -2305,6 +2326,9 @@ class _VerifiedVisibleSnapshot(MultiPathRecallIndexClean):
         self._max_snapshots = 8
         self._is_snapshot = True
         self._snapshot_now_ns: int | None = snapshot_now_ns
+        self._snapshot_now_min_ns: int | None = (
+            floor_utc_ns_to_minute(snapshot_now_ns) if type(snapshot_now_ns) is int else None
+        )
         self.local_to_global: tuple[int, ...] = tuple(local_to_global)
         self._snapshot_cache = OrderedDict()
         self._mv_sidecar_cache = OrderedDict()
@@ -2382,6 +2406,39 @@ class _VerifiedVisibleSnapshot(MultiPathRecallIndexClean):
             return aux
 
 
+@lru_cache(maxsize=65536)
+def _sent_sets_for_texts_cached(
+    u_txt: str,
+    a_txt800: str,
+) -> tuple[tuple[frozenset[str], ...], tuple[frozenset[str], ...]]:
+    u_sents = (
+        tuple(frozenset(_pjr_tokenize_lexical_cached(s)) for s in _SENT_SPLIT_RE.split(u_txt) if len(s) >= 2)
+        if u_txt
+        else ()
+    )
+    a_sents = (
+        tuple(frozenset(_pjr_tokenize_lexical_cached(s)) for s in _SENT_SPLIT_RE.split(a_txt800) if len(s) >= 2)
+        if a_txt800
+        else ()
+    )
+    return (u_sents, a_sents)
+
+
+@lru_cache(maxsize=65536)
+def _token_row_cached(
+    tid: int,
+    u_txt: str,
+    a_txt: str,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], frozenset[str], frozenset[str], frozenset[str]]:
+    fp = compute_turn_content_fingerprint(tid, u_txt, a_txt)
+    ut = _pjr_tokenize_lexical_cached(u_txt)
+    at = _pjr_tokenize_lexical_cached(a_txt[:800])
+    us = frozenset(ut)
+    as_ = frozenset(at)
+    alls = us | as_
+    return (fp, ut, at, us, alls, as_)
+
+
 def _token_rows(turns, turn_ids):
     cache: dict[
         int,
@@ -2391,13 +2448,7 @@ def _token_rows(turns, turn_ids):
         tid = turn_ids[i]
         u_txt = _safe_str(t.get("user"))
         a_txt = _safe_str(t.get("assistant"))
-        fp = compute_turn_content_fingerprint(tid, u_txt, a_txt)
-        ut = tuple(_pjr_tokenize_lexical(u_txt))
-        at = tuple(_pjr_tokenize_lexical(a_txt[:800]))
-        us = frozenset(ut)
-        as_ = frozenset(at)
-        alls = us | as_
-        cache[tid] = (fp, ut, at, us, alls, as_)
+        cache[tid] = _token_row_cached(tid, u_txt, a_txt)
     return cache
 
 

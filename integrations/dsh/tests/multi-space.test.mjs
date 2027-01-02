@@ -103,6 +103,7 @@ test('trusted identities only; prefix, subagent, false cwd and junction boundari
   const child = session('child', secondary.header.cwd, { origin: 'subagent' });
   await assert.rejects(execute(child), /rootAgentsOnly/);
   await assert.rejects(execute(child, {}, 'steno_hot'), /rootAgentsOnly/);
+  await assert.rejects(execute(child, { scene: 'x', constraint: 'y' }, 'steno_hot_write'), /rootAgentsOnly/);
   const redirect = join(dirs('a'), 'link');
   symlinkSync(dirs('ab'), redirect, 'junction');
   await assert.rejects(execute(session('link', redirect)), /Redirected/);
@@ -126,7 +127,7 @@ test('no shared reads by default, directional explicit grants only; never write 
   assert.equal(await execute(primary, read), 'project-b');
   assert.deepEqual(calls.map(c => c.space), ['default', 'project-b']);
   await assert.rejects(execute(secondary, { readSpace: 'default' }), /denied/);
-  for (const tool of ['steno_write', 'steno_hot']) await assert.rejects(execute(primary, read, tool), /denied/);
+  for (const tool of ['steno_write', 'steno_hot', 'steno_hot_write']) await assert.rejects(execute(primary, read, tool), /denied/);
   assert.equal(calls.length, 2);
   offline = true;
   await assert.rejects(execute(primary, read), /default.*401/);
@@ -176,13 +177,16 @@ test('auth errors, stale token, malformed responses and timeouts stay on the bou
     if (mode === 'invalid') return new Response('not JSON');
     return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
   });
-  await assert.rejects(execute(secondary, {}, 'steno_hot'), /project-b.*401/);
+  await assert.rejects(execute(secondary, {}, 'steno_search'), /project-b.*401/);
+  // Local-disk steno_hot continues working offline even while HTTP backend returns 401.
+  assert.match(await execute(secondary, {}, 'steno_hot'), /project-b/);
   mode = 'invalid';
   await assert.rejects(execute(secondary), /project-b.*invalid response/);
   mode = 'timeout';
   await assert.rejects(execute(secondary), /project-b.*timed out/);
   writeFileSync(rows[1].tokenFile, 'rotated');
   await assert.rejects(execute(secondary), /project-b.*token changed/);
+  await assert.rejects(execute(secondary, {}, 'steno_hot'), /project-b.*token changed/);
   assert.equal(calls.length, 3);
   assert.ok(calls.every(c => c.space === 'project-b'));
 });

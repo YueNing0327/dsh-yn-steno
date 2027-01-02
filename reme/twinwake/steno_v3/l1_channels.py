@@ -10,12 +10,15 @@ All channels consume ONLY L0 `AuthorizedView` (never touch raw disk or bypass au
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import Counter, OrderedDict, defaultdict
+from functools import lru_cache
 from hashlib import blake2b
 import math
 import re
 import threading
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .contracts import (
     AuthorizedRecord,
@@ -128,6 +131,7 @@ def get_bm25f_doc_cache_stats() -> dict[str, int]:
         }
 
 
+@lru_cache(maxsize=32768)
 def _bm25f_doc_cache_key(
     record_id: str, source_version: str, u_text: str, e_text: str, a_text: str,
 ) -> tuple[str, str, str, str]:
@@ -138,6 +142,24 @@ def _bm25f_doc_cache_key(
     h.update(b"\x1f")
     h.update(a_text.encode("utf-8", errors="replace"))
     return (_BM25F_TOKENIZER_CONFIG_ID, record_id, source_version, h.hexdigest())
+
+
+def _compute_doc_bm25f_entry(u_text: str, e_text: str, a_text: str) -> tuple[dict[str, float], float]:
+    u_toks = bilingual_tokens(u_text) if u_text else []
+    e_toks = bilingual_tokens(e_text) if e_text else []
+    a_toks = bilingual_tokens(a_text) if a_text else []
+
+    u_tf = Counter(u_toks)
+    if not e_toks and not a_toks:
+        weighted_tf = {t: 1.85 * count for t, count in u_tf.items()}
+    else:
+        e_tf, a_tf = Counter(e_toks), Counter(a_toks)
+        weighted_tf = {
+            t: 1.85 * u_tf.get(t, 0) + 0.90 * e_tf.get(t, 0) + 0.72 * a_tf.get(t, 0)
+            for t in set(u_tf) | set(e_tf) | set(a_tf)
+        }
+    w_len = 1.85 * len(u_toks) + 0.90 * len(e_toks) + 0.72 * len(a_toks) + 1.0
+    return (weighted_tf, w_len)
 
 
 def _get_or_build_doc_bm25f_entry(rec: AuthorizedRecord) -> tuple[dict[str, float], float]:
@@ -160,21 +182,7 @@ def _document_terms(
             _BM25F_DOC_CACHE_STATS["hits"] += 1
             return cached
 
-    u_toks = bilingual_tokens(u_text) if u_text else []
-    e_toks = bilingual_tokens(e_text) if e_text else []
-    a_toks = bilingual_tokens(a_text) if a_text else []
-
-    u_tf = Counter(u_toks)
-    if not e_toks and not a_toks:
-        weighted_tf = {t: 1.85 * count for t, count in u_tf.items()}
-    else:
-        e_tf, a_tf = Counter(e_toks), Counter(a_toks)
-        weighted_tf = {
-            t: 1.85 * u_tf.get(t, 0) + 0.90 * e_tf.get(t, 0) + 0.72 * a_tf.get(t, 0)
-            for t in set(u_tf) | set(e_tf) | set(a_tf)
-        }
-    w_len = 1.85 * len(u_toks) + 0.90 * len(e_toks) + 0.72 * len(a_toks) + 1.0
-    entry = (weighted_tf, w_len)
+    entry = _compute_doc_bm25f_entry(u_text, e_text, a_text)
 
     with _BM25F_DOC_CACHE_LOCK:
         _BM25F_DOC_CACHE_STATS["misses"] += 1
@@ -201,33 +209,72 @@ def _bm25f_scores(query: str, records: Sequence[AuthorizedRecord]) -> list[float
     q_set = set(q_tokens)
     n_docs = len(records)
     df: dict[str, int] = defaultdict(int)
-    doc_entries: list[tuple[dict[str, float], float]] = []
+    doc_entries: list[tuple[dict[str, float], float] | None] = [None] * n_docs
+    misses: list[tuple[int, tuple[str, str, str, str], str, str, str]] = []
+
+    # Single lock acquisition for batch cache lookup (preserves exact hit/miss stats).
+    cache = _BM25F_DOC_CACHE
+    cache_get = cache.get
+    with _BM25F_DOC_CACHE_LOCK:
+        hits = 0
+        for idx, rec in enumerate(records):
+            u_text = rec.user_text or rec.raw_text
+            e_text = " ".join(rec.entity_keys) if rec.entity_keys else ""
+            a_text = rec.assistant_text[:900] if rec.assistant_text else ""
+            key = _bm25f_doc_cache_key(rec.record_id, rec.source_version, u_text, e_text, a_text)
+            cached = cache_get(key)
+            if cached is not None:
+                doc_entries[idx] = cached
+                hits += 1
+            else:
+                misses.append((idx, key, u_text, e_text, a_text))
+        if hits:
+            _BM25F_DOC_CACHE_STATS["hits"] += hits
+
+    if misses:
+        computed = [(idx, key, _compute_doc_bm25f_entry(u_t, e_t, a_t)) for idx, key, u_t, e_t, a_t in misses]
+        with _BM25F_DOC_CACHE_LOCK:
+            _BM25F_DOC_CACHE_STATS["misses"] += len(computed)
+            for idx, key, entry in computed:
+                doc_entries[idx] = entry
+                cache[key] = entry
+                cache.move_to_end(key)
+            while len(cache) > _BM25F_DOC_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+                _BM25F_DOC_CACHE_STATS["evictions"] += 1
 
     total_len = 0.0
-    for rec in records:
-        weighted_tf, w_len = _get_or_build_doc_bm25f_entry(rec)
+    for entry in doc_entries:
+        assert entry is not None
+        weighted_tf, w_len = entry
         for t in q_set:
             if t in weighted_tf:
                 df[t] += 1
         total_len += w_len
-        doc_entries.append((weighted_tf, w_len))
 
     avg_len = max(1.0, total_len / n_docs)
     k1 = 1.2
     b = 0.75
+    k1_p1 = k1 + 1.0
+    one_m_b = 1.0 - b
+    b_over_avg = b / avg_len
+    q_idf_pairs = [
+        (t, math.log(1.0 + (n_docs - f_df + 0.5) / (f_df + 0.5)))
+        for t in q_tokens
+        if (f_df := df.get(t, 0)) > 0
+    ]
+    if not q_idf_pairs:
+        return [0.0] * n_docs
     scores: list[float] = []
-    for weighted_tf, w_len in doc_entries:
+    for entry in doc_entries:
+        assert entry is not None
+        weighted_tf, w_len = entry
         s = 0.0
-        for t in q_tokens:
-            f_df = df.get(t, 0)
-            if f_df <= 0:
-                continue
+        k1_norm = k1 * (one_m_b + b_over_avg * w_len)
+        for t, idf in q_idf_pairs:
             tf = weighted_tf.get(t, 0.0)
-            if tf <= 0.0:
-                continue
-            idf = math.log(1.0 + (n_docs - f_df + 0.5) / (f_df + 0.5))
-            denom = tf + k1 * (1.0 - b + b * (w_len / avg_len))
-            s += idf * (tf * (k1 + 1.0)) / denom
+            if tf > 0.0:
+                s += idf * (tf * k1_p1) / (tf + k1_norm)
         scores.append(s)
     return scores
 
@@ -252,6 +299,7 @@ def _make_span(rec: AuthorizedRecord) -> SpanRef:
     )
 
 
+@observed(Stage.L1)
 def build_dialogue_channel(
     view: AuthorizedView,
     *,
@@ -261,7 +309,9 @@ def build_dialogue_channel(
     supersedes_map: Mapping[str, tuple[str, ...]] | None = None,
     status_map: Mapping[str, str] | None = None,
     include_record_ids: set[str] | None = None,
+    external_scores: Mapping[str, float] | None = None,
     max_pool: int = 120,
+    v4_idx: Any = None,
 ) -> tuple[list[EvidenceItem], list[EvidenceItem], list[EvidenceItem], float]:
     """L1-Ch1: Paired User+Assistant dialogue channel with 2-hop cross-session entity expansion.
 
@@ -459,6 +509,43 @@ def build_dialogue_channel(
             continue
 
         st_tag = (status_map or {}).get(rec.record_id)
+        item_meta: dict[str, Any] = {
+            "two_hop_bonus": two_hop_bonus[idx],
+            "status_tag": st_tag,
+            "_note_body": rec.extra.get("_note_body", False),
+        }
+        from .stage1_guards import stage1_bugfix_enabled
+        from .v4_index import v4_metadata_passthrough_enabled
+
+        if stage1_bugfix_enabled():
+            item_meta["vec_score"] = float(vec[idx])
+            item_meta["bm25_score"] = float(bm25[idx])
+            item_meta["supersedes_ids"] = sup_ids
+            if rec.extra.get("five4_op") is not None:
+                item_meta["five4_op"] = rec.extra.get("five4_op")
+            if rec.extra.get("five4_target") is not None:
+                item_meta["five4_target"] = rec.extra.get("five4_target")
+            if rec.extra.get("origin_turn") is not None:
+                item_meta["origin_turn"] = rec.extra.get("origin_turn")
+            if rec.extra.get("source_turn") is not None:
+                item_meta["source_turn"] = rec.extra.get("source_turn")
+            origin_root = (
+                rec.extra.get("origin_root_id")
+                or rec.extra.get("source_record_id")
+                or rec.extra.get("origin_id")
+            )
+            if origin_root is not None:
+                item_meta["origin_root_id"] = origin_root
+        if v4_metadata_passthrough_enabled():
+            for v4_k in ("ev", "due", "fc", "ot", "schema_version"):
+                v4_v = rec.extra.get(v4_k)
+                if v4_v is not None:
+                    item_meta[v4_k] = v4_v
+            if not stage1_bugfix_enabled():
+                for orig_k in ("five4_op", "five4_target", "origin_turn", "source_turn", "publish_seq"):
+                    orig_v = rec.extra.get(orig_k)
+                    if orig_v is not None:
+                        item_meta.setdefault(orig_k, orig_v)
         dialogue_items.append(
             EvidenceItem(
                 item_id=rec.record_id,
@@ -478,14 +565,22 @@ def build_dialogue_channel(
                 allow_assistant_compress=bool(rec.assistant_text),
                 is_daily_index=rec.is_daily_index,
                 date_clue_text=rec.extra["date_clue_text"] if due_hit else "",
-                metadata={
-                    "two_hop_bonus": two_hop_bonus[idx],
-                    "status_tag": st_tag,
-                    "_note_body": rec.extra.get("_note_body", False),
-                },
+                metadata=item_meta,
             )
         )
 
+    from .recent_policy import dual_route, enabled
+    if enabled():
+        from .l2_adjudicator import is_long_pool
+        if not is_long_pool(view.profile, dialogue_items, external_scores):
+            dialogue_items = dual_route(view, dialogue_items, final_scores, supersedes_map, status_map)
+            # In both modes display is deferred until after RN. No legacy 3C back door.
+            recent_items = []
+    from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
+
+    if v4_event_bridge_enabled() and dialogue_items:
+        eff_v4_idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=view.now)
+        dialogue_items = annotate_v4_item_features(dialogue_items, eff_v4_idx)
     return dialogue_items, neighbor_items, recent_items, norm_entropy
 
 
@@ -497,6 +592,7 @@ def build_verbatim_channel(
     head_map: Mapping[str, tuple[str, ...]] | None = None,
     status_map: Mapping[str, str] | None = None,
     invalidated_due_ids: frozenset[str] = frozenset(),
+    v4_idx: Any = None,
 ) -> list[EvidenceItem]:
     """L1-Ch2: Five4 authorized user verbatim, Clockwork (due/cancel-mute), and Links head resolution.
 
@@ -505,6 +601,7 @@ def build_verbatim_channel(
     if not view.profile.enable_verbatim_channel or view.scoped_filter_active:
         return []
 
+    from .clockwork_gate import ClockGate, event_key
     from .five4_engine import (
         evaluate_clockwork_clue,
         is_distress_or_venting,
@@ -520,6 +617,8 @@ def build_verbatim_channel(
     q_dates = set(_DATE_TOKEN_RE.findall(view.query or ""))
     query_target_dates = resolve_dates_v3(view.query or "", view.now)
     suppress_due = is_distress_or_venting(view.query or "")
+    gate = ClockGate.create(view.query, view.now, view.records)
+    full = gate is not None and gate.arm == "full"
     head_targets: set[str] = set()
     for heads in (head_map or {}).values():
         head_targets.update(heads)
@@ -546,11 +645,13 @@ def build_verbatim_channel(
                 status=st,
                 query_target_dates=query_target_dates,
                 suppress_due_for_empathy=suppress_due,
+                gate=gate,
             )
             # Suppress unsolicited Clockwork "(明日事项)" on zero-overlap chitchat queries;
             # explicit A1 date_clue_text and query-relevant records still pass through.
             if (
                 date_clue
+                and not full
                 and not rec.extra.get("date_clue_text")
                 and "(明日事项)" in date_clue
                 and sc <= 0.0
@@ -574,7 +675,7 @@ def build_verbatim_channel(
         primary_only = bool(
             is_unsigned_note
             and not (
-                rec.extra.get("date_clue_text")
+                (rec.extra.get("date_clue_text") and (not full or date_clue))
                 or rule_hit
                 or date_hit
                 or (date_clue and query_target_dates)
@@ -597,6 +698,37 @@ def build_verbatim_channel(
         group_id = f"f4grp:{rec.record_id}" if (date_clue or anchors) else None
         vid = f"v54:{rec.record_id}"
         vtext = rec.user_text or note_text or f"助手：{rec.assistant_text}"
+        v_meta: dict[str, Any] = {
+            "primary_only": primary_only,
+            "five4_op": rec.extra.get("five4_op"),
+            "five4_item": rec.extra.get("five4_item"),
+            "status_tag": st,
+        }
+        from .stage1_guards import stage1_bugfix_enabled
+        from .v4_index import v4_metadata_passthrough_enabled
+
+        if stage1_bugfix_enabled():
+            v_meta["_note_body"] = bool(rec.extra.get("_note_body", False))
+            v_meta["bm25_score"] = float(sc)
+            v_meta["supersedes_ids"] = sup_ids
+            if rec.extra.get("five4_target") is not None:
+                v_meta["five4_target"] = rec.extra.get("five4_target")
+            if rec.extra.get("origin_turn") is not None:
+                v_meta["origin_turn"] = rec.extra.get("origin_turn")
+            if rec.extra.get("source_turn") is not None:
+                v_meta["source_turn"] = rec.extra.get("source_turn")
+            origin_root = (
+                rec.extra.get("origin_root_id")
+                or rec.extra.get("source_record_id")
+                or rec.extra.get("origin_id")
+            )
+            if origin_root is not None:
+                v_meta["origin_root_id"] = origin_root
+        if v4_metadata_passthrough_enabled():
+            for v4_k in ("ev", "due", "fc", "ot", "schema_version"):
+                v4_v = rec.extra.get(v4_k)
+                if v4_v is not None:
+                    v_meta[v4_k] = v4_v
         items.append(
             EvidenceItem(
                 item_id=vid,
@@ -619,12 +751,7 @@ def build_verbatim_channel(
                 embedding=rec.embedding,
                 allow_assistant_compress=False,  # User verbatim is NEVER truncated
                 is_daily_index=rec.is_daily_index,
-                metadata={
-                    "primary_only": primary_only,
-                    "five4_op": rec.extra.get("five4_op"),
-                    "five4_item": rec.extra.get("five4_item"),
-                    "status_tag": st,
-                },
+                metadata=v_meta,
             )
         )
 
@@ -632,7 +759,8 @@ def build_verbatim_channel(
     # Enforce max_date_clues=2 cap (prioritize explicit query-date conflicts & newest due items)
     # so conversational chitchat / restraint turns are never flooded with 【今日事项线索】.
     clue_indices = [i for i, it in enumerate(items) if it.date_clue_text]
-    if len(clue_indices) > 2:
+    clue_limit = gate.limit if full else 2
+    if len(clue_indices) > clue_limit or (full and len(clue_indices) > 1):
         clue_indices.sort(
             key=lambda i: (
                 0 if "今日事项" in items[i].date_clue_text else (1 if "日程冲突线索" in items[i].date_clue_text else 2),
@@ -640,8 +768,19 @@ def build_verbatim_channel(
                 -items[i].score,
             )
         )
-        keep_clue = set(clue_indices[:2])
-        for i in clue_indices[2:]:
+        if full:
+            # Keep distinct appointments ahead of duplicate mentions of the same event.
+            seen_keys = set()
+            selected = []
+            for i in clue_indices:
+                key = event_key(items[i].date_clue_text)
+                if key not in seen_keys and len(selected) < clue_limit:
+                    selected.append(i)
+                    seen_keys.add(key)
+            discard = [i for i in clue_indices if i not in selected]
+        else:
+            discard = clue_indices[clue_limit:]
+        for i in discard:
             it = items[i]
             items[i] = EvidenceItem(
                 item_id=it.item_id,
@@ -670,7 +809,12 @@ def build_verbatim_channel(
         kept_clues = [it for it in items if it.date_clue_text]
         kept_independent = [it for it in items if not it.date_clue_text and not it.metadata.get("primary_only")]
         kept_primary_only = [it for it in items if not it.date_clue_text and it.metadata.get("primary_only")]
-        return (kept_clues + kept_independent + kept_primary_only)[:28]
+        items = (kept_clues + kept_independent + kept_primary_only)[:28]
+    from .v4_index import annotate_v4_item_features, build_v4_event_index, v4_event_bridge_enabled
+
+    if v4_event_bridge_enabled() and items:
+        eff_v4_idx = v4_idx if v4_idx is not None else build_v4_event_index(view, now_dt=view.now)
+        items = annotate_v4_item_features(items, eff_v4_idx)
     return items
 
 

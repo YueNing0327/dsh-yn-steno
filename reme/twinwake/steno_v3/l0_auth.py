@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from hashlib import blake2b
 import json
 import os
@@ -73,9 +74,36 @@ def resolve_reliable_session(record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def floor_datetime_to_minute(dt: datetime) -> datetime:
+    """Floor a datetime to whole-minute precision (discarding seconds and microseconds)."""
+    return dt.replace(second=0, microsecond=0)
+
+
+@lru_cache(maxsize=32768)
+def _parse_iso_timestamp_str_cached(s: str, strict: bool) -> datetime | None:
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        if strict:
+            return None
+        # Legacy timestamps may include a non-ISO suffix after YYYY-MM-DD.
+        if len(s) >= 10:
+            try:
+                dt = datetime.fromisoformat(s[:10])
+                return dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+    return None
+
+
 def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        return _parse_iso_timestamp_str_cached(value.strip(), strict)
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     if isinstance(value, date):
@@ -87,23 +115,6 @@ def parse_iso_timestamp(value: Any, *, strict: bool = False) -> datetime | None:
             return datetime.fromtimestamp(sec, tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        try:
-            dt = datetime.fromisoformat(s)
-            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            if strict:
-                return None
-            # Legacy timestamps may include a non-ISO suffix after YYYY-MM-DD.
-            if len(s) >= 10:
-                try:
-                    dt = datetime.fromisoformat(s[:10])
-                    return dt.replace(tzinfo=timezone.utc)
-                except ValueError:
-                    return None
     return None
 
 
@@ -143,6 +154,14 @@ def build_authorized_view(
     prof = profile or PipelineProfile()
     req_id = request_id or f"steno3-{uuid4().hex[:12]}"
 
+    from .p1_context import setting
+
+    carry_status = (
+        setting("STENO_351_CLOCK_GATE") in {"render_only", "full"}
+        or setting("STENO_351_UPDATE_BADGE") in {"explicit", "strict_lexical"}
+    )
+    update_badge = setting("STENO_351_UPDATE_BADGE") in {"explicit", "strict_lexical"}
+    inline_date = setting("STENO_351_INLINE_DATE") == "strict"
     admitted: list[AuthorizedRecord] = []
     rejected: dict[str, str] = {}
 
@@ -246,9 +265,34 @@ def build_authorized_view(
             emb = None
 
         extra = dict(rec.get("extra") or {})
+        if carry_status and status_val:
+            extra.setdefault("status", status_val)
+            extra["_source_status"] = status_val
+        if update_badge:
+            for key in ("domain", "auth_domain", "scope", "owner", "user_id", "cancelled", "canceled"):
+                if key in rec:
+                    extra["_source_" + key] = rec[key]
+        if inline_date or update_badge:
+            # A generated UTC-looking suffix is not proof of a local speaking time.
+            if isinstance(raw_ts_obj, datetime) and raw_ts_obj.tzinfo is not None:
+                ts_raw = raw_ts_obj.isoformat()
+            elif not isinstance(raw_ts_obj, str):
+                extra["_uncertain_timestamp"] = True
         for k in ("five4_op", "five4_item", "five4_target", "date_clue_text", "event_type", "channel_hint", "is_recent", "is_neighbor"):
             if k in rec and k not in extra:
                 extra[k] = rec[k]
+        from .stage1_guards import extract_origin_fields
+        from .v4_index import extract_v4_fields, v4_metadata_passthrough_enabled
+
+        if v4_metadata_passthrough_enabled():
+            for ok, ov in extract_origin_fields(rec, rec_extra).items():
+                extra.setdefault(ok, ov)
+            for vk, vv in extract_v4_fields(rec, rec_extra).items():
+                extra.setdefault(vk, vv)
+            if "five4_op" not in extra:
+                raw_op = _clean_nonempty_str(rec.get("op") or rec_extra.get("op"))
+                if raw_op is not None:
+                    extra["five4_op"] = raw_op
 
         admitted.append(
             AuthorizedRecord(

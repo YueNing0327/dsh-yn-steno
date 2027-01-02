@@ -41,7 +41,7 @@ function fixture(t) {
 test('default closed definitions, neutral bilingual guidance, optional replacement namespace', () => {
   for (const legacy of [false, true]) {
     const tools = getToolDefinitions({ legacy });
-    assert.equal(tools.length, 6);
+    assert.equal(tools.length, 7);
     for (const tool of tools) {
       assert.equal(tool.name.startsWith(legacy ? 'reme_' : 'steno_'), true);
       assert.equal(tool.inputSchema.additionalProperties, false);
@@ -86,16 +86,19 @@ test('query zero once, no invented subquery, min_score, file reads separate', as
   assert.deepEqual(calls.slice(-2).map(r => new URL(r.url).pathname), ['/list', '/load']);
 });
 
-test('hot reads authenticate and filter published relationships; no network for rejected overrides', async t => {
+test('hot reads work offline on local disk and filter published relationships; no network for rejected overrides', async t => {
   const { open, calls, state } = fixture(t);
   const { call } = open();
   const { value } = await call('steno_hot', { query: 'tea' });
   assert.deepEqual(value.persona, [{ id: 'U1', who: 'one' }]);
   assert.equal(value.public[0].constraint, 'one');
   assert.equal((await call('steno_hot', { readSpace: 'two' })).isError, true);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 0);
   state.down = true;
-  assert.equal((await call('steno_hot')).isError, true);
+  const offlineHot = await call('steno_hot');
+  assert.equal(offlineHot.isError, false);
+  assert.equal(offlineHot.value.rules[0].id, 'R1');
+  assert.equal(calls.length, 0);
 });
 
 test('explicit one-way shared reads fail closed on owner outage; no server launch', async t => {
@@ -106,7 +109,7 @@ test('explicit one-way shared reads fail closed on owner outage; no server launc
   const request = () => call('steno_list', { readSpace: 'two' });
   assert.equal((await request()).isError, false);
   assert.deepEqual(calls.map(r => r.url), [spaces[0].endpoint + '/health_check', spaces[1].endpoint + '/list']);
-  for (const tool of ['steno_write', 'steno_hot']) assert.equal((await call(tool, { readSpace: 'two' })).isError, true);
+  for (const tool of ['steno_write', 'steno_hot', 'steno_hot_write']) assert.equal((await call(tool, { readSpace: 'two' })).isError, true);
   assert.equal((await open(spaces[1].workspaceDirs[0]).call('steno_list', { readSpace: 'one' })).isError, true);
   state.down = true;
   assert.equal((await request()).isError, true);

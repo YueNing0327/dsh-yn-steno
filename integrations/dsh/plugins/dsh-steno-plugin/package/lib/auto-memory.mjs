@@ -28,6 +28,34 @@ function captureMessage(event, sessionId, turn) {
   };
 }
 
+// The host may fire several of these for the same session. The queue seals
+// in place once, the in-flight drain is shared, and the wait is bounded.
+export function attachMemoryLifecycle(ctx, registry, timeoutMs = 10000) {
+  async function flush(session, disposing = false) {
+    if (!session) return;
+    let timer;
+    try {
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      });
+      await Promise.race([registry.flushSession(session, disposing), timeout]);
+    } catch {
+      ctx.logger?.warn?.('Steno lifecycle flush failed; keeping pending records');
+    } finally { clearTimeout(timer); }
+  }
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'compaction/start') return flush(session);
+  });
+  ctx.on?.('tools/pre-execute', async (exec, next) => {
+    const gate = await next();
+    if (exec.name === 'compress' && gate?.kind === 'allow') await flush(exec.agent?.session);
+    return gate;
+  });
+  ctx.on?.('agent/disposed', payload => flush(payload?.agent?.session ?? payload?.session, true));
+  ctx.on?.('session/disposed', payload => flush(payload?.session ?? payload, true));
+}
+
 function transportError(status) {
   if (status === 401 || status === 403) return `authentication failed (HTTP ${status})`;
   if (Number.isInteger(status) && status >= 100 && status <= 599) return `request rejected (HTTP ${status})`;
@@ -40,7 +68,7 @@ function sessionFailure(status) {
 }
 
 export function createAutoMemory(space, { logger = console, env = process.env } = {}) {
-  const { id: spaceId, autoMemoryInterval: interval = 5 } = space;
+  const { id: spaceId, autoMemoryInterval: interval = 4 } = space;
   let enabled = space.autoMemoryEnabled === true;
   let paused = space.paused === true;
   // The worker's actual startup flag takes precedence over inherited settings.
@@ -52,6 +80,9 @@ export function createAutoMemory(space, { logger = console, env = process.env } 
     timeZone: space.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
   });
   let turns = new WeakMap();
+  // Keep the exact captured object: disposed sessions may already be absent
+  // from the host. Never resolve a detached ID against a replacement space.
+  let captured = new WeakMap();
   const controller = new AbortController();
   const { signal } = controller;
   const retries = new Map();
@@ -237,6 +268,7 @@ export function createAutoMemory(space, { logger = console, env = process.env } 
         ? hostModel?.finish(current.hostModel === hostModel ? current.modelTurn : undefined, session) ?? unboundModel
         : undefined;
       const sealed = queue.append(sessionId, date, messages, modelBinding === unboundModel ? 1 : interval, modelBinding);
+      captured.set(session, { id: current.id, sessionId });
       if (sealed === 'duplicate') return { ...success, duplicate: true };
       if (paused) return suspended();
       const delivery = drain();
@@ -245,6 +277,20 @@ export function createAutoMemory(space, { logger = console, env = process.env } 
     } catch {
       turns.delete(session);
       return failure('capture or queue persistence failed');
+    }
+  }
+
+  async function flushSession(session, disposing) {
+    const prior = captured.get(session);
+    if (!prior || prior.id !== session.id || !canDeliver()) return;
+    try {
+      // Seal only completed turns and do so before yielding to the host.
+      // Do not send an unfinished (possibly cancelled) turn on compaction.
+      queue.flush(prior.sessionId);
+      const release = disposing ? space.backend?.hostModel?.retainForFlush?.(session) : undefined;
+      try { return await drain(); } finally { release?.(); }
+    } catch {
+      return failure('session flush failed');
     }
   }
 
@@ -311,6 +357,7 @@ export function createAutoMemory(space, { logger = console, env = process.env } 
     else {
       // Never reconstruct a turn across a period of disabled collection.
       turns = new WeakMap();
+      captured = new WeakMap();
       cancelRetries();
     }
     enabled = value;
@@ -342,5 +389,5 @@ export function createAutoMemory(space, { logger = console, env = process.env } 
     } catch { failure('cannot inspect retained queue'); }
   }
 
-  return { capture, status, flush, setPaused, setEnabled, dispose: () => closing ??= stop() };
+  return { capture, status, flush, flushSession, setPaused, setEnabled, dispose: () => closing ??= stop() };
 }

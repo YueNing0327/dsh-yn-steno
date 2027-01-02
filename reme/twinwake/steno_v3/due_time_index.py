@@ -3,11 +3,18 @@
 Callers must scope the records by domain, permissions, revocation and the query
 cutoff before indexing. Build a fresh index when that visible snapshot changes.
 This module proposes original records for retrieval, not notifications.
+
+STENO_353_CALENDAR_BIND=1 (default off) binds a named calendar day and
+wall clock in the same event before the existing 18-hour minute-precision
+and 400-day date-precision checks. It never extends a retrieval window.
+Rebuild an explicitly managed DueTimeIndex when switching modes; the
+store's DueSnapshotCache and prepared-row memo separate modes automatically.
 """
 
 from __future__ import annotations
 
 import calendar
+import os
 import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -15,7 +22,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
+
+from .p1_context import calendar_bind_enabled
 
 
 def _parse_iso_dt(raw: Any) -> datetime | None:
@@ -154,6 +163,7 @@ _EN_MONTH = {
 }
 
 _SENT_SPLIT_RE = re.compile(r"[。！？!?；;\n]+|(?<=[.!?])\s+")
+_DAY_AFTER_TOMORROW = re.compile(r"\b(?:the\s+)?day[\s-]+after[\s-]+tomorrow\b", re.I)
 _ABS_DATE_RE = re.compile(r"(?P<y>\d{4})[-/年](?P<m>\d{1,2})[-/月](?P<d>\d{1,2})[日号]?")
 _CN_MD_RE = re.compile(
     r"(?P<m>十二|十一|十|[一二三四五六七八九]|\d{1,2})月"
@@ -233,6 +243,22 @@ _ZH_CLOCK_RE = re.compile(
     r"(?P<period>早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明早|明晚)?"
     r"(?P<h>\d{1,2}|十[一二]|[一二两三四五六七八九十])[点时](?P<m>半|一刻|三刻|\d{1,2}分?)?"
 )
+
+# Necessary substrings only; keep in sync with both date/time resolvers.
+# Use the original Unicode digit and case conventions. Calendar days and
+# durations may be written entirely in words (including festival names).
+_DUE_MARKER_RE = re.compile(
+    r"[月周天]|星期|礼拜|今晚|[今明]日|\d{4}[-/年]|"
+    r"小时|分钟|一刻钟|[\d一二两三四五六七八九十][点时:]|"
+    r"day|week|tomorrow|tonight|hour|hr|min|[ap]\.?m|noon|midnight|"
+    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec",
+    re.I,
+)
+
+
+def _may_resolve_due(text: str) -> bool:
+    return bool(_DUE_MARKER_RE.search(text) or _ZH_FESTIVAL_RE.search(text))
+
 
 # Cues for commitment, cancel, reschedule, past-only recap, pure question
 _CANCEL_CUE_RE = re.compile(
@@ -378,7 +404,9 @@ def _next_month_date(base_d: date, day_num: int, next_month: bool) -> date | Non
     return None
 
 
-def _resolve_dates_extended(text: str, base_dt: datetime | None) -> list[date]:
+def _resolve_dates_extended(
+    text: str, base_dt: datetime | None, *, bind_calendar: bool | None = None,
+) -> list[date]:
     """Resolve explicit, relative, calendar and festival dates in Chinese and English."""
     if not text:
         return []
@@ -393,9 +421,11 @@ def _resolve_dates_extended(text: str, base_dt: datetime | None) -> list[date]:
         return list(dict.fromkeys(out))
 
     base_d = base_dt.date()
+    bind = calendar_bind_enabled() if bind_calendar is None else bind_calendar
 
     # 2. Chinese M月D日/号
-    for m in _CN_MD_RE.finditer(text):
+    # An explicit year must not produce another, yearless, date in the current year.
+    for m in _CN_MD_RE.finditer(_ABS_DATE_RE.sub(" ", text) if bind else text):
         mm = _parse_cn_int(m.group("m"))
         dd = _parse_cn_int(m.group("d"))
         if mm and dd:
@@ -473,13 +503,15 @@ def _resolve_dates_extended(text: str, base_dt: datetime | None) -> list[date]:
     # 5. Relative days / weeks (ZH + EN)
     if "大后天" in text:
         out.append(base_d + timedelta(days=3))
-    if "后天" in text and "大后天" not in text:
+    if "后天" in text and ("大后天" not in text or (bind and re.search(r"(?<!大)后天", text))):
         out.append(base_d + timedelta(days=2))
-    if "明天" in text or "明日" in text or re.search(r"\btomorrow\b", text, re.I):
+    # Consume the whole expression, not a standalone tomorrow nested inside it.
+    remaining = _DAY_AFTER_TOMORROW.sub(" ", text) if bind else text
+    if "明天" in text or "明日" in text or re.search(r"\btomorrow\b", remaining, re.I):
         out.append(base_d + timedelta(days=1))
     if "今天" in text or "今日" in text or "今晚" in text or re.search(r"\b(?:today|tonight)\b", text, re.I):
         out.append(base_d)
-    if re.search(r"\bday\s+after\s+tomorrow\b", text, re.I):
+    if remaining != text or (not bind and re.search(r"\bday\s+after\s+tomorrow\b", text, re.I)):
         out.append(base_d + timedelta(days=2))
 
     for m in _ZH_REL_DAYS_RE.finditer(text):
@@ -565,12 +597,261 @@ def _resolve_dates_extended(text: str, base_dt: datetime | None) -> list[date]:
     return list(dict.fromkeys(out))
 
 
-def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
-    """Resolve intraday hour/minute due timestamp anchored strictly to rec_dt."""
+@dataclass(frozen=True)
+class _CalendarClock:
+    clause: str
+    day: date | None  # None: a calendar was named but was invalid or ambiguous; never default to today.
+    same_clock: bool = False  # Repetition or a uniquely directed interval, not two appointments.
+    day_only: bool = False
+    implicit_day: bool = False  # A bare clock is not authority for an all-day calendar clue.
+    owner_only: bool = False  # Keep a different, undated activity out of the calendar assertion.
+
+
+_WALL_CLOCKS = (_ZH_CLOCK_RE, _EN_CLOCK_AMPM_RE, _EN_CLOCK_BARE_AMPM_RE, _EN_CLOCK_24H_RE, _EN_MIDNIGHT_NOON_RE)
+_DURATIONS = (_ZH_DUR_RE, _EN_DUR_SIMPLE_RE, _EN_DUR_POST_RE, _EN_DUR_COMPOUND_RE)
+_PAST_DAY = re.compile(r"昨天|昨日|昨晚|前天|上个?(?:周|星期|月)|\b(?:yesterday|last (?:week|month))\b", re.I)
+_COARSE_DAY = re.compile(r"下个?(?:周|星期|月)|周末|\bnext (?:week|month)\b", re.I)
+_CLAUSE_BREAK = re.compile(r"[,，](?!\s*\d{4}\b)|[、;；。！？!?\n]|(?<!\d)[:：]|[:：](?!\d)")
+_CLOCK_DATES = (
+    _ABS_DATE_RE, _CN_MD_RE, _EN_MD_RE, _EN_DM_RE, _ZH_WEEKDAY_RE, _EN_WEEKDAY_RE, _ZH_FESTIVAL_RE,
+    _ZH_REL_DAYS_RE, _ZH_REL_WEEKS_RE, _EN_REL_DAYS_RE, _EN_REL_WEEKS_RE, _ZH_MONTH_DAY_RE, _DAY_AFTER_TOMORROW,
+    re.compile(r"今天|今日|今晚|明日|明天|明早|明晚|大?后天|下?月[底末初]|\b(?:today|tonight|tomorrow|next day)\b", re.I),
+)
+_CONNECTORS = re.compile(r"(?:[\s.]|请|在|于|时间|日期|定在|安排在|\b(?:on|please|at|by)\b)*", re.I)
+
+
+def _calendar_source(stamp: datetime, now: datetime, text: str) -> datetime:
+    """Use Due's local projection of the source instant, even for a UTC storage stamp."""
+    if calendar_bind_enabled() and now.tzinfo and stamp.tzinfo and stamp.tzinfo != now.tzinfo:
+        if _DAY_AFTER_TOMORROW.search(text) or any(p.search(text) for p in _WALL_CLOCKS):
+            return stamp.astimezone(now.tzinfo)
+    return stamp
+
+
+def _clock_days(text: str, rec_dt: datetime) -> set[date]:
+    # This helper is exclusively part of the bound grammar, including
+    # explicit parse calls whose mode differs from the ambient request.
+    days = set(_resolve_dates_extended(text, rec_dt, bind_calendar=True))
+    # A free-standing part of day in narrative prose need not describe this clock.
+    if (re.search(r"\bnext\s+day\b", text, re.I)
+            or re.search(r"明早|明晚", text) and (
+                _EXPLICIT_REMIND_RE.search(text)
+                or any(m["period"] in ("明早", "明晚") for m in _ZH_CLOCK_RE.finditer(text))
+            )):
+        days.add(rec_dt.date() + timedelta(days=1))
+    return days
+
+
+def _temporal_fragment(text: str) -> bool:
+    """A boundary may split off a date, time or reminder verb, not a second activity."""
+    for pattern in (*_WALL_CLOCKS, *_CLOCK_DATES, _EXPLICIT_REMIND_RE):
+        text = pattern.sub(" ", text)
+    return bool(_CONNECTORS.fullmatch(text))
+
+
+def _clock_scope(text: str, rec_dt: datetime) -> str | None:
+    """Prefer the sole explicit reminder. Bridge a split date/time only across neutral fragments.
+
+    An unrelated date elsewhere is neither authority for a new time nor a
+    reason to discard the original interpretation.
+    """
+    if not _CLAUSE_BREAK.search(text):
+        return text
+    from .calendar_event import tied_event
+
+    pieces = [s.strip() for s in _CLAUSE_BREAK.split(text) if s.strip()]
+    reminders = [i for i, part in enumerate(pieces) if _EXPLICIT_REMIND_RE.search(part)]
+    clocks = {i for i, part in enumerate(pieces) if any(p.search(part) for p in _WALL_CLOCKS)}
+    if len(reminders) == 1:
+        anchor = reminders[0]
+        request = pieces[anchor]
+        if len(clocks) == 1 and not _clock_days(request, rec_dt):
+            at = next(iter(clocks))
+            # A trailing request with no time cannot detach an explicit
+            # calendar day already stated alongside a clock and activity.
+            if at != anchor and _clock_days(pieces[at], rec_dt):
+                if abs(at - anchor) == 1 and tied_event(pieces[at], request):
+                    return " ".join(pieces[min(at, anchor):max(at, anchor) + 1])
+                if _PROSPECTIVE_COMMITMENT_RE.search(pieces[at]):
+                    return pieces[at]
+            if at == anchor and anchor:
+                prior = pieces[anchor - 1]
+                if tied_event(prior, request) and _clock_days(prior, rec_dt):
+                    return prior + " " + request
+    elif len(clocks) == 1:
+        anchor = next(iter(clocks))
+        if reminders and (anchor not in reminders or not _clock_days(pieces[anchor], rec_dt)):
+            return None
+    else:
+        return None
+    # Shortest unambiguous contiguous span containing the anchor. At most
+    # three parts are needed for "Tomorrow, at 3 pm, remind me to call".
+    for size in range(1, min(3, len(pieces)) + 1):
+        options = []
+        for left in range(max(0, anchor - size + 1), min(anchor, len(pieces) - size) + 1):
+            if not clocks.intersection(range(left, left + size)):
+                continue
+            group = pieces[left:left + size]
+            if size > 1 and sum(not _temporal_fragment(part) for part in group) > 1:
+                continue
+            scope = " ".join(group)
+            if _clock_days(scope, rec_dt):
+                options.append(scope)
+        if options:
+            return options[0] if len(options) == 1 else None
+    # An explicitly delegated day may itself stand alone next to an
+    # independent time. Do not borrow that other time.
+    if reminders and _clock_days(pieces[anchor], rec_dt):
+        return pieces[anchor]
+    return None
+
+
+def _paired_clock(text: str, rec_dt: datetime) -> _CalendarClock | None:
+    """Keep the chosen wall time separate from the unchanged original statement."""
+    from .calendar_event import ZH_WALL, paired_clock
+
+    if not _EXPLICIT_REMIND_RE.search(text):
+        return None
+    clocks = list(ZH_WALL.finditer(text))
+    if len(clocks) != 2:
+        return None
+    if any(p.search(text[:clocks[0].start()]) for p in _DURATIONS):
+        return None  # A preceding countdown remains relative, not the meeting's own clock.
+    parts = [s.strip() for s in _CLAUSE_BREAK.split(text) if s.strip()]
+    if len(parts) > 3 or _PAST_DAY.search(text):
+        return None
+    first = next((i for i, p in enumerate(parts) if ZH_WALL.search(p)), None)
+    if first is None:
+        return None
+    source = parts[first]
+    if first and _temporal_fragment(parts[first - 1]):
+        source = parts[first - 1] + " " + source
+    days = _clock_days(source, rec_dt)
+    if len(days) > 1 or days != _clock_days(text, rec_dt):
+        return None
+    chosen = paired_clock(text)
+    if chosen is None:
+        return None
+    clause, exact = chosen
+    if not days:
+        if not exact or any(p.search(text) for p in (_SPECIFIC_CAL_DATE_RE, _EN_MD_RE, _EN_DM_RE, _COARSE_DAY)):
+            return _CalendarClock(text, None)
+        # Keep the native no-date interpretation: a supported future clock
+        # on this local day only. No rollover and no Five4 day promotion.
+        return _CalendarClock(_CLAUSE_BREAK.sub(" ", clause), rec_dt.date(), same_clock=True, implicit_day=True)
+    return _CalendarClock(_CLAUSE_BREAK.sub(" ", clause), days.pop(), same_clock=exact, day_only=not exact)
+
+
+def _clock_owner(text: str, rec_dt: datetime) -> _CalendarClock | None:
+    """Last resort: never move a physical clock off its own local date.
+
+    Follow the same syntax priority as _wall_clock. A date belonging to
+    another clause, even a single date, is not a date for this clock.
+    """
+    if not _CLAUSE_BREAK.search(text) or not _EXPLICIT_REMIND_RE.search(text):
+        return None
+    if any(p.search(text) for p in _DURATIONS):
+        return None
+    priority = (_EN_MIDNIGHT_NOON_RE, _EN_CLOCK_AMPM_RE, _EN_CLOCK_BARE_AMPM_RE, _EN_CLOCK_24H_RE, _ZH_CLOCK_RE)
+    selected = next((match for p in priority if (match := p.search(text))), None)
+    if not selected:
+        return None
+    left, right = 0, len(text)
+    for boundary in _CLAUSE_BREAK.finditer(text):
+        if boundary.start() > selected.start():
+            right = boundary.start()
+            break
+        left = boundary.end()
+    owner = text[left:right].strip()
+    local = _clock_days(owner, rec_dt)
+    if len(local) != 1 or _PAST_DAY.search(owner):
+        return None
+    positions = {m.start("kw" if p is _EN_MIDNIGHT_NOON_RE else "h") for p in priority for m in p.finditer(owner)}
+    if len(positions) != 1:
+        return None
+    other = text[:left] + " " + text[right:]
+    if _clock_days(other, rec_dt):
+        return None
+    # Coincident clocks are not proof that the second request is the
+    # same event. Keep only the owning clause as an exact source excerpt.
+    multiple = any(p.search(other) for p in priority)
+    if multiple and _temporal_fragment(owner):
+        return None
+    return _CalendarClock(owner, local.pop(), owner_only=multiple)
+
+
+def _calendar_clock(text: str, rec_dt: datetime) -> _CalendarClock | None:
+    """Bind existing wall-clock syntax to one source-local date. Leave pure durations alone."""
+    if not any(pattern.search(text) for pattern in _WALL_CLOCKS):
+        return None
+    from .calendar_event import join_meridiem
+
+    clause = join_meridiem(text)
+    # The new time of an explicit reschedule belongs to the replacement, not to the old date.
+    edits = list(_RESCHEDULE_CUE_RE.finditer(text))
+    if edits:
+        replacement = text[edits[-1].end():]
+        if _clock_days(replacement, rec_dt):
+            clause = replacement
+    elif pair := _paired_clock(clause, rec_dt):
+        return pair
+    clause = _clock_scope(clause, rec_dt)
+    if clause is None:
+        return None if edits else _clock_owner(text, rec_dt)
+    if clause != text and not edits and not _PROSPECTIVE_COMMITMENT_RE.search(clause):
+        # Do not import an activity from another statement into a fragment
+        # consisting only of a weekday and a time.
+        return _clock_owner(text, rec_dt)
+    # Keep "in 20 minutes, remind me about tomorrow at 3 pm" a countdown.
+    # A trailing duration ("meeting tomorrow at 3 pm for one hour") isn't its due time.
+    starts = {
+        m.start("kw" if p is _EN_MIDNIGHT_NOON_RE else "h") for p in _WALL_CLOCKS for m in p.finditer(clause)
+    }
+    if starts:
+        before = clause[:min(starts)]
+        delay = min((m.start() for p in _DURATIONS if (m := p.search(before))), default=None)
+        if delay is not None and not _resolve_dates_extended(before[:delay], rec_dt, bind_calendar=True):
+            return None
+    days = _clock_days(clause, rec_dt)
+    if days and not edits and not _EXPLICIT_REMIND_RE.search(clause):
+        # A mixed recap or a list without a delegated target is not evidence
+        # that the already parsed reminder needs either moving or removal.
+        if _PAST_DAY.search(clause) or len(days) != 1 or len(starts) > 1:
+            return None
+    if _PAST_DAY.search(clause):
+        return _CalendarClock(clause, None)
+    if not days and not any(p.search(clause) for p in (_SPECIFIC_CAL_DATE_RE, _EN_MD_RE, _EN_DM_RE, _COARSE_DAY)):
+        return None
+    if len(days) != 1 or len(starts) > 1:
+        return _CalendarClock(clause, None)
+    return _CalendarClock(clause, days.pop())
+
+
+def _resolve_intraday_due(
+    text: str, rec_dt: datetime, *, binding: _CalendarClock | None | Literal["auto"] = "auto",
+    bind_calendar: bool | None = None,
+) -> datetime | None:
+    """Resolve from the source clock. A prepared None must not re-read the request mode."""
     if not text or rec_dt is None:
         return None
+    if bind_calendar is None:
+        bind_calendar = calendar_bind_enabled() if binding == "auto" else binding is not None
+    if binding == "auto":
+        binding = _calendar_clock(text, rec_dt) if bind_calendar else None
+    return _intraday(text, rec_dt, binding, bind_calendar=bind_calendar)
+
+
+def _intraday(
+    text: str, rec_dt: datetime, binding: _CalendarClock | None, *, bind_calendar: bool | None = None,
+) -> datetime | None:
+    if bind_calendar is None:
+        bind_calendar = calendar_bind_enabled()
     if _PAST_DURATION_RE.search(text):
         return None
+    if binding:
+        if binding.day is None or binding.day_only:
+            return None
+        return _wall_clock(text, rec_dt, binding, bind_calendar=bind_calendar)
 
     # 1. English compound relative duration ("2 hours and 30 minutes")
     m = _EN_DUR_COMPOUND_RE.search(text)
@@ -610,10 +891,23 @@ def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
             if mv is not None and 5 <= mv <= 24 * 60:
                 return rec_dt + timedelta(minutes=mv)
 
+    return _wall_clock(text, rec_dt, None, bind_calendar=bind_calendar)
+
+
+def _wall_clock(
+    sentence: str, rec_dt: datetime, binding: _CalendarClock | None, *, bind_calendar: bool,
+) -> datetime | None:
+    text = binding.clause if binding else sentence
+    anchor = binding.day if binding else rec_dt.date()
+    if anchor is None:
+        return None
     # 4. Midnight / Noon
     m = _EN_MIDNIGHT_NOON_RE.search(text)
     if m:
         kw = m.group("kw").lower()
+        if binding:
+            cand = datetime.combine(anchor, dt_time(0 if kw == "midnight" else 12), tzinfo=rec_dt.tzinfo)
+            return cand if cand > rec_dt + timedelta(minutes=4) else None
         if kw == "midnight":
             next_day = rec_dt.date() + timedelta(days=1)
             return datetime.combine(next_day, dt_time(0, 0), tzinfo=rec_dt.tzinfo)
@@ -635,9 +929,9 @@ def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
                     hh += 12
                 elif ap == "am" and hh == 12:
                     hh = 0
-                cand = datetime.combine(rec_dt.date(), dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
+                cand = datetime.combine(anchor, dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
                 if cand <= rec_dt + timedelta(minutes=4):
-                    if re.search(r"\b(?:tomorrow|next\s+day)\b", text, re.I):
+                    if not binding and re.search(r"\b(?:tomorrow|next\s+day)\b", text, re.I):
                         cand = cand + timedelta(days=1)
                     else:
                         return None
@@ -647,9 +941,9 @@ def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
     if m:
         hh = int(m.group("h"))
         mm = int(m.group("m"))
-        cand = datetime.combine(rec_dt.date(), dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
+        cand = datetime.combine(anchor, dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
         if cand <= rec_dt + timedelta(minutes=4):
-            if re.search(r"\b(?:tomorrow|next\s+day)\b", text, re.I):
+            if not binding and re.search(r"\b(?:tomorrow|next\s+day)\b", text, re.I):
                 cand = cand + timedelta(days=1)
             else:
                 return None
@@ -657,7 +951,20 @@ def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
 
     # 6. Chinese explicit clock time ("下午三点", "今晚8点半")
     m = _ZH_CLOCK_RE.search(text)
-    if m and _PROSPECTIVE_COMMITMENT_RE.search(text):
+    if m and _PROSPECTIVE_COMMITMENT_RE.search(sentence):
+        # Do not rewrite undated narrative fragments or fill their missing
+        # precision. A bound event or a direct request is required.
+        if bind_calendar and (binding or _EXPLICIT_REMIND_RE.search(sentence)):
+            from .calendar_event import ZH_WALL, interpreted
+
+            token = ZH_WALL.search(text)
+            clock = interpreted(token) if token else None
+            if clock is None:
+                return None
+            if not binding and (token["p"] in ("明早", "明晚") or "明天" in text):
+                anchor += timedelta(days=1)
+            cand = datetime.combine(anchor, clock, tzinfo=rec_dt.tzinfo)
+            return cand if cand > rec_dt + timedelta(minutes=4) else None
         period = m.group("period") or ""
         hh_raw = m.group("h")
         hh = int(hh_raw) if hh_raw.isdigit() else _parse_cn_int(hh_raw)
@@ -677,8 +984,8 @@ def _resolve_intraday_due(text: str, rec_dt: datetime) -> datetime | None:
             if period in ("下午", "傍晚", "晚上", "今晚", "明晚") and 1 <= hh <= 11:
                 hh += 12
             if 0 <= hh <= 23 and 0 <= mm <= 59:
-                day_off = 1 if period in ("明早", "明晚") or "明天" in text else 0
-                cand = datetime.combine(rec_dt.date() + timedelta(days=day_off), dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
+                day_off = 1 if not binding and (period in ("明早", "明晚") or "明天" in text) else 0
+                cand = datetime.combine(anchor + timedelta(days=day_off), dt_time(hh, mm), tzinfo=rec_dt.tzinfo)
                 if cand > rec_dt + timedelta(minutes=4):
                     return cand
 
@@ -740,7 +1047,7 @@ class DueRowParser:
         self._memo = lru_cache(maxsize=16384)(self._parse)
 
     def prepare(
-        self, rec: Mapping[str, Any],
+        self, rec: Mapping[str, Any], *, bind_calendar: bool | None = None,
     ) -> tuple[_Invalidation | None, _Candidate | None, tuple[str, ...]]:
         """Prepare a row without consulting other rows, the request clock, or permissions."""
         user = str(rec.get("user") or rec.get("user_text") or "").strip()
@@ -754,13 +1061,19 @@ class DueRowParser:
             explicit += (target,)
         # Which records are affected is determined on replay, not stored in the memo.
         parse = self._memo if isinstance(raw_time, str) else self._parse
-        change, candidate = parse(primary, assistant, raw_time, bool(rec.get("date_only")), op, bool(explicit))
+        change, candidate = parse(
+            primary, assistant, raw_time, bool(rec.get("date_only")), op, bool(explicit),
+            calendar_bind_enabled() if bind_calendar is None else bind_calendar,
+        )
         return change, candidate, explicit
 
     @staticmethod
     def _parse(
         primary_txt: str, asst_txt: str, raw_time: Any, date_only: bool, op: str, has_targets: bool,
+        bind_calendar: bool = False,
     ) -> tuple[_Invalidation | None, _Candidate | None]:
+        # Legacy six-argument callers parse the original grammar. prepare()
+        # always passes the request's explicit mode as part of its cache key.
         if not primary_txt and not asst_txt:
             return None, None
         rec_dt = _parse_iso_dt(raw_time)
@@ -786,11 +1099,17 @@ class DueRowParser:
                 "cancelled" if is_cancel else "superseded",
                 rec_dt.timestamp(),
                 frozenset(_extract_content_tokens(inv_txt)) if allow_implicit else frozenset(),
-                frozenset(d.isoformat() for d in _resolve_dates_extended(inv_txt, rec_dt)) if allow_implicit else frozenset(),
+                frozenset(d.isoformat() for d in _resolve_dates_extended(
+                    inv_txt, rec_dt, bind_calendar=bind_calendar,
+                )) if allow_implicit else frozenset(),
                 allow_implicit=allow_implicit,
             )
             if is_cancel and not is_resched:
                 return change, None
+
+        # A timeless cancellation or explicit target still invalidates older
+        # entries. Only the search for a new due candidate may skip a sentence.
+        prefilter = os.getenv("STENO_353_DUE_PREFILTER") == "1"
 
         # Extract at most 1 highest-confidence DueEntry across sentences
         best_entry: _Candidate | None = None
@@ -800,13 +1119,18 @@ class DueRowParser:
         if asst_txt:
             sources.append(("assistant", asst_txt))
 
+        user_calendar = False
         for role, full_txt in sources:
-            if best_entry is not None and best_entry.confidence >= 0.90:
+            # A bound user day may be below 0.90 after the 18 h fallback. Do not
+            # let a shorter, dateless assistant echo turn it back into today's alarm.
+            if user_calendar or (best_entry is not None and best_entry.confidence >= 0.90):
                 break
             sents = [s.strip() for s in _SENT_SPLIT_RE.split(full_txt) if s.strip()]
             for s in sents:
                 # Assistant turns only count if explicitly confirming a commitment/reminder.
                 if role == "assistant" and not re.search(r"(?:答应|提醒你|记下来|帮你记|备忘|noted|remind\s+you)", s, re.I):
+                    continue
+                if prefilter and not _may_resolve_due(s):
                     continue
                 strict_cue = bool(_STRICT_SCHED_RE.search(s))
                 rescheduled = bool(_RESCHEDULE_CUE_RE.search(s))
@@ -827,7 +1151,16 @@ class DueRowParser:
                     continue
 
                 # 1. Try intraday minute-level due time first
-                intraday_dt = None if date_only else _resolve_intraday_due(s, rec_dt)
+                binding = _calendar_clock(s, rec_dt) if bind_calendar else None
+                if (bind_calendar and role == "user" and (binding or _DAY_AFTER_TOMORROW.search(s))
+                        and _EXPLICIT_REMIND_RE.search(s)):
+                    user_calendar = True
+                if binding and binding.day is None:
+                    continue
+                summary = binding.clause if binding and binding.owner_only else s
+                intraday_dt = None if date_only else _resolve_intraday_due(
+                    s, rec_dt, binding=binding, bind_calendar=bind_calendar,
+                )
                 if intraday_dt is not None:
                     delta_h = (intraday_dt - rec_dt).total_seconds() / 3600.0
                     # Intraday granularity if within 18 hours (covers same-day + overnight countdowns)
@@ -839,7 +1172,7 @@ class DueRowParser:
                             cand_e = _Candidate(
                                 due_ts_epoch=intraday_dt.timestamp(),
                                 granularity="minute",
-                                action_summary=s[:80],
+                                action_summary=summary[:80],
                                 rec_ts_epoch=rec_dt.timestamp(),
                                 due_date_iso=intraday_dt.date().isoformat(),
                                 due_iso=intraday_dt.strftime("%Y-%m-%dT%H:%M"),
@@ -865,7 +1198,9 @@ class DueRowParser:
                         continue
                 elif not has_strict and not _PROSPECTIVE_COMMITMENT_RE.search(s):
                     continue
-                cand_dates = _resolve_dates_extended(s, rec_dt)
+                cand_dates = [binding.day] if binding else _resolve_dates_extended(
+                    s, rec_dt, bind_calendar=bind_calendar,
+                )
                 if cand_dates:
                     min_delta = 1 if has_strict else 2
                     future_dates = [
@@ -883,7 +1218,7 @@ class DueRowParser:
                     cand_e = _Candidate(
                         due_ts_epoch=day_dt.timestamp(),
                         granularity="day",
-                        action_summary=s[:80],
+                        action_summary=summary[:80],
                         rec_ts_epoch=rec_dt.timestamp(),
                         due_date_iso=target_d.isoformat(),
                         due_iso=target_d.isoformat(),
@@ -1009,12 +1344,14 @@ class DueTimeIndex:
                 self._sorted_dirty = True
         return max_prev_ver
 
-    def ingest_record(self, rec: Mapping[str, Any], *, parser: DueRowParser | None = None) -> DueEntry | None:
+    def ingest_record(
+        self, rec: Mapping[str, Any], *, parser: DueRowParser | None = None, bind_calendar: bool | None = None,
+    ) -> DueEntry | None:
         """Replay one visible row. Only this snapshot owns mutable versions, matches and status."""
         rid = str(rec.get("id") or rec.get("record_id") or "")
         if not rid or rec.get("revoked") or rec.get("_REVOKED") or rec.get("authorized") is False:
             return None
-        change, candidate, targets = (parser or DueRowParser()).prepare(rec)
+        change, candidate, targets = (parser or DueRowParser()).prepare(rec, bind_calendar=bind_calendar)
 
         raw_sturn = rec.get("source_turn")
         source_turn = int(raw_sturn) if isinstance(raw_sturn, int) and not isinstance(raw_sturn, bool) else None
@@ -1062,8 +1399,12 @@ class DueTimeIndex:
         self._sorted_dirty = True
         return entry
 
-    def ingest_records(self, records: Sequence[Mapping[str, Any]], *, parser: DueRowParser | None = None) -> None:
+    def ingest_records(
+        self, records: Sequence[Mapping[str, Any]], *, parser: DueRowParser | None = None, bind_calendar: bool | None = None,
+    ) -> None:
         """Ingest one already-authorized prefix, in chronological order."""
+        if bind_calendar is None:
+            bind_calendar = calendar_bind_enabled()
         ordered = sorted(
             records,
             key=lambda r: (
@@ -1074,7 +1415,7 @@ class DueTimeIndex:
         )
         parser = parser or DueRowParser()
         for rec in ordered:
-            self.ingest_record(rec, parser=parser)
+            self.ingest_record(rec, parser=parser, bind_calendar=bind_calendar)
         self._rebuild_sorted_arrays()
 
     def query(
@@ -1084,12 +1425,12 @@ class DueTimeIndex:
         query_text: str = "",
         intraday_past_min: int = 15,
         intraday_future_min: int = 30,
-        top_k: int = 3,
+        top_k: int | None = 3,
         revoked_ids: set[str] | frozenset[str] = frozenset(),
         exclude_ids: set[str] | frozenset[str] = frozenset(),
         include_conflict_dates: bool = True,
     ) -> list[tuple[DueEntry, str]]:
-        """O(log N) range query returning at most Top-3 active due entries + formatted clue string."""
+        """O(log N) range query returning active entries with formatted clues (default top 3; None for policy filtering)."""
         if self._sorted_dirty:
             self._rebuild_sorted_arrays()
 
@@ -1163,7 +1504,7 @@ class DueTimeIndex:
         hits.sort(
             key=lambda x: (-x[0], -x[1].rec_ts_epoch, 0 if x[1].source_turn is None else 1, x[1].record_id)
         )
-        limit = max(1, top_k)
+        limit = len(hits) if top_k is None else max(1, top_k)
         out: list[tuple[DueEntry, str]] = []
         # Deduplicate derived notes (explicit source_turn) against their parent turn in the same
         # session or duplicate notes from the same source_turn, without collapsing distinct
@@ -1199,11 +1540,15 @@ def apply_due_time_boost(
     scores: Mapping[str, float],
     *,
     exclude_ids: set[str] | frozenset[str] = frozenset(),
+    gate=None,
+    bypass_score_overwrite: bool = False,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Add up to three due records to the primary query's scores and date clues.
 
     Preserve the input map. Never substitute the machine clock when replaying
-    history without a valid timestamp.
+    history without a valid timestamp. When `bypass_score_overwrite=True` (Unified
+    5-Track T4B bypass mode), computes exact `clues` without overwriting `ranked`
+    with `peak + 0.50`.
     """
     ranked = dict(scores)
     clues: dict[str, str] = {}
@@ -1211,8 +1556,34 @@ def apply_due_time_boost(
     if clock is None or not 1 < clock.year < 9998:
         return ranked, clues
     peak = max(ranked.values(), default=1.0)
-    for rank, (entry, clue) in enumerate(index.query(clock, query_text=query, top_k=3, exclude_ids=exclude_ids)):
+    from .clockwork_gate import ClockGate, event_key
+
+    gate = gate or ClockGate.create(query, clock)
+    full = gate is not None and gate.arm == "full"
+    seen = set()
+    # In full mode skip weak/duplicate hits before filling the active quota.
+    if full and gate.muted:
+        return ranked, clues
+    if bypass_score_overwrite:
+        from .five4_engine import is_distress_or_venting
+
+        if is_distress_or_venting(query or "") or (gate is not None and gate.muted):
+            return ranked, clues
+    for entry, clue in index.query(clock, query_text=query, top_k=None if full else 3, exclude_ids=exclude_ids):
         rid = entry.record_id
-        ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
+        if gate:
+            record = gate.by_id.get(rid)
+            source = None if record else datetime.fromtimestamp(entry.rec_ts_epoch, clock.tzinfo)
+            decision = gate.decide(clue, record, entry.status, source=source)
+            if full:
+                key = event_key(clue)
+                if not decision.allow_retrieval_boost or key in seen:
+                    continue
+                seen.add(key)
+        rank = len(clues)
+        if not bypass_score_overwrite:
+            ranked[rid] = max(ranked.get(rid, 0.0), peak + 0.50 - 0.01 * rank)
         clues[rid] = clue
+        if full and len(clues) >= gate.limit:
+            break
     return ranked, clues

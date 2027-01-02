@@ -63,6 +63,8 @@ class _InFlightV12Build:
 
 _V12_SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], _CachedV12Snapshot] = OrderedDict()
 _V12_SNAPSHOT_INFLIGHT: dict[tuple[Any, ...], _InFlightV12Build] = {}
+_UNIFIED_SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], _CachedV12Snapshot] = OrderedDict()
+_UNIFIED_SNAPSHOT_INFLIGHT: dict[tuple[Any, ...], _InFlightV12Build] = {}
 _V12_SNAPSHOT_CACHE_EPOCH: int = 0
 _V12_SNAPSHOT_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "evictions": 0, "coalesced": 0}
 _VEC_DIGEST_CACHE_MAXSIZE = 32768
@@ -83,11 +85,12 @@ def get_v12_adapter() -> ReMeTwinWakeV12Adapter:
 
 
 def clear_v12_snapshot_cache() -> None:
-    """Clear the process-wide V12 index snapshot LRU cache."""
+    """Clear the process-wide V12 & Unified5 index snapshot LRU caches."""
     global _V12_SNAPSHOT_CACHE_EPOCH
     with _SNAPSHOT_CACHE_LOCK:
         _V12_SNAPSHOT_CACHE_EPOCH += 1
         _V12_SNAPSHOT_CACHE.clear()
+        _UNIFIED_SNAPSHOT_CACHE.clear()
         _V12_SNAPSHOT_CACHE_STATS["hits"] = 0
         _V12_SNAPSHOT_CACHE_STATS["misses"] = 0
         _V12_SNAPSHOT_CACHE_STATS["evictions"] = 0
@@ -237,29 +240,68 @@ def _compute_evidence_snapshot_key(
     *,
     now_utc: datetime,
     q_dim: int | None,
+    cutoff_turn: int | None = None,
 ) -> tuple[str, int | None, str, bool, bool, bool, bool]:
-    """Build a strict content+scope+vector+date+mode fingerprint for visible `evidence`."""
+    """Build a strict content+scope+vector+date+mode+cutoff+session-tail+v4 fingerprint for visible `evidence`."""
     from ._p0b1_tracks import is_fix4_lex_graph_enabled, is_frontier_enabled, is_p0b1_enabled, is_rc2_enabled
 
     h = blake2b(digest_size=24)
-    h.update(f"{len(evidence)}|{q_dim}|".encode("ascii"))
+    h.update(f"{len(evidence)}|{q_dim}|{cutoff_turn}|".encode("ascii"))
     include_vecs = q_dim is not None
+    # Track per-session last visible turn coordinate to prevent mid-session cutoff centroid cross-talk
+    sess_last_coord: dict[str, tuple[int, str, str]] = {}
+
     for cid, entry in evidence.items():
         h.update(b"\x1e")
-        h.update(str(cid).encode("utf-8", errors="replace"))
+        cid_s = str(cid)
+        h.update(cid_s.encode("utf-8", errors="replace"))
         source = getattr(entry, "source", None)
-        path = str(source.get("path", "")) if isinstance(source, Mapping) else ""
+        is_src_map = isinstance(source, Mapping)
+        path = str(source.get("path", "")) if is_src_map else ""
         h.update(b"\x1f")
         h.update(path.encode("utf-8", errors="replace"))
         first_time = getattr(entry, "first_time", None)
         last_time = getattr(entry, "last_time", None)
+        ft_iso = _format_utc_iso(first_time) if isinstance(first_time, datetime) else ""
+        lt_iso = _format_utc_iso(last_time) if isinstance(last_time, datetime) else ""
         h.update(b"\x1f")
-        if isinstance(first_time, datetime):
-            h.update(_format_utc_iso(first_time).encode("ascii"))
+        if ft_iso:
+            h.update(ft_iso.encode("ascii"))
         h.update(b"\x1f")
-        if isinstance(last_time, datetime):
-            h.update(_format_utc_iso(last_time).encode("ascii"))
-        utterances = source.get("utterances") if isinstance(source, Mapping) else None
+        if lt_iso:
+            h.update(lt_iso.encode("ascii"))
+
+        # Resolve session & turn coordinate + hash v4 metadata fields
+        sess_val = ""
+        turn_val = -1
+        if is_src_map:
+            for _sk in ("session", "session_id", "conversation_id"):
+                _sv = source.get(_sk)
+                if isinstance(_sv, str) and _sv.strip():
+                    sess_val = _sv.strip()
+                    break
+            raw_t = source.get("turn")
+            if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+                turn_val = raw_t
+        if not sess_val:
+            sess_val = path.strip() or cid_s
+        coord = (turn_val, lt_iso or ft_iso, cid_s)
+        prev_coord = sess_last_coord.get(sess_val)
+        if prev_coord is None or coord > prev_coord:
+            sess_last_coord[sess_val] = coord
+
+        chunk = getattr(entry, "chunk", None)
+        meta = getattr(chunk, "metadata", None) if chunk is not None else None
+        is_meta_map = isinstance(meta, Mapping)
+        for v4_k in ("ev", "v4_ev", "ot", "due", "fc", "publish_seq", "origin_turn", "source_turn", "_note_body", "turn"):
+            mv = meta.get(v4_k) if is_meta_map else None
+            sv = source.get(v4_k) if is_src_map else None
+            val = mv if mv is not None else sv
+            if val is not None:
+                h.update(b"\x1b")
+                h.update(f"{v4_k}={val!r}".encode("utf-8", errors="replace"))
+
+        utterances = source.get("utterances") if is_src_map else None
         if isinstance(utterances, Sequence):
             for utt in utterances:
                 if not isinstance(utt, Mapping):
@@ -272,8 +314,13 @@ def _compute_evidence_snapshot_key(
             h.update(b"\x1c")
             h.update(str(getattr(entry, "body", "") or "").encode("utf-8", errors="replace"))
         if include_vecs:
-            chunk = getattr(entry, "chunk", None)
             _hash_embedding(h, getattr(chunk, "embedding", None))
+
+    # Hash per-session last visible turn summary
+    for sess_k in sorted(sess_last_coord.keys()):
+        h.update(b"\x1a")
+        h.update(f"{sess_k}:{sess_last_coord[sess_k]!r}".encode("utf-8", errors="replace"))
+
     return (
         h.hexdigest(),
         q_dim,
@@ -541,12 +588,15 @@ def _get_or_build_v12_snapshot(
     *,
     now: datetime,
     q_vec: Any,
+    cutoff_turn: int | None = None,
 ) -> tuple[_CachedV12Snapshot, list[float] | None, str, bool]:
     now_utc = _to_utc(now)
     now_str = _format_utc_iso(now_utc)
     clean_q_vec = _coerce_finite_vec(q_vec)
     q_dim = len(clean_q_vec) if clean_q_vec is not None else None
-    cache_key = _compute_evidence_snapshot_key(evidence, now_utc=now_utc, q_dim=q_dim)
+    cache_key = _compute_evidence_snapshot_key(
+        evidence, now_utc=now_utc, q_dim=q_dim, cutoff_turn=cutoff_turn
+    )
 
     # Singleflight per cache_key: different snapshots never block each other,
     # concurrent identical-snapshot misses share one build, and failures/cancellations
@@ -617,6 +667,184 @@ def _get_or_build_v12_snapshot(
                 inflight.event.set()
 
 
+def _build_unified_v12_snapshot(
+    evidence: Mapping[str, Any],
+    *,
+    now: datetime,
+    q_vec: Any,
+    cutoff_turn: int | None = None,
+) -> tuple[_CachedV12Snapshot, list[float] | None, str]:
+    """Project L0-authorized `evidence` into a `UnifiedRecallIndex` snapshot carrying v4 & note metadata."""
+    from .unified_recall import UnifiedRecallIndex
+
+    now_utc = _to_utc(now)
+    now_str = _format_utc_iso(now_utc)
+    clean_q_vec = _coerce_finite_vec(q_vec)
+    turns, turn_vecs, eff_q_vec, tid_to_cid, cid_to_tid, built_now_str, has_clamped_time = (
+        _project_evidence_for_snapshot(
+            evidence,
+            now_utc=now_utc,
+            clean_q_vec=clean_q_vec,
+        )
+    )
+    # Enrich projected turns with v4 metadata, orig_turn, and unsigned-note markers for T3/T1 safety
+    for tid, (cid, entry) in enumerate(evidence.items(), start=1):
+        t = turns[tid - 1]
+        source = getattr(entry, "source", None)
+        if not isinstance(source, Mapping):
+            source = {}
+        chunk = getattr(entry, "chunk", None)
+        meta = getattr(chunk, "metadata", None) if chunk is not None else {}
+        if not isinstance(meta, Mapping):
+            meta = {}
+        path = str(source.get("path") or (getattr(chunk, "path", "") if chunk is not None else ""))
+        t["path"] = path
+        if is_daily_index_path(path):
+            t["is_daily_index"] = True
+        utts = source.get("utterances") or ()
+        is_unsigned = bool(
+            path.lower().endswith(".md")
+            and (
+                not utts
+                or all(isinstance(u, Mapping) and u.get("speaker") is None for u in utts)
+            )
+        )
+        if is_unsigned or meta.get("_note_body") or source.get("_note_body"):
+            t["_note_body"] = True
+        orig_t = source.get("turn")
+        if isinstance(orig_t, int) and not isinstance(orig_t, bool):
+            t["orig_turn"] = orig_t
+            t["turn"] = orig_t
+        sl = source.get("start_line")
+        if isinstance(sl, int) and not isinstance(sl, bool):
+            t["start_line"] = sl
+        for v4_k in ("ev", "v4_ev", "ot", "due", "fc", "publish_seq", "origin_turn", "source_turn", "schema_version"):
+            val = meta.get(v4_k) if meta.get(v4_k) is not None else source.get(v4_k)
+            if val is not None:
+                t[v4_k] = val
+
+    u_index = UnifiedRecallIndex(turns, turn_vecs)
+    # Expose `turn_vecs` on the index object for SinglePoolPriorScorer Pool construction
+    u_index.turn_vecs = turn_vecs  # type: ignore[attr-defined]
+    snapshot = _CachedV12Snapshot(
+        mp_index=u_index,  # type: ignore[arg-type]
+        tid_to_cid=tid_to_cid,
+        cid_to_tid=cid_to_tid,
+        has_dense_vecs=turn_vecs is not None,
+        built_now_utc=now_utc,
+        built_now_str=built_now_str,
+        has_clamped_time=has_clamped_time,
+    )
+    return snapshot, eff_q_vec, now_str
+
+
+def _get_or_build_unified_v12_snapshot(
+    evidence: Mapping[str, Any],
+    *,
+    now: datetime,
+    q_vec: Any,
+    cutoff_turn: int | None = None,
+) -> tuple[_CachedV12Snapshot, list[float] | None, str, bool]:
+    """Process-wide singleflight LRU cache for `UnifiedRecallIndex` with safe Layer-3 prefix seeding.
+
+    - Exact corpus/cutoff hit -> O(1) return (0 ms rebuild).
+    - Monotonic prefix append (e.g. live chat growing turn-by-turn) -> seeds the previous verified
+      `_UnifiedVerifiedSnapshot` into the new `UnifiedRecallIndex`, where `can_prefix_reuse_for()`
+      cryptographically validates every prefix turn/vector/timestamp before O(Delta) incremental reuse.
+    - Any edit, revocation, reschedule, or mismatch falls back cleanly to a full rebuild.
+    """
+    now_utc = _to_utc(now)
+    now_str = _format_utc_iso(now_utc)
+    clean_q_vec = _coerce_finite_vec(q_vec)
+    q_dim = len(clean_q_vec) if clean_q_vec is not None else None
+    cache_key = ("unified5",) + _compute_evidence_snapshot_key(
+        evidence, now_utc=now_utc, q_dim=q_dim, cutoff_turn=cutoff_turn
+    )
+
+    while True:
+        inflight: _InFlightV12Build | None = None
+        is_builder = False
+        build_epoch = 0
+        prefix_seed_snap = None
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _UNIFIED_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None and _snapshot_time_ok(cached, now_utc, now_str):
+                _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                _V12_SNAPSHOT_CACHE_STATS["hits"] += 1
+                eff_q_vec = clean_q_vec if cached.has_dense_vecs else None
+                return cached, eff_q_vec, now_str, True
+
+            existing_inflight = _UNIFIED_SNAPSHOT_INFLIGHT.get(cache_key)
+            if existing_inflight is not None:
+                inflight = existing_inflight
+            else:
+                build_epoch = _V12_SNAPSHOT_CACHE_EPOCH
+                inflight = _InFlightV12Build(event=threading.Event())
+                _UNIFIED_SNAPSHOT_INFLIGHT[cache_key] = inflight
+                is_builder = True
+                # Look for the largest strictly shorter cached unified snapshot as a Layer-3 prefix seed
+                ev_len = len(evidence)
+                best_n = 0
+                for prev_cached in reversed(_UNIFIED_SNAPSHOT_CACHE.values()):
+                    prev_n = len(prev_cached.tid_to_cid)
+                    if best_n < prev_n < ev_len:
+                        prev_idx = prev_cached.mp_index
+                        prev_lock = getattr(prev_idx, "_lock", None)
+                        prev_sc = getattr(prev_idx, "_snapshot_cache", None)
+                        if prev_lock is not None and prev_sc:
+                            with prev_lock:
+                                for vsnap in reversed(prev_sc.values()):
+                                    if getattr(vsnap, "n_docs", 0) == prev_n:
+                                        prefix_seed_snap = vsnap
+                                        best_n = prev_n
+                                        break
+
+        if not is_builder and inflight is not None:
+            inflight.event.wait()
+            snap = inflight.snapshot
+            if snap is not None and _snapshot_time_ok(snap, now_utc, now_str):
+                with _SNAPSHOT_CACHE_LOCK:
+                    if _UNIFIED_SNAPSHOT_CACHE.get(cache_key) is snap:
+                        _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                    _V12_SNAPSHOT_CACHE_STATS["hits"] += 1
+                    _V12_SNAPSHOT_CACHE_STATS["coalesced"] += 1
+                eff_q_vec = clean_q_vec if snap.has_dense_vecs else None
+                return snap, eff_q_vec, now_str, True
+            continue
+
+        try:
+            snapshot, eff_q_vec, built_now_str = _build_unified_v12_snapshot(
+                evidence,
+                now=now,
+                q_vec=q_vec,
+                cutoff_turn=cutoff_turn,
+            )
+            if prefix_seed_snap is not None and hasattr(snapshot.mp_index, "seed_prefix_snapshot"):
+                snapshot.mp_index.seed_prefix_snapshot(prefix_seed_snap)
+        except BaseException as exc:
+            if inflight is not None:
+                inflight.error = exc
+            raise
+        else:
+            with _SNAPSHOT_CACHE_LOCK:
+                _V12_SNAPSHOT_CACHE_STATS["misses"] += 1
+                if _V12_SNAPSHOT_CACHE_EPOCH == build_epoch:
+                    _UNIFIED_SNAPSHOT_CACHE[cache_key] = snapshot
+                    _UNIFIED_SNAPSHOT_CACHE.move_to_end(cache_key)
+                    while len(_UNIFIED_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
+                        _UNIFIED_SNAPSHOT_CACHE.popitem(last=False)
+                        _V12_SNAPSHOT_CACHE_STATS["evictions"] += 1
+            if inflight is not None:
+                inflight.snapshot = snapshot
+            return snapshot, eff_q_vec, built_now_str, False
+        finally:
+            if inflight is not None:
+                with _SNAPSHOT_CACHE_LOCK:
+                    if _UNIFIED_SNAPSHOT_INFLIGHT.get(cache_key) is inflight:
+                        _UNIFIED_SNAPSHOT_INFLIGHT.pop(cache_key, None)
+                inflight.event.set()
+
+
 def _make_trace(
     *,
     v12_enabled: bool,
@@ -654,6 +882,44 @@ def _resolve_adagres_alpha(env: Mapping[str, str] | None = None) -> float:
         return 0.20
 
 
+_AGG_INTENT_QUERY_RE = re.compile(
+    r"(?:所有|全部|一共|总共|合计|总计|几次|多少次|多少|哪些|分别|汇总|总结|列出|清单|盘点|"
+    r"每次|历次|各次|都有哪些|都做过|都买过|都去过|统计|"
+    r"\b(?:how\s+many|all\s+the|every\s+time|list\s+all|total|sum\s+up|count|each\s+time|aggregate|summarize\s+all)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_aggregate_query_intent(query: str | None) -> bool:
+    return bool(query and _AGG_INTENT_QUERY_RE.search(query))
+
+
+def _is_upstream_cross_day_enabled(query: str | None = None) -> bool:
+    raw_up = os.getenv("STENO_354_ADAGRES_CROSS_DAY_UPSTREAM")
+    if raw_up is not None and raw_up.strip():
+        on = raw_up.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        on = os.getenv("STENO_354_ADAGRES_CROSS_DAY_EXEMPT", "0").strip().lower() in {"1", "true", "yes", "on"}
+    if not on:
+        return False
+    agg_only = os.getenv("STENO_354_ADAGRES_AGG_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}
+    if agg_only:
+        return _is_aggregate_query_intent(query)
+    return True
+
+
+def _is_cand_correction_pair(ca: Mapping[str, Any], cb: Mapping[str, Any]) -> bool:
+    sa = ca.get("supersedes_ids") or ()
+    sb = cb.get("supersedes_ids") or ()
+    if not sa and not sb:
+        return False
+    id_a = {str(x) for x in (ca.get("id"), ca.get("root_id"), ca.get("tid"), f"t{ca.get('tid')}") if x is not None}
+    id_b = {str(x) for x in (cb.get("id"), cb.get("root_id"), cb.get("tid"), f"t{cb.get('tid')}") if x is not None}
+    if any(str(x) in id_b for x in sa) or any(str(x) in id_a for x in sb):
+        return True
+    return False
+
+
 def _apply_adagres_dedup(
     candidates: Sequence[Mapping[str, Any]] | None,
     scores: Sequence[float] | None,
@@ -661,6 +927,8 @@ def _apply_adagres_dedup(
     *,
     top_k: int,
     alpha: float,
+    correction_protect: bool = False,
+    query: str = "",
 ) -> list[int] | None:
     """Apply closed-form AdaGReS semantic redundancy penalty over V12 candidates (pure CPU, O(KN))."""
     if alpha <= 0.0 or top_k <= 1 or candidates is None or scores is None:
@@ -707,6 +975,38 @@ def _apply_adagres_dedup(
         if beta <= 1e-9:
             return tids[:top_k]
 
+        cross_day_on = _is_upstream_cross_day_enabled(query)
+        cross_day_scale = 0.35
+        ord_cands = [candidates[int(i)] for i in order] if (cross_day_on or correction_protect) else []
+        if cross_day_on:
+            raw_sc = os.getenv("STENO_354_ADAGRES_CROSS_DAY_SCALE")
+            if raw_sc is not None and raw_sc.strip():
+                try:
+                    sc_v = float(raw_sc.strip())
+                    if math.isfinite(sc_v):
+                        cross_day_scale = max(0.0, min(1.0, sc_v))
+                except ValueError:
+                    pass
+            sess_list = [str(c.get("session") or c.get("session_id") or "").strip() for c in ord_cands]
+            day_list: list[str] = []
+            for c in ord_cands:
+                raw_d = str(c.get("date") or c.get("timestamp") or c.get("time") or "").strip()[:10]
+                if len(raw_d) == 10 and raw_d[4] == "-" and raw_d[7] == "-":
+                    try:
+                        date.fromisoformat(raw_d)
+                        day_list.append(raw_d)
+                    except ValueError:
+                        day_list.append("")
+                else:
+                    day_list.append("")
+            text_list = [str(c.get("user") or c.get("text") or "").strip() for c in ord_cands]
+            compact_list = ["".join(t.casefold().split()) for t in text_list]
+            tok_list = [
+                set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", t.casefold()))
+                for t in text_list
+            ]
+
+        has_any_supersedes = bool(correction_protect and any(c.get("supersedes_ids") for c in ord_cands))
         limit = min(int(top_k), n)
         used = np.zeros(n, dtype=bool)
         max_sim = np.zeros(n, dtype=np.float32)
@@ -720,7 +1020,37 @@ def _apply_adagres_dedup(
                 best = int(np.argmax(vals))
             chosen.append(tids[best])
             used[best] = True
-            np.maximum(max_sim, sim_mat[:, best], out=max_sim)
+            if (not cross_day_on or cross_day_scale >= 1.0) and not has_any_supersedes:
+                np.maximum(max_sim, sim_mat[:, best], out=max_sim)
+            else:
+                col = sim_mat[:, best].copy()
+                if has_any_supersedes:
+                    cb_obj = ord_cands[best]
+                    for ci in range(n):
+                        if not used[ci] and _is_cand_correction_pair(ord_cands[ci], cb_obj):
+                            col[ci] = np.float32(0.0)
+                if cross_day_on and cross_day_scale < 1.0:
+                    sb = sess_list[best]
+                    db = day_list[best]
+                    cb = compact_list[best]
+                    tb = tok_list[best]
+                    if sb and db:
+                        for ci in range(n):
+                            if used[ci] or col[ci] <= 0.0:
+                                continue
+                            sc = sess_list[ci]
+                            dc = day_list[ci]
+                            if sc and dc and sc != sb and dc != db:
+                                s_val = float(col[ci])
+                                near_dup = s_val >= 0.985 or (bool(cb) and compact_list[ci] == cb)
+                                if not near_dup and tb and tok_list[ci]:
+                                    inter = len(tb & tok_list[ci])
+                                    union = len(tb | tok_list[ci])
+                                    if union > 0 and (inter / union) >= 0.80:
+                                        near_dup = True
+                                if not near_dup:
+                                    col[ci] = np.float32(s_val * cross_day_scale)
+                np.maximum(max_sim, col, out=max_sim)
         return chosen
     except Exception:
         return None
@@ -838,6 +1168,7 @@ def run_v12_retrieval_bridge(
                 getattr(snapshot.mp_index, "_raw_turn_vecs", None),
                 top_k=retrieve_top_k,
                 alpha=adagres_alpha,
+                query=query,
             )
             if deduped_tids:
                 raw_top_tids = deduped_tids

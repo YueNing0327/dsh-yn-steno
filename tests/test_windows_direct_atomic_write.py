@@ -454,7 +454,7 @@ class TestWindowsDirectAtomicWrite(unittest.TestCase):
         vendored_models = (vendor_root / "steno_direct" / "models.py").read_bytes().replace(b"\r\n", b"\n")
         self.assertEqual(
             sha256(vendored_models).hexdigest(),
-            "55b05e959077768ca510c0f148a439a449eb2b1021fc528a6014b93a8af2a182",
+            "517a097ae7c4537266dc7ef5b2835c35dbe19b059798c4e9ac90b329f043f97b",
         )
         if backend_src.exists() or adapter_src.exists():
             backend_models = (backend_src / "models.py").read_bytes().replace(b"\r\n", b"\n")
@@ -479,14 +479,14 @@ class TestWindowsDirectAtomicWrite(unittest.TestCase):
 
         # 3. Every non-models.py sync source must keep its pinned SHA-256 and match disk.
         expected_unchanged_hashes = {
-            "steno_direct/ingest.py": "f1b0c2c5a659950899d660594ea462b03ebfb76e92188a4f2cc95522aa2efed1",
+            "steno_direct/ingest.py": "614b71cfc41aa8ff7d13b8d841e3fd835eed927bf38b520467639a32bbf915e0",
             "steno_direct/queue.py": "118bab25eddfa20ed12d8e232ad898dfc64d0cd454618f943f8057852ac54abd",
             "steno_direct/reextract.py": "cbda96b146688712ec1f81f348d4e4aefd151d902ec157693f6405ad10ff02ca",
             "steno_model_adapter/__init__.py": "dcb1ed0120708028519ce14c5b757ffbbca6f1f20da951290497ef2edf34534d",
             "steno_model_adapter/errors.py": "61ea8fc8af9bacd0121068b7e45ac70cc5da165ceef8b3c25a54eea569c9189c",
-            "steno_model_adapter/extractor.py": "cbf9cd8f0deed381902a14a3140b2f2cf3f1d1f526c7cb91b95b859dd7cacc14",
+            "steno_model_adapter/extractor.py": "01a409b652784f4cdb7f2231eb272c7b972235c58fc2c7ea0e511f7084826c46",
             "steno_model_adapter/integration.py": "52553c92efbb6b32c12d1bac4c737e85b2d53019fb00c54d0f3337b123218e6c",
-            "steno_model_adapter/prompt.py": "01597801c22dc7265dfd95cd1377c566e1e016a02375d2d41b6f82f7d13d00a0",
+            "steno_model_adapter/prompt.py": "fe9e90af9ed499680c6d03360d36b2a9fb348a65cb1a2ff07e79104d204ed446",
             "steno_model_adapter/resolver.py": "b8d0a26f0b04ef27754680f6376b98f9ad1ddcd4d020ee0d1620aea581f58488",
         }
         for rel_path, expected_sha in expected_unchanged_hashes.items():

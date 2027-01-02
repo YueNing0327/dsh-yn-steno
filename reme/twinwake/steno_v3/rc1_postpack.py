@@ -10,6 +10,8 @@ Env-gated, fail-closed, strictly append-only, and byte-reversibly audited:
 """
 from __future__ import annotations
 
+from .diagnostic_events import Stage, observed
+
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -20,6 +22,7 @@ from typing import Any, Mapping, Sequence
 
 from . import l1_channels as l1, l3_arbiter as l3, l4_renderer as l4
 from .contracts import AuthorizedView, ChannelKind, EvidenceItem, RenderReceipt, TOTAL_BUDGET
+from .p1_display import original_block
 from .l4_renderer import ANTI_FABRICATION_CONTRACT, DisplayOverrides, _format_item_block, count_tokens
 from .refill_checks import DIALOGUE_CHANNELS, delivered_items
 
@@ -396,8 +399,8 @@ def dual_audit_receipt(base: RenderReceipt, final: RenderReceipt, ctx: PackageL1
         if sp_f.root_id != sp_b.root_id or sp_f.source_version != sp_b.source_version:
             old_missing += 1
             continue
-        raw_b = base.text[sp_b.char_start : sp_b.char_end]
-        raw_f = final.text[sp_f.char_start : sp_f.char_end]
+        raw_b = original_block(base.text[sp_b.char_start : sp_b.char_end], sp_b)
+        raw_f = original_block(final.text[sp_f.char_start : sp_f.char_end], sp_f)
         if raw_f != raw_b:
             it_b = base_items[iid]
             canonical_full = _format_item_block(it_b, base_ovr)
@@ -454,6 +457,8 @@ def generate_rc1_candidates_from_view(
     native_r4: Mapping[str, float],
     refill_vectors: Mapping[str, Sequence[float]] | None,
     flags: RC1Flags,
+    *,
+    _request_bm25: tuple[AuthorizedView, Sequence[float]] | None = None,
 ) -> dict[str, tuple[float, str, frozenset[str]]]:
     """Native view-based supplementary S1 candidate generator outside `native_r4` (pure CPU, 0 LLM)."""
     if not flags.enabled or not view.records or not native_r4 or len(native_r4) >= len(view.records):
@@ -463,7 +468,11 @@ def generate_rc1_candidates_from_view(
     id_to_idx = {r.record_id: i for i, r in enumerate(records)}
     native_set = set(native_r4.keys())
 
-    bm25 = l1._bm25f_scores(view.query, records)
+    bm25 = (
+        _request_bm25[1]
+        if _request_bm25 is not None and _request_bm25[0] is view
+        else l1._bm25f_scores(view.query, records)
+    )
     dense = [float(vec_scores.get(r.record_id, 0.0)) for r in records]
     lex_order = sorted((i for i in range(n_docs) if bm25[i] > 0.0), key=lambda i: (-bm25[i], i))
 
@@ -561,6 +570,7 @@ def generate_rc1_candidates_from_view(
     return out
 
 
+@observed(Stage.POSTPACK)
 def apply_rc1_postpack(
     view: AuthorizedView,
     rec_base: RenderReceipt,
@@ -569,6 +579,7 @@ def apply_rc1_postpack(
     native_r4: Mapping[str, float] | None,
     refill_vectors: Mapping[str, Sequence[float]] | None = None,
     flags: RC1Flags | None = None,
+    _request_bm25: tuple[AuthorizedView, Sequence[float]] | None = None,
 ) -> RenderReceipt:
     """Fail-closed, byte-reversibly audited Steno 3.4 RC1.2 post-pack.
 
@@ -594,7 +605,9 @@ def apply_rc1_postpack(
         if not dlg_old:
             return rec_base
 
-        s1_cands = generate_rc1_candidates_from_view(view, vec_scores, native_r4, refill_vectors, fl)
+        s1_cands = generate_rc1_candidates_from_view(
+            view, vec_scores, native_r4, refill_vectors, fl, _request_bm25=_request_bm25,
+        )
         if not s1_cands:
             return rec_base
 

@@ -187,7 +187,8 @@ test('SessionStart injects once per conversation and never re-injects on subsequ
   assert.match(injected, /A1 Assistant 避免：Never guess/);
   assert.match(injected, /R01 General Verify before claiming/);
   assert.match(injected, /P01 Shared fact U1,R01/);
-  assert.equal(fx.requests.length, 1);
+  // Local-disk hot reads do not require a network round-trip to the backend.
+  assert.equal(fx.requests.length, 0);
 
   const savedState = JSON.parse(readFileSync(join(fx.stateDir, 'steno-hooks', convA + '.json'), 'utf8'));
   assert.equal(savedState.injected, true);
@@ -202,7 +203,7 @@ test('SessionStart injects once per conversation and never re-injects on subsequ
     workspacePaths: [fx.wsAlpha],
   }, { env, homeDir: fx.homeDir });
   assert.deepEqual(dupStart, {});
-  assert.equal(fx.requests.length, 1);
+  assert.equal(fx.requests.length, 0);
 
   // 3. Follow-up invocationNum > 0 short-circuits with zero backend calls.
   const followUp = await runHook({
@@ -215,7 +216,7 @@ test('SessionStart injects once per conversation and never re-injects on subsequ
     workspacePaths: [fx.wsAlpha],
   }, { env, homeDir: fx.homeDir });
   assert.deepEqual(followUp, {});
-  assert.equal(fx.requests.length, 1);
+  assert.equal(fx.requests.length, 0);
 
   // 4. Subsequent 25 turns of PreInvocation(invocationNum=0) never re-inject or call backend.
   for (let turn = 1; turn <= 25; turn += 1) {
@@ -230,14 +231,18 @@ test('SessionStart injects once per conversation and never re-injects on subsequ
     }, { env, homeDir: fx.homeDir });
     assert.deepEqual(out, {}, `Turn ${turn} should not re-inject`);
   }
-  assert.equal(fx.requests.length, 1);
+  assert.equal(fx.requests.length, 0);
 });
 
-test('PreInvocation self-heals once when SessionStart was missed or backend recovered later', async t => {
+test('PreInvocation self-heals once when SessionStart failed on transient local pool error or was missed', async t => {
   const fx = await createFixture(t, { healthy: false });
   const env = { STENO_REGISTRY: fx.registryFile, PLUGIN_DATA: fx.stateDir };
 
-  // SessionStart fails open while backend is down and does not persist state.
+  // Corrupt rules.json temporarily so SessionStart fails open and does not persist state.
+  const rulesPath = join(fx.hotAlpha, 'rules.json');
+  const originalRules = readFileSync(rulesPath, 'utf8');
+  writeFileSync(rulesPath, '{corrupted');
+
   const failedStart = await runHook({
     hookEventName: 'SessionStart',
     conversationId: convB,
@@ -247,8 +252,8 @@ test('PreInvocation self-heals once when SessionStart was missed or backend reco
   assert.deepEqual(failedStart, {});
   assert.equal(existsSync(join(fx.stateDir, 'steno-hooks', convB + '.json')), false);
 
-  // Backend recovers: first PreInvocation(invocationNum=0) initializes context once.
-  fx.setHealthy(true);
+  // Pool recovers while backend is STILL offline: first PreInvocation(invocationNum=0) self-heals once.
+  writeFileSync(rulesPath, originalRules);
   const healed = await runHook({
     hookEventName: 'PreInvocation',
     invocationNum: 0,
@@ -258,7 +263,7 @@ test('PreInvocation self-heals once when SessionStart was missed or backend reco
     workspacePaths: [fx.wsAlpha],
   }, { env, homeDir: fx.homeDir });
   assert.match(healed.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /R01/);
-  const callsAfterHeal = fx.requests.length;
+  assert.equal(fx.requests.length, 0);
 
   // Once self-healed, all later PreInvocation turns stay silent with zero backend calls.
   for (let turn = 2; turn <= 15; turn += 1) {
@@ -272,7 +277,7 @@ test('PreInvocation self-heals once when SessionStart was missed or backend reco
     }, { env, homeDir: fx.homeDir });
     assert.deepEqual(later, {});
   }
-  assert.equal(fx.requests.length, callsAfterHeal);
+  assert.equal(fx.requests.length, 0);
 });
 
 test('subagent gating, workspace disambiguation, binding lock, and dry-run isolation', async t => {
@@ -493,6 +498,7 @@ test('built plugin has root hooks.json, self-contained core, shell hook executio
     const mcp = JSON.parse(readFileSync(join(legacyDest, 'mcp_config.json'), 'utf8'));
     const prefix = legacy ? 'reme_' : 'steno_';
     assert.ok(mcp.mcpServers.steno.tools[prefix + 'search']?.eager);
+    assert.ok(mcp.mcpServers.steno.tools[prefix + 'hot_write']?.eager);
 
     const input = ['initialize', 'tools/list', 'tools/call'].map((method, id) => JSON.stringify({
       jsonrpc: '2.0', id, method, params: { name: prefix + 'hot', arguments: {} },
@@ -511,12 +517,96 @@ test('built plugin has root hooks.json, self-contained core, shell hook executio
     assert.equal(status, 0, stderr);
     const [init, list, hotRes] = stdout.trimEnd().split('\n').map(line => JSON.parse(line).result);
     assert.equal(init.serverInfo.name, 'Steno');
-    assert.equal(list.tools.length, 6);
+    assert.equal(list.tools.length, 7);
     assert.ok(list.tools.every(tool => tool.name.startsWith(prefix)));
     assert.equal(hotRes.isError, false);
     const hotValue = JSON.parse(hotRes.content[0].text);
     assert.equal(hotValue.rules[0].id, 'R01');
   }
+});
+
+test('steno_hot_write persists atomically without refreshing current conversation injection; next conversation picks it up', async t => {
+  const fx = await createFixture(t);
+  const dest = join(tempDir(t), 'steno-hot-write-e2e');
+  buildAntigravityPlugin(dest, {
+    nodePath: process.execPath,
+    registryFile: fx.registryFile,
+    defaultWorkspace: fx.wsAlpha,
+  });
+  const env = {
+    STENO_REGISTRY: fx.registryFile,
+    PLUGIN_DATA: fx.stateDir,
+    STENO_ENABLE_LEGACY_REME_ALIAS: '0',
+  };
+
+  // 1. Existing conversation convA injects initial hot layer once.
+  const firstStart = await runHook({
+    hookEventName: 'SessionStart',
+    conversationId: convA,
+    rootConversationId: convA,
+    cwd: fx.wsAlpha,
+    workspacePaths: [fx.wsAlpha],
+  }, { env, homeDir: fx.homeDir });
+  assert.match(firstStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /R01 General Verify before claiming/);
+  assert.doesNotMatch(firstStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /R02/);
+
+  // 2. Call steno_hot_write over packaged stdio MCP to persist a new rule to disk.
+  const mcp = JSON.parse(readFileSync(join(dest, 'mcp_config.json'), 'utf8'));
+  const rpcInput = [
+    { jsonrpc: '2.0', id: 0, method: 'initialize', params: {} },
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'steno_hot_write',
+        arguments: { title: 'Headless', rule: 'Do not pass sandbox override on Windows' },
+      },
+    },
+  ].map(msg => JSON.stringify(msg)).join('\n') + '\n';
+  const child = spawn(process.execPath, [join(dest, 'server.mjs')], {
+    cwd: fx.wsAlpha,
+    windowsHide: true,
+    env: { ...process.env, ...mcp.mcpServers.steno.env },
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stdin.end(rpcInput);
+  const [status] = await once(child, 'close');
+  assert.equal(status, 0, stderr);
+  const [, writeResp] = stdout.trimEnd().split('\n').map(line => JSON.parse(line).result);
+  assert.equal(writeResp.isError, false);
+  const writeValue = JSON.parse(writeResp.content[0].text);
+  assert.equal(writeValue.action, 'created');
+  assert.equal(writeValue.id, 'R02');
+  assert.equal(writeValue.effectiveFrom, 'next_session');
+  assert.equal(writeValue.injectedRefresh, false);
+
+  // 3. Existing conversation convA MUST NOT re-inject on subsequent turns (KV/prefix cache preserved).
+  const sameConvNextTurn = await runHook({
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    initialNumSteps: 12,
+    conversationId: convA,
+    rootConversationId: convA,
+    cwd: fx.wsAlpha,
+    workspacePaths: [fx.wsAlpha],
+  }, { env, homeDir: fx.homeDir });
+  assert.deepEqual(sameConvNextTurn, {});
+
+  // 4. Brand-new conversation convB naturally picks up the newly persisted R02 rule on SessionStart.
+  const nextConvStart = await runHook({
+    hookEventName: 'SessionStart',
+    conversationId: convB,
+    rootConversationId: convB,
+    cwd: fx.wsAlpha,
+    workspacePaths: [fx.wsAlpha],
+  }, { env, homeDir: fx.homeDir });
+  const injectedB = nextConvStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+  assert.match(injectedB, /R01 General Verify before claiming/);
+  assert.match(injectedB, /R02 Headless Do not pass sandbox override on Windows/);
 });
 
 test('formatHookCommand handles spaces safely and rejects shell metacharacters', () => {

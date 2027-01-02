@@ -8,6 +8,7 @@ import {
   legacyMode, toolDefinitions,
   TOOL_STENO_FIND,
   TOOL_STENO_HOT,
+  TOOL_STENO_HOT_WRITE,
   TOOL_STENO_LIST,
   TOOL_STENO_LOAD,
   TOOL_STENO_SEARCH,
@@ -15,12 +16,13 @@ import {
 } from './lib/tools.mjs';
 import { resolveDefineTool } from './lib/host.mjs';
 import { SpaceRegistry } from './lib/space-registry.mjs';
+import { attachMemoryLifecycle } from './lib/auto-memory.mjs';
 
 import { mountWorkspaceGateway } from './lib/workspace-gateway.mjs';
 import { mountRebuildGateway } from './lib/rebuild-gateway.mjs';
 
 export const name = 'steno-memory';
-export const PLUGIN_VERSION = '3.5.1';
+export const PLUGIN_VERSION = '3.5.3';
 export const inject = ['tools', 'sessions'];
 
 function readCtxBaseDir(ctx) {
@@ -54,6 +56,9 @@ function mountPrompt(ctx, registry, legacy) {
           if (registry.route(session) !== space) throw new Error('Steno binding changed');
           space.checkHot();
           slot.text = space.hot.renderForContext(ctx, { ...context, session });
+          if (slot.text && space.enableWriteTools && !space.readOnly && !session.header?.delegationDepth && session.header?.origin !== 'subagent') {
+            slot.text += '\n在允许记忆的主会话中，遇到用户明确要求记住的内容，或确认了会影响以后交流的偏好、纠正、经验教训、决定、项目事实时，主动提炼并调用 steno_write，不等用户提醒。先查重，修订关联旧记录，保留适用范围、日期和依据；无新增就不写。不记临时进度、猜测、凭证、禁止保存的内容或文档已有细节。'.replace('steno_write', legacy ? 'reme_write' : 'steno_write');
+          }
         }
       } catch (error) {
         slot.text = '';
@@ -109,6 +114,7 @@ export async function mountSpaces(ctx, options, deps) {
         }
       }
     }
+    attachMemoryLifecycle(ctx, registry);
     const memoryEvents = new Set(['turn/start', 'user/message', 'assistant/message', 'turn/end']);
     ctx.on?.('session/event', (session, event) => {
       if (memoryEvents.has(event?.type)) return registry.capture(session, event);
@@ -228,4 +234,5 @@ export {
   TOOL_STENO_LOAD,
   TOOL_STENO_WRITE,
   TOOL_STENO_HOT,
+  TOOL_STENO_HOT_WRITE,
 };
