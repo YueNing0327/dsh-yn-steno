@@ -83,8 +83,11 @@ jobs:
             if metadata=$(npm view "$PACKAGE@latest" version dist.integrity --json --prefer-online --fetch-retries=0) &&
                jq -e --arg version "$VERSION" '.version == $version' <<< "$metadata" >/dev/null; then
               jq -e --arg hash "$integrity" '."dist.integrity" == $hash' <<< "$metadata" >/dev/null
-              echo "Verified $PACKAGE@$VERSION and SHA-512 on npm."
-              exit 0
+              if curl -fsSL --max-time 90 "https://registry.npmjs.org/$PACKAGE/-/dsh-steno-plugin-$VERSION.tgz" -o verified.tgz; then
+                cmp "$ASSET" verified.tgz
+                echo "Verified $PACKAGE@$VERSION, SHA-512 and the downloaded package on npm."
+                exit 0
+              fi
             fi
             sleep 20
           done
