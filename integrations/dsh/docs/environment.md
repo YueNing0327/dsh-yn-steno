@@ -1,5 +1,7 @@
 # Environment management
 
+> **Scope: the legacy upstream ReMe Environment tab.** Managed Steno 3.5.4 does not require this tab. Do not replace the bundled wheel with a generic PyPI package. See the [Steno installation guide](../README.md) and [space configuration](spaces.md).
+
 The **Environment** tab is the setup surface for a local ReMe install. It finds a Python interpreter on the
 machine that runs DSH, installs `reme-ai[core]` into it, writes the workspace `.env`, and starts or stops the
 local ReMe service — the work that otherwise needs several terminals.

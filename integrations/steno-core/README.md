@@ -1,7 +1,7 @@
 # @steno/client-core
 
 Node ESM, no installation or network needed for `npm test`. This is the canonical
-source of the six model tools, their bilingual descriptions, validation, rendering,
+source of the seven shared model tools, their bilingual descriptions, validation, rendering,
 authenticated HTTP client and workspace policy. Do not maintain a second set of tool
 schemas in an adapter. Package the runtime files from this directory together
 (`package.json` and root `*.mjs`); a staged copy is a build output, not source.
@@ -46,7 +46,7 @@ or a JSON receipt. The host reports an error as an error, not an empty search.
 Subqueries are 1–2 extra neutral checks; for multiple distinct queries, the
 wire array includes the original question once at position zero.
 
-Writes are local only. The server must implement `/write_create_only` and
+For create-only notes (`steno_write`), the server must implement `/write_create_only` and
 `/load`. The client compares the authenticated readback with the local file,
 including frontmatter and body. A verified duplicate returns `created:false`;
 a different body at the same path or a previously receipted body at another
@@ -55,3 +55,11 @@ A `steno-content-*.ref` is a path hash, not authority to recreate a deleted
 note. Never retry an ambiguous write blindly. `indexed` describes the creation
 response, not a guarantee that a later search will retrieve the note. A
 correction is a **new** note; link the old ID in `metadata.supersedes_ids`.
+
+### Hot-layer updates
+
+`steno_hot_write` uses the owner's local hot directory, not the create-only
+note API. Both hot and write tools must be enabled. Check the disk receipt;
+do not use the current session's injected text to infer whether a write
+succeeded. For hosts that inject a snapshot once, verify the change in a new
+session. See the [offline and rollback tests](test/hot-write.test.mjs).

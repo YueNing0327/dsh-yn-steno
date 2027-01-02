@@ -5,9 +5,11 @@
 Steno 绑定宿主的实际工作目录，连接已运行的本地服务。不启动后端，不另开整理定时器，
 也不在 Stop 时自动上传对话。切换前排空旧插件队列、停用旧入口，避免重复采集。
 
-## 安装候选版
+<a id="安装候选版"></a>
 
-宿主需要 Node.js 22.17+。从仓库根目录执行下列命令，把路径替换为可信目录下**尚不存在的绝对路径**。
+## 安装 3.5.4
+
+宿主需要 Node.js 22.17+。在 [v3.5.4 源码](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.4) 的仓库根目录执行下列命令，把路径替换为可信目录下**尚不存在的绝对路径**。
 脚本将唯一的内核源码、技能、Hook 和服务入口打入独立市场。只安装生成的市场，不直接安装仓库或插件源目录。
 Codex 会缓存 Hook 和技能，但生成的 MCP 入口仍指向构建目录；请保留该目录，升级另建目录、重新安装。
 
@@ -23,7 +25,8 @@ codex plugin add steno@steno-codex
 
 ## 绑定工作区
 
-另行启动兼容 Steno 3.1.1 的后端。在 `$CODEX_HOME/steno/registry.json`（默认 `~/.codex/steno/registry.json`）
+要使用 3.5.4 的检索路径，请先按[后端安装指南](../dsh/README_ZH.md)启动对应版本的服务。安装 Codex 客户端不会升级服务。
+在 `$CODEX_HOME/steno/registry.json`（默认 `~/.codex/steno/registry.json`）
 设置可信绑定，也可让 MCP 与 Hook **同时**用 `STENO_REGISTRY` 指向同一个绝对路径。
 
 ```json
@@ -47,10 +50,17 @@ codex plugin add steno@steno-codex
 
 ## 验证与使用
 
+默认最多 **13 个工具**：7 个共享工具，加上 `steno_status`、`steno_set_rule`、`steno_preview`、`steno_save` 和两个 `codex_*` 工具。空间配置可关闭热层或写入工具。升级后重连 MCP，检查 `initialize` 回执的 `serverInfo.version`；该字段只表示客户端版本。工具可见不等于已成功绑定。
+
 - `steno_status` 核对 scope 和健康。`steno_search` 在 query 里保留原始核心问题，queries 可放 1–2 条中性补查。
   用 `steno_list`、`steno_find`、`steno_load` 核对原文。已发布的偏好用 `steno_hot` 单查，不混入后端命中。
 - `steno_write` 传 title、summary，或 path、name、description、content。更正用新文件并传
   `metadata.supersedes_ids`。读回核验不等于检索命中。
+- `steno_hot_write` 更新常驻偏好，不是写普通笔记。例如，用户明确要求记住日期格式时，先用 `steno_hot` 查重，再写入
+  `{"section":"rules","scene":"展示日期","constraint":"使用 YYYY-MM-DD"}`。已存在的规则用原 ID 更新。
+  `steno_hot` 可立即核对磁盘新值；当前已注入的上下文不变，下一次有效的 `SessionStart` 才重新读取。
+  这两项操作不依赖 HTTP 服务在线，仍要求有效的本地绑定、令牌及热层目录。
+  普通池可更新、撤回和回滚；发布器管理的共享池只允许在已配置的发布策略下对 `additionalRules` 做 `rules/upsert`。
 - `codex_sessions`、`codex_transcript` 只读本目录主会话。`steno_preview` 本地核对起止行（含首尾）、
   完整问答、凭证和上海自然日。外发默认关闭。仅对获准空间配置 `codex.spaces.research.allowExternalSave=true`。
   用户须明确授权选段、目标与外部 DeepSeek 处理，宿主保持操作确认；同一连接以相同范围和指纹加

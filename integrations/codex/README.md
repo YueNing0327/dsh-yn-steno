@@ -6,9 +6,11 @@ Use Steno from a trusted workspace with an already running local service. The Co
 start a backend, run a consolidation timer or upload conversation turns in a Stop hook. Disable the
 old plugin and drain its queue before switching. Never enable two collectors for the same history.
 
-## Install the candidate
+<a id="install-the-candidate"></a>
 
-Use Node.js 22.17+ on the host. From the checkout, build into a **new absolute directory** under
+## Install 3.5.4
+
+Use Node.js 22.17+ on the host. From the root of the [v3.5.4 checkout](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.4), build into a **new absolute directory** under
 a trusted parent. The command copies the shared core, manifest and hooks and resolves the server
 entry point. Install that build, **not the checkout or an individual source folder**. Keep the build
 at that path: Codex copies hooks and skills to its cache but the packaged MCP command points at
@@ -28,7 +30,7 @@ No prompt or transcript path from hook input selects a library.
 
 ## Bind an existing service
 
-Start a Steno 3.1.1 compatible backend separately. Use the host-owned
+For 3.5.4 retrieval, [start the matching backend](../dsh/README.md) separately. Installing the Codex client does not upgrade the service. Use the host-owned
 `$CODEX_HOME/steno/registry.json` (default `~/.codex/steno/registry.json`) or set `STENO_REGISTRY`
 to one absolute file **for both MCP and hooks**. Do not put credentials in it. Example:
 
@@ -55,12 +57,21 @@ publisher and their directories as operator-owned and outside model write access
 
 ## Verify and use
 
+The client exposes up to **13 tools**: seven shared tools plus `steno_status`, `steno_set_rule`, `steno_preview`, `steno_save`, and two `codex_*` tools. Space settings can disable hot-layer or write tools. After upgrading, reconnect MCP and check `serverInfo.version` in the `initialize` response. It identifies the client only. Tool discovery does not prove the workspace is bound.
+
 - `steno_status` should report the intended scope and healthy service. `steno_search` preserves
   the original question in `query`; optional `queries` holds one or two neutral checks, not a
   replacement question. Use `steno_list`, `steno_find` and `steno_load` to verify the source.
   Published preferences are separate via `steno_hot`; search text is not padded with them.
 - `steno_write` accepts `title` + `summary` or `path` + `name` + `description` + `content`.
   Corrections use a new note with `metadata.supersedes_ids`. Verified creation does not prove recall.
+- Use `steno_hot_write` for standing preferences, not regular notes. For example, if the user asks to remember a date format,
+  first check `steno_hot`, then submit `{"section":"rules","scene":"Displaying dates","constraint":"Use YYYY-MM-DD"}`.
+  Supply the existing ID when updating a rule. An explicit `steno_hot` read sees the disk change immediately;
+  it does not rewrite injected context. The next eligible `SessionStart` reads the new version.
+  Neither tool needs a live HTTP service, but the local binding, token and hot directory must still be valid.
+  Standalone pools allow updates, removal and rollback. Publisher-managed shared pools only allow
+  `rules/upsert` on `additionalRules` under a configured publishing policy.
 - `codex_sessions` and `codex_transcript` read only matching local main threads. `steno_preview`
   is local and checks inclusive lines, completed exchanges, credentials and a single Shanghai day.
   `steno_save` is disabled unless `codex.spaces.research.allowExternalSave` is true for this space.

@@ -1,5 +1,7 @@
 # Steno v3 Unified Release Manifest (`dsh-yn-steno`)
 
+> Historical record for 3.2.1. For current defaults, tools and installation, see the [DSH guide](../integrations/dsh/README.md) and [verification guide](steno/reproduction.md).
+
 > **Release Branch**: `feat/steno-v3-unified-release`
 > **Default Runtime State**: `REME_STENO_V3=0` (default-off; instant one-flag rollback to legacy search path)
 > **Scope**: Single source of truth for all Steno v3.2.1 core, main-repo thin adapter, Track 1 CI index fix, and out-of-the-box DSH plugins.

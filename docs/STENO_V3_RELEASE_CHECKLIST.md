@@ -1,5 +1,7 @@
 # Steno v3 DSH Community Marketplace Release Checklist
 
+> Historical record for 3.1.0. For current defaults, tools and installation, see the [DSH guide](../integrations/dsh/README.md) and [verification guide](steno/reproduction.md).
+
 > **Branch**: `feat/steno-v3-unified-release`
 > **Target Package**: `@yuening0327/dsh-steno-plugin` (`3.1.0`) in `integrations/dsh/`
 > **Reference Ledger**: `F:/肥龙专用/reports/进度看板.md` (lines 414–429, `2026-12-25 · 记忆系统待办`)

@@ -16,7 +16,7 @@
 | 怎样独立核查一张已发表的成绩单？ | [公开答卷复算](#archive) | 用标准库重新点数，核对题目、答案、分母，不调用裁判。 |
 | 怎样设计一次可比较的新评测？ | [构卷](#data) → [七组方案](#arms) → [判分与缓存](#ledger) → [验收报告](#report) | 能逐题解释分数、调用次数、例外和成本。 |
 
-**公开材料的边界。** 本仓提供检索实现、R4 和 D2_H2 权重、插件代码与针对性测试。配套向量模型另行发布。文中给出可执行的小实验、公开答卷复算程序，以及一次历史 LoCoMo 评测的关键配置。历史七组批处理运行器、原始向量缓存、完整请求账本和部分数据并未随本仓交付。读者可以检验实现、复算公开结果、按协议独立重做实验；不能从一次单元测试推导出整卷成绩，也不能承诺重跑与某个托管模型的历史回答逐字一致。
+**公开材料的边界。** 本仓提供检索实现、R4 和 D2_H2 权重、插件代码与针对性测试。配套向量模型另行发布。V18.1 剪枝头在 wheel 中，完整微调重排底座不在附件中，原版同名参数规模的模型不能替代。文中给出可执行的小实验、公开答卷复算程序，以及一次历史 LoCoMo 评测的关键配置。历史七组批处理运行器、原始向量缓存、完整请求账本和部分数据并未随本仓交付。读者可以检验实现、复算公开结果、按协议独立重做实验；不能从一次单元测试推导出整卷成绩，也不能承诺重跑与某个托管模型的历史回答逐字一致。
 
 <a id="env"></a>
 
@@ -142,7 +142,7 @@ for day, expected in [(22, {"A", "B"}), (23, {"A", "B", "C"})]:
 | [均衡回填](../../tests/test_steno_balanced_refill.py) | 已交付证据保留、预算、授权、回退；另两份测试覆盖剪枝接口与排名 | 证据交付不是最终回答正确率。 |
 | [核心约束](../../tests/unit/test_steno_v3_architecture.py) | 时间截止、权限、证据选择、补证、预算与提交 | 构造样例不等于真实长历史分布。 |
 | [写入](../../tests/unit/test_steno_write_create_only.py) | 同名拒绝、并发唯一写入、更正关联、管理路径 | 有些用例直接把文件元数据交给适配器，不证明默认切块器保留了相同字段。 |
-| [产品入口一致性](../../tests/unit/test_exam_product_parity.py) | 相同输入下直接调用核心与经过 SearchStep，核对主来源、文字、R4、预算和开关 | 使用内存文件存储和确定性测试向量；不是实际下载的模型，更不是桌面验收。 |
+| [产品入口一致性](../../tests/unit/test_exam_product_parity.py) | 相同输入下直接调用核心与经过 SearchStep，核对主来源、文字、R4、预算和开关；另测 3.5.4 无底座时的纯检索与显式关闭 | 使用内存文件存储和确定性测试向量；不是实际下载的模型，更不是桌面验收。 |
 | [主链适配](../../tests/unit/test_steno_v3_main_adapter.py) | 默认入口、回退、并发、磁盘检索与撤权等不同场景 | 有些分支使用替代组件。先读具体用例，不能凭文件名断言整条链都是真实外部服务。 |
 | [编码一致性](../../tests/unit/test_local_hf_embedding_parity.py) | 查询前缀、缓存隔离、配置回退和可选的真实权重比对 | 没装模型依赖或没提供本地权重时，最后一项可以跳过。 |
 
@@ -212,7 +212,28 @@ if ($expected -notin $checksums) { throw 'Package mismatch' }
 tar -tf $pkg | Select-String '^package/(index.mjs|vendor/wheels/.*[.]whl)$'
 ~~~
 
-检查入口和 `reme_ai-0.4.3-py3-none-any.whl` 是否都在。若要测桌面，使用测试机上的 `dsh plugin --profile desktop add $pkg`；核对真实 Electron 桌面进程及 desktop 配置。Web 配置、单独访问后端、模拟工具注册都不能替代这个步骤。
+下面进一步检查**包中后端与单独发布的 wheel 是否相同**。沿用上面的 `$pkg`、`$release` 和 `$py`。此命令只读取归档，不解压或安装；两个固定摘要仅适用于 v3.5.4。
+
+~~~powershell
+$wheel = Join-Path $run 'reme_ai-0.4.3-py3-none-any.whl'
+Invoke-WebRequest "$release/reme_ai-0.4.3-py3-none-any.whl" -OutFile $wheel
+@'
+import hashlib, pathlib, sys, tarfile
+package, wheel = map(pathlib.Path, sys.argv[1:])
+if hashlib.sha256(package.read_bytes()).hexdigest() != '59a7259da91a13f788a96692501b0db15524b40501a3182a04bb5d67ddd86110':
+    raise SystemExit('Unexpected v3.5.4 tarball')
+with tarfile.open(package, 'r:gz') as archive:
+    embedded = archive.extractfile('package/vendor/wheels/' + wheel.name).read()
+if hashlib.sha256(embedded).hexdigest() != 'ba418ab26c1728ebb2b1dfebc8d7493720af932a3d20ec04d5af034f39732a20':
+    raise SystemExit('Unexpected v3.5.4 backend')
+if embedded != wheel.read_bytes():
+    raise SystemExit('Different backend builds')
+print('v3.5.4: identical wheel')
+'@ | & $py - $pkg $wheel
+if ($LASTEXITCODE -ne 0) { throw 'Backend verification failed' }
+~~~
+
+若要测桌面，使用测试机上的 `dsh plugin --profile desktop add $pkg`；核对真实 Electron 桌面进程及 desktop 配置。Web 配置、单独访问后端、模拟工具注册都不能替代这个步骤。
 
 | 操作 | 应拿到的证据 | 反例 |
 |---|---|---|
@@ -222,7 +243,25 @@ tar -tf $pkg | Select-String '^package/(index.mjs|vendor/wheels/.*[.]whl)$'
 | 独立降级 | 在测试后端实际启动环境设 `STENO_EMBEDDING_ENABLED=0`，重启后以罕见字面词验证可搜、向量命中为零，再恢复正常配置 | Windows 引导脚本可显式写入启用值；检查最终进程，别只看启动它的终端 |
 | 卸载与重装 | 只在测试配置下验证工具、面板注销；重装后按路径和语义各找一次旧记录 | 仅检查插件列在名单中，无法证明旧数据可恢复 |
 
-六个工具及故障定位见[架构手册](architecture.md)。如果只做了上面的 Python 实验和 Node 测试，桌面这一栏应写「未跑」，而不是「推定通过」。
+七个共享工具及故障定位见[架构手册](architecture.md)。如果只做了上面的 Python 实验和 Node 测试，桌面这一栏应写「未跑」，而不是「推定通过」。
+
+<a id="runtime-354"></a>
+
+### 5.3 版本号相同，为什么一台走显卡、一台没有？
+
+[3.5.4 的生产入口](../../reme/twinwake/steno_v3/production_354.py)会按本机资源和本次请求选路。先确认实际运行的进程，再检查一次**有权读取且有向量的已知命中**。以下字段来自后端检索响应的 `metadata.runtime_trace`，不是要求用户在模型看到的记忆正文里找日志。
+
+| 看到的现象 | 可以下的结论 | 下一步 |
+|---|---|---|
+| 装机工具显示 3.5.4，健康检查正常 | 当前端点可访问 | 对照空间与端口、进程实际使用的 Python 和 wheel；重连旧客户端，再做查询。 |
+| `embedding_active=true` | 这一问启用了向量路径 | 查看 `r4_model_version` 与 `steno_354.complete_mode`，不能据此认定使用了 GPU 重排。 |
+| `3.5.4:d2_h2:v18.1`，模式为 `v17_single_view_unified` | 进入 V18.1 重排；模式名保留了旧实现的编号 | 再看 `commit_ok`、`final_tokens` 和交付原文。 |
+| `3.5.4:d2_h2:cpu_w2` | 本次走 3.5.4 纯检索 | 检查 `steno_354.fallback_reason`。缺文件、校验不符、硬件不支持均可能回退；无异常也可能是场景主动选路。 |
+| 无上述模式 | 没有证据表明本次跑过完整 3.5.4 路径 | 检查 `steno_354.reason`（若有）、真实进程开关、向量覆盖和准入结果，不把空结果当故障。 |
+
+`r4_scored_count` 在这条路径中是各路候选池大小之和，不是 GPU 实际排序条数。主问最多对 120 条候选做额外重排，补查另有 D2 分数，最终共用一次装包。检查 GPU 上限要看[引擎的候选截取](../../reme/twinwake/steno_v3/v16_complete.py)，不能直接把这个计数与 120 比较。
+
+**最小反例。** 固定同一份可见历史和主问，只在隔离环境把 `STENO_354_BACKBONE_DIR` 指向不存在的绝对目录，重启测试后端。满足其余条件时，应看到 `cpu_w2` 和 `missing_v18_1_assets`。恢复匹配的模型后再测。不要通过移动生产模型或清空真实索引制造故障。
 
 <a id="archive"></a>
 
@@ -321,7 +360,7 @@ for name, digest in archives:
 | 情况 | 怎么核对 |
 |---|---|
 | TriggerBench 长短变体 | 每卷 488 普通正例、488 高干扰正例、289 负例，共 1,265 个实例。唯一键必须含变体与条件。按条件和来源配成 1,265 对，不是把两卷拼成独立的 2,530 个事件。 |
-| BEAM 100K 开发子集 | 本项目内部比较使用排除事件排序 EO 后的 163 题，其余九类逐题等权。不要把这个分母当完整官方榜或更长历史的成绩。 |
+| BEAM 100K | 本项目内部比较排除事件排序 EO，其余九类逐题等权。163 题开发卷是 341 题母卷的子集，不能相加。不要把这个分母当完整官方榜或更长历史的成绩。 |
 | 多标签能力 | 一题可计入多个能力视图，但在整卷只计一次。能力题数相加可能大于总题数。 |
 | 重叠卷与留出卷 | 诊断子集不能给母卷重复加权。调参见过的样本转入开发记录；留出卷在方案冻结前不拿来挑参数。 |
 
@@ -337,8 +376,8 @@ for name, digest in archives:
 | 参数 | 历史 LoCoMo 七组 | 桌面默认 v3 入口 |
 |---|---|---|
 | 上游输入 | 每个对话单独构造记录、向量索引和候选 | 从实际工作区与可见范围取证 |
-| 基础主选 `max_primary` | 18 | 默认请求 18；适配层限制到 1–18 |
-| `dynamic_primary_k` | `False`，固定基础值 | `True`，满足条件可扩到 48 |
+| 基础主选 `max_primary` | 18 | 默认请求 18；适配层限制到 1–18，具体场景可收紧 |
+| `dynamic_primary_k` | `False`，固定基础值 | `True`，满足条件可扩到 48；[低分场景](architecture.md#routing-354)可关闭扩容 |
 | L2 的 `dedup_alpha` | 0.0 | 0.20 |
 | `enable_correction_exempt_dedup` | `False` | `True` |
 | 总预算 / 默认补证预留 | 4,500 / 600 | 4,500 / 600 |
@@ -422,6 +461,10 @@ for profile in (historical, desktop_profile):
 | 仅裁判或量表改变 | 判分 | 原始回答及其之前的材料；保留旧判，不覆盖 |
 
 对每条向量至少绑定：模型文件与分词器版本、查询或文档角色、最终输入、截断策略、池化、维度、归一化和量化方式。文本相同但授权域不同，不能因此把一个用户的命中记录带进另一个用户的结果。缓存命中不免除本次准入复核。
+
+**向量本身也要保存。** 对同一批、同权限、同编码规格的对照，在实验环境保存实际向量和逐项校验值，后续只读复用。只留相似度、文件名或哈希不能重放排序。新增条目另建版本，逐字节核对旧条目；旧向量缺失时要标为重建并同轮重跑对照，不冒充原始快照。
+
+**磁盘分数命中和模型 KV 复用要分开验。** 前者跳过整次前向；后者只复用完全相同的前缀。用同一批输入对照无缓存与缓存路径，分别记录逐 token 误差、聚合分差、排序和回退次数。若从逐 token 最大误差改为候选均值误差，阈值和数值都不能直接横比。热层、模板、截断、候选顺序或权重变化都要进入分数缓存的版本标识。
 
 ### 9.2 先把每个请求变成可对账的单据
 
@@ -588,6 +631,15 @@ Grade as CORRECT or WRONG in JSON:
 </details>
 
 ## 本版核验记录
+
+**3.5.4 发布与装机，2027-01-02。** [研发里程碑](https://github.com/YueNing0327/dsh-yn-steno/tree/milestone-354)是 `ee7cb43a`，[发行标签](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.4)是 `6d924b42`。前者用于[成绩对照](evaluation.md#results-354)，后者包含正式入口接线。不要用随时前进的 main 代替这两个标记。
+
+- 对照发布附件，插件 70 个文件、后端包内 590 个运行文件逐项一致。使用合成记录验证了单查、多查、撤权拒绝和 CPU 回退。CPU 与 GPU 环境各通过同一组 219 项回归，不算 438 个独立用例。
+- Windows 桌面热重载后，默认库和五个工作区的健康检查通过。一个工作区实查同一问题两次，均走 V18.1 且无回退，耗时 9.45 秒和 1.27 秒。两次观测不是延迟分布，不能当 P50、P95 或其他机器的性能保证。
+- Codex 与 Antigravity 新进程握手、工具枚举和绑定检查通过。没有在日用库做写入、卸载或清库实验，也没有用发行包重新跑整套付费评测。
+- 发布后 [8505af18](https://github.com/YueNing0327/dsh-yn-steno/commit/8505af18) 修正了旧版兼容构建的 4 轮默认值和一个合成测试标记。复验兼容测试请记录此提交，不能把补丁后的检查状态算给原标签。
+
+### 早期核验记录（非本版重测）
 
 - **已实跑**：Windows、Python 3.12.16、NumPy 2.5.5、tiktoken 0.14.0、pytest 9.2.0、pytest-asyncio 1.5.0。在干净源码副本与独立虚拟环境里，五个指定 Python 文件合计 50 通过、1 跳过。蓝箱两次调用通过。上述结果只覆盖指定文件，不代表整个仓库 CI 状态。
 - **单独补验**：使用已有的 PyTorch 2.6.0、Transformers 5.27.1 和已校验的本地模型，强制走 CPU，重新运行编码一致性文件，5 项全部通过。这 5 项包含前面已跑过的 4 项，不能和 50 简单相加。

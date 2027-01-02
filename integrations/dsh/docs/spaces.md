@@ -17,7 +17,7 @@
   "spaces": [
     {
       "id": "default", "name": "主空间", "workspaceDirs": ["~/projects/alpha"],
-      "autoMemoryEnabled": true, "autoMemoryInterval": 5,
+      "autoMemoryEnabled": true, "autoMemoryInterval": 4,
       "autoDreamEnabled": false, "dreamCron": "0 23 * * *", "sharedReadSpaces": []
     },
     {
@@ -34,19 +34,25 @@
 | `id`、`name` | ID 为 1–64 位字母、数字、连字符、下划线，字母开头，排除系统保留名；ID 和显示名均不区分大小写去重。显示名省略时取 ID，默认空间显示「默认空间」。 |
 | `workspaceDirs` | 默认空列表。仅信宿主当前登记的同一会话对象及其不可变 `header.cwd`，不读工具参数、消息或代理自报路径。独立登记的嵌套工作区有自己的开关；普通子目录按目录边界选最长真实路径；拒绝重复绑定、重定向、失效路径。未绑定目录才可用默认空间。全外接且没有 default 时不额外建库，未绑定即拒绝。 |
 | `autoMemoryEnabled` | 新空间默认开。按会话采集正常完整轮次中的用户与助手文本，不取工具输出、推理或插件注入。关闭停止采集、投递与重试，既有待发保留。旧外接单库缺省关。 |
-| `autoMemoryInterval`、`autoMemoryRetryMs` | 每会话每 5 个有效轮次投递一次，范围 1–1000。每轮先持久化；跨日或重启恢复时可提前结批。临时失败按原批次 ID 指数重试，起始 1000 毫秒，最高 60000 毫秒。 |
+| `autoMemoryInterval`、`autoMemoryRetryMs` | 3.5.4 默认每会话每 4 个有效轮次投递一次，范围 1–1000；已保存的显式间隔不会被默认值覆盖。每轮先持久化；跨日或重启恢复时可提前结批。临时失败按原批次 ID 指数重试，起始 1000 毫秒，最高 60000 毫秒。 |
 | `autoDreamEnabled`、`dreamCron` | 默认关，五段 cron，默认 `0 23 * * *`，按后端时区静默整理。托管时变更计划会重启相应实例；外接时由原服务管理。 |
 | `sharedReadSpaces` | 默认空。A 中填写 B 的 ID 后，仅 A 的检索、找字、列目录和加载工具可显式传 `readSpace: "B"`，不做跨库合并、自动补查或反向授权。先核验 A 的服务；写入、自动记忆、热层和梦境不接受该授权。 |
 | `hotDir`、`sharedHotDir` | 默认独立；需共享时，参与者都要显式设 `sharedHotDir:true` 并指定同一外部目录，不得指向其他空间的数据树。热层故障不注入旧库快照。 |
 | `managed`、`dataDir`、`endpoint`、`tokenFile` | 默认托管，路径与端口自动分配。高级路径需绝对路径，服务地址限定 `http://127.0.0.1:<port>`。外接设 `managed:false`，填服务地址和独立的令牌文件路径，不填令牌值。数据根、端口与凭据不能复用。 |
+
+## 投递、抽取与共享服务
+
+- `autoMemoryInterval` 决定每个会话何时从队列投递。托管后端的 `STENO_LIVE_BATCH_SIZE` 决定一次自动记忆抽取最多合并几个连续轮次（默认 4，最多 16；1 表示逐轮）。例如显式设置投递间隔 8，单次投递的 8 轮仍可能拆成两批或更多批抽取。它不控制 `steno_write`、热层更新或历史重整。
+- 默认本地向量配置下，至少两个受管空间时，宿主尝试启动一个共享向量服务。共享的是编码模型，不是库、凭据或重排模型。自动模式启动共享服务失败可退到各库本地编码；显式要求共享（例如 `STENO_SHARED_EMBEDDING_MANAGED=1`）而服务不可用时，对应受管库报错。先查根目录 `control/shared-embedding.log`，再看各库 `control/backend.log`。
+- `sharedReadSpaces` 不授予热层写权限。使用 `sharedHotDir` 的参与者读取同一套磁盘内容；写入共享规则前确认影响范围。已注入的会话快照不会被 `steno_hot_write` 刷新；可用 `steno_hot` 在磁盘侧复核。发布器管理的池只接受对 `additionalRules` 的规则新增或更新。
 
 ## 执行与数据边界
 
 - 采集时无法绑定原模型的轮次，以及原始请求累计两次被 HTTP 400、413、415 或 422 拒绝的批次，会隔离到原库 `queue/dead-原因-批次ID.json`。文件保留私有原文供本机核查，不自动清除、重投、改道或记作签收。`overview` 的 `quarantinedCount` 单列可读隔离轮数，不计入 `pendingCount`；隔离文件损坏时保留文件并记日志。已绑定但原会话暂不可用、鉴权或网络故障仍按原顺序等待恢复。
 - 默认根目录是 `~/.steno`，可用 `workspaceDir` 或 `STENO_WORKSPACE_DIR` 指定独立根。DSH 保存用户设置；插件原子维护 `control/spaces.json`，保存端口、路径及绑定元数据，不保存令牌。工作区开关及自动记忆覆盖项存于 `control/workspaces.json`，会话首次绑定写入 `control/sessions/` 的散列文件名（不含对话、原始会话 ID 或凭据）。重启时用相同设置和同一根。移除项不删任何数据，状态记录本身不授予访问权。
 - 各空间默认位于 `spaces/<id>/`。其中 `memory/daily/`、`memory/digest/` 是可读写笔记；`memory/metadata/` 等为后端索引与任务状态；`hot/{rules,persona,public}.json` 为本区热层；`queue/` 为私有自动记忆队列；`control/instance-token` 为 32 随机字节的十六进制，HTTP 使用 `X-ReMe-API-Token`。保护数据根及队列的本机访问权限。不要把令牌放到记忆目录、设置或日志。
-- 托管进程共享根下的 `.venv` 与只读模型缓存（默认 `~/.cache/steno/models`）。可用 `STENO_PYTHON` 复用已安装正确 wheel 的解释器，`STENO_MODEL_CACHE_DIR` 指定缓存。每个空间单独占用运行内存。旧手工引导的环境不被后台强制升级。新包发版前要核对内置 wheel 内容，而非只看 Python 版本号。
-- 首装下载 Python 依赖与本地向量模型，不提供模型账号。显式 Steno 对话模型配置优先，例如 `LLM_BASE_URL`、`LLM_MODEL_NAME` 和服务要求的 `LLM_API_KEY`。否则托管自动摘要仅在宿主可验证原会话的 DeepSeek Account、部署和模型均一致时通过宿主调用，不导出密钥，不借默认模型，不把用户会话日志附给调用。外部模型会收到摘要所需的消息和工具上下文，可能发生计费。宿主模型不供无会话的梦境使用。无模型时手动读写和检索仍可用，自动记忆保留在本库；关闭自动记忆可停止新采集和投递。没有原授权证明时不推测账号；宿主绑定批次只有在能重新核实原活会话时才可重投。旧写入器不支持宿主绑定的 v2 批次，降级前先排空。
+- 托管进程共享根下的 `.venv` 与只读模型缓存（默认 `~/.cache/steno/models`）。可用 `STENO_PYTHON` 复用已安装正确 wheel 的解释器，`STENO_MODEL_CACHE_DIR` 指定缓存。每个空间单独占用运行内存。旧手工引导的环境不被后台强制升级。升级后按[安装指南](../README_ZH.md)核对内置 wheel 和实际检索路径，不能只看 Python 包版本号。
+- 首装下载 Python 依赖与本地向量模型，不提供模型账号。显式 Steno 对话模型配置优先，例如 `LLM_BASE_URL`、`LLM_MODEL_NAME` 和服务要求的 `LLM_API_KEY`。远程自动抽取还需要服务端显式允许（`REME_STENO_DIRECT_ALLOW_REMOTE_MODEL=1`），这不是跨库授权。未显式配置对话模型时，托管自动摘要仅在宿主可验证原会话的 DeepSeek Account、部署和模型均一致时通过宿主调用，不导出密钥，不借默认模型，不把用户会话日志附给调用。外部模型会收到摘要所需的消息和工具上下文，可能发生计费。宿主模型不供无会话的梦境使用。无模型时手动读写和检索仍可用，自动记忆保留在本库；关闭自动记忆可停止新采集和投递。没有原授权证明时不推测账号；宿主绑定批次只有在能重新核实原活会话时才可重投。旧写入器不支持宿主绑定的 v2 批次，降级前先排空。
 - 主会话以外默认禁用；显式 `rootAgentsOnly:false` 仍需宿主登记及同样的目录判定。侧栏是本机用户显式选库的只读入口，不是代理工具权限。它只能调用 `list/load/search/health_check/status`，读取当前空间已发布热层，不写库或触发任务。
 - 空间不可达、鉴权失败、配置无效或热层损坏时不改道。无效行单独隔离，其他合法空间继续服务。热更新仅把工作目录误填为不存在的路径时，原库和原绑定仍通过校验才继续服务；坏目录单列报错，重启不凭历史记录恢复权限。修正后重新保存。看 DSH 日志、根目录 `steno-bootstrap.log`、各区 `control/backend.log` 和面板诊断。不要靠修改令牌或抢占端口恢复服务。换端口、路径、令牌前先用原配置排空队列；队列归属不匹配时会拒绝重放。
 - 旧单库显式 `endpoint` 继续作为外接默认库；`autoStartBackend:true` 可保留旧托管布局。旧 `hotDir`、`tokenFile`、Bearer `authToken` 沿用，旧根目录能直接列文件，因此其他自动分配的空间放在旁边的独立目录。旧独立面板可以继续使用路由文件，统一插件不再执行它。迁移多库请看[五区示例](spaces-migration.example.json)和[复制、迁移与回滚](spaces-migration.md)。

@@ -1,5 +1,7 @@
 # 环境管理
 
+> **适用范围：上游 ReMe 旧版环境管理页。** Steno 3.5.4 托管安装不需要这个标签页，也不要用通用 PyPI 包覆盖随版 wheel。请按 [Steno 安装指南](../README_ZH.md)和[多空间说明](spaces.md)操作。
+
 **Environment（环境管理）** 标签页用于在本机完成 ReMe 的准备工作：找到运行 DSH 那台机器上的 Python、把
 `reme-ai[core]` 装进该解释器、写入 workspace 的 `.env`、并启动或停止本地 ReMe 服务——这些原本需要在多个终端里完成。
 

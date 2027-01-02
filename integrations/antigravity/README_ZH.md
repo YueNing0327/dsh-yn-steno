@@ -2,7 +2,7 @@
 
 [English](./README.md)
 
-面向 Google Antigravity（反重力）的原生插件：复用共享的 `@steno/client-core` MCP 桥接（七个 `steno_*` 工具），并在插件根目录提供 `hooks.json` 自动挂载 Steno 热层。
+面向 Google Antigravity（反重力）的原生插件：复用共享的 `@steno/client-core` MCP 桥接（最多七个 `steno_*` 工具），并在插件根目录提供 `hooks.json` 自动挂载 Steno 热层。
 
 ## 为什么需要 `hooks.json`
 
@@ -18,27 +18,30 @@
 
 ## 构建与安装
 
-需宿主具备 Node.js 22.17+。构建到一个**全新的绝对路径目录**（如需替换 `~/.gemini/config/plugins/steno`，请先备份旧目录）：
+先按[安装指南](../dsh/README_ZH.md)准备 Steno 3.5.4 后端，按[工作区示例](../codex/README_ZH.md#绑定工作区)配置外接注册表。反重力插件不启动后端，也不自动上传对话。
+
+在 [v3.5.4 源码](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.4) 根目录使用 Node.js 22.17+ 构建到一个**全新的绝对路径目录**（如需替换 `~/.gemini/config/plugins/steno`，请先备份旧目录）：
 
 ```sh
 node integrations/antigravity/build.mjs /absolute/path/to/plugins/steno \
-  --registry /absolute/path/to/steno/registry.json \
-  --default-workspace /absolute/path/to/default/workspace
+  --registry /absolute/path/to/steno/registry.json
 ```
+
+生成的 MCP 命令含安装目录的绝对路径，不要构建后再移动。重新加载插件并重连 MCP；用 `steno_list` 验证后端，用 `steno_hot` 核对本地热层。后者成功不代表服务在线。若启用了多个空间，先确认工具和 Hook 指向同一个库，再尝试写入。
 
 可选参数：
 
 - `--registry <abs-path>`：将 `STENO_REGISTRY` 写入 `mcp_config.json`；当系统环境变量未设置 `STENO_REGISTRY` 时，`hooks/inject.mjs` 也会自动读取同目录 `mcp_config.json` 中的该配置。
-- `--default-workspace <abs-path>`：可选兜底工作区，仅在 MCP 进程启动目录非已绑定工作区，或反重力开启无工作区空白会话时生效；绝不覆盖已绑定工作区，也绝不跨无关工作区串库。
+- `--default-workspace <abs-path>`：多库时建议省略。MCP 进程的工作目录未绑定时会尝试此默认工作区；Hook 仅在没有工作区路径且 `cwd` 为空或为用户主目录时才尝试它。两者都优先使用已匹配的目录。
 - `--node <path>`：指定写入 `mcp_config.json` 和 `hooks.json` 的 Node 可执行路径（默认使用 `process.execPath`）。
 - `--legacy`：切换为临时 `reme_*` 兼容前缀（`STENO_ENABLE_LEGACY_REME_ALIAS=1`）。
 
 ## 安全与隔离边界
 
-- 复用 `steno-core` 的 `openRegistry` 与 `steno_hot`：同样校验 `registry.json`、实例令牌、后端健康状态与热层目录防符号链接/硬链接。
+- `steno_write` 只新建笔记；`steno_hot_write` 修改当前空间的常驻偏好。热层读写仅访问本地磁盘，仍须通过注册表、令牌和目录校验。只读空间或 `hotDryRun` 不可写热层；发布器管理的共享池仅可按发布策略新增或更新附加规则。
 - 遵循 `rootAgentsOnly`（子代理事件 `rootConversationId !== conversationId` 时跳过注入）、`hotEnabled`、`enableHotTool` 与 `hotDryRun`。
-- 未绑定工作区、多空间未消歧窗口、重定向路径或会话中途切换绑定均 fail-closed；本地或后端异常时静默返回 `{}`（fail-open），绝不阻塞用户对话、不回显提示词或泄露路径凭证。
-- 状态仅保存在 `PLUGIN_DATA/steno-hooks/<conversationId>.json`（仅记录 `injected` 与 `binding` 哈希），不信任 stdin 传入的文件路径。
+- Hook 无法确定绑定、发现多个匹配空间且 `cwd` 无法消歧、检测到绑定变化或读取失败时，跳过注入并返回 `{}`，不阻塞对话。
+- 状态文件为 `steno-hooks/<conversationId>.json`，仅记录 `injected` 与 `binding` 哈希。父目录依次取 `STENO_ANTIGRAVITY_STATE_DIR`、`PLUGIN_DATA` 或 `~/.gemini/antigravity/plugin_data/steno`。
 
 ## 运行测试
 
