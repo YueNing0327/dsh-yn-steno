@@ -36,7 +36,7 @@ from .due_runtime import DueRequest
 from .l4_renderer import ANTI_FABRICATION_CONTRACT, count_tokens
 from .pipeline import StenoV3Pipeline
 from .v16_calendar import attach_english_calendar_clues
-from .v17_packer import pack_v17_card, prune_assistant_text_with_v17
+from .v17_packer import pack_v17_card, prune_assistant_text_with_v17, render_v17_turn
 from .v17_rerank_pruner import DEFAULT_V17_WEIGHTS, StenoV17RerankPruner
 
 COMPLETE_V16_BASE_ENV: dict[str, str] = {
@@ -77,6 +77,7 @@ COMPLETE_V16_BASE_ENV: dict[str, str] = {
     "STENO_354_L4_CONTRACT_V2": "0",
     "STENO_354_V17_SENT_PRUNER": "1",
     "STENO_354_V17_MEMORY_VIEW": "0",
+    "STENO_354_V17_UNIFIED_TODO1": "1",
     "STENO_354_UNIFIED_POOL_240": "1",
     "STENO_354_D2_EMIT_200": "0",
     "STENO_TC_PURE_HEADER": "1",
@@ -220,7 +221,7 @@ class StenoCompleteV16Engine:
         enable_memory_view: bool = False,
         tau_sent: float = 0.35,
         enable_todo1_sentence_fill: bool = True,
-        max_todo1_items: int = 5,
+        max_todo1_items: int = 6,
         enable_sameday_neighbor_refill: bool = False,
         enable_sliding_window: bool = True,
         ext_dir: str | Path | None = None,  # kept as ignored kwarg for caller compat
@@ -301,6 +302,115 @@ class StenoCompleteV16Engine:
             )
         return receipt
 
+    def _attach_todo1_matched_sentences_unified(
+        self,
+        receipt: RenderReceipt,
+        view: AuthorizedView,
+        records: Mapping[str, Any],
+        fused_order: Sequence[str],
+        ranked_by_rid: Mapping[str, tuple[int, Mapping[str, Any]]],
+        auth_check: Any,
+        *,
+        todo1_min_score: float = 1.5,
+    ) -> tuple[RenderReceipt, int]:
+        """Unified Mainline TODO #1: Attach up to `max_todo1_items` (default 6) verbatim matched-sentence-only
+        clues from undelivered high-signal candidates in the 120-item scored pool.
+
+        Enforces all Steno invariants: live L0 auth re-check, hard `<= min(4500, total_budget)`,
+        and exact `ANTI_FABRICATION_CONTRACT` suffix preservation.
+        """
+        import os
+
+        if (
+            not self._enable_todo1
+            or self._max_todo1_items <= 0
+            or os.getenv("STENO_354_V17_UNIFIED_TODO1", "1").strip().lower() in {"0", "false", "off", "no"}
+            or not receipt.commit_ok
+            or receipt.commit_reject_reason
+            or not receipt.text.endswith(ANTI_FABRICATION_CONTRACT)
+        ):
+            return receipt, 0
+
+        budget = min(4500, int(view.profile.total_budget))
+        if budget - int(receipt.final_tokens) < 40:
+            return receipt, 0
+
+        delivered_rids = {str(sp.root_id) for sp in receipt.trace.delivered_spans if sp.root_id}
+        strict_tau = max(0.30, float(self._tau_sent))
+        base_body = receipt.text[: -len(ANTI_FABRICATION_CONTRACT)].rstrip()
+        header = "\n\n【补充命中句】\n"
+
+        added_blocks: list[str] = []
+        added_spans: list[DeliveredSpan] = []
+
+        for fused_rk, rid in enumerate(fused_order[:120], 1):
+            if len(added_blocks) >= self._max_todo1_items:
+                break
+            if rid in delivered_rids or rid not in ranked_by_rid or not auth_check(rid):
+                continue
+            _, item = ranked_by_rid[rid]
+            dl = float(item.get("doc_logit", -9.0))
+            max_p = float(item.get("max_sent_prob") or 0.0)
+            if max_p < strict_tau:
+                continue
+            # Clean dual relevance gate: strong 0.6B hit (>= 1.5) OR Top-36 fused turn with sharp sentence hit
+            if not (dl >= float(todo1_min_score) or (fused_rk <= 36 and dl >= 0.0 and max_p >= max(0.40, strict_tau))):
+                continue
+
+            rendered = render_v17_turn(
+                item,
+                rank=fused_rk,
+                tau_sent=strict_tau,
+                rank_score=dl,
+                sentences_only=True,
+                max_sents_only=2,
+            )
+            if rendered is None:
+                continue
+            blk_txt, _, _ = rendered
+            cand_blocks = added_blocks + [blk_txt]
+            cand_text = base_body + header + "\n".join(cand_blocks) + "\n\n" + ANTI_FABRICATION_CONTRACT
+            cand_tok = count_tokens(cand_text)
+            if cand_tok > budget:
+                continue
+
+            rec_obj = records[rid]
+            added_blocks.append(blk_txt)
+            delivered_rids.add(rid)
+            added_spans.append(
+                DeliveredSpan(
+                    item_id=f"todo1:{rid}",
+                    channel="dialogue",
+                    root_id=rid,
+                    source_version=rec_obj.source_version,
+                    char_start=0,
+                    char_end=0,
+                    user_verbatim_intact=True,
+                )
+            )
+
+        if not added_blocks:
+            return receipt, 0
+
+        new_text = base_body + header + "\n".join(added_blocks) + "\n\n" + ANTI_FABRICATION_CONTRACT
+        new_tok = count_tokens(new_text)
+        if new_tok > budget or not new_text.endswith(ANTI_FABRICATION_CONTRACT):
+            return receipt, 0
+
+        # Final L0 re-check right before commit
+        for sp in added_spans:
+            if not auth_check(sp.root_id):
+                raise PermissionError(f"live authorization changed before todo1 commit: {sp.root_id}")
+
+        new_receipt = replace(
+            receipt,
+            text=new_text,
+            final_tokens=new_tok,
+            plan=replace(receipt.plan, ledger=replace(receipt.plan.ledger, final_tokens=new_tok)),
+            trace=replace(receipt.trace, delivered_spans=(*receipt.trace.delivered_spans, *added_spans)),
+        )
+        return new_receipt, len(added_blocks)
+
     def run_authorized_view(
         self,
         view: AuthorizedView,
@@ -310,7 +420,7 @@ class StenoCompleteV16Engine:
         refill_vectors: Mapping[str, np.ndarray] | None = None,
         due_request: DueRequest | None = None,
         enable_calendar: bool = True,
-        top_n: int = 100,
+        top_n: int = 120,
     ) -> tuple[RenderReceipt, dict[str, Any]]:
         """Execute unified Steno 3.5.4 + V17 pipeline on an `AuthorizedView`.
 
@@ -375,8 +485,8 @@ class StenoCompleteV16Engine:
 
             pool_ids = [snap.tid_to_cid[int(c.turn_id)] for c in mp.candidates]
             pool_ids.sort(key=lambda rid: -float(d2_sc.get(rid, -1e6)))
-            # Keep 0.6B focused on Top-100 (verified sharpest SNR on Daily200 while unblocking the old 80 clamp on BEAM)
-            eff_top_n = min(int(top_n), 100, len(pool_ids))
+            # Full 120-candidate 0.6B reranking + sentence-level pruning (aligns 1:1 with D2 emit_cap=120)
+            eff_top_n = min(int(top_n), 120, len(pool_ids))
 
             cands: list[dict[str, Any]] = []
             for rid in pool_ids[:eff_top_n]:
@@ -427,6 +537,7 @@ class StenoCompleteV16Engine:
             fused_sc, fused_order = _compute_conf_boost_fusion(pool_ids, d2_sc, sc_by_rid, turn_by_rid)
 
             if eff_mode != "v17_pack":
+                import os
                 from .r5_d2.features import protect_latest_authorized_in_handoff
 
                 top_k_val = int(q0.get("top_k", 18))
@@ -442,18 +553,60 @@ class StenoCompleteV16Engine:
 
                 fused_rank_by_rid = {rid: rk for rk, rid in enumerate(fused_order, 1)}
                 ranked_by_rid = {str(it["rid"]): (fused_rank_by_rid.get(str(it["rid"]), rk), it) for rk, it in enumerate(ranked, 1)}
+                unified_todo1_on = (
+                    self._enable_todo1
+                    and os.getenv("STENO_354_V17_UNIFIED_TODO1", "1").strip().lower() not in {"0", "false", "off", "no"}
+                )
+                tail_asst_min = 180 if unified_todo1_on else 450
                 pruned_records = []
                 pruned_asst_cnt = 0
                 for r in view.records:
                     if r.assistant_text and not (r.extra or {}).get("_note_body") and r.record_id in ranked_by_rid:
                         rk, it = ranked_by_rid[r.record_id]
-                        a_new = prune_assistant_text_with_v17(it, rank=rk, tau_sent=self._tau_sent)
+                        a_new = prune_assistant_text_with_v17(
+                            it, rank=rk, tau_sent=self._tau_sent, tail_min_chars=tail_asst_min
+                        )
                         if a_new != r.assistant_text.strip():
                             pruned_asst_cnt += 1
                         pruned_records.append(replace(r, assistant_text=a_new))
                     else:
                         pruned_records.append(r)
-                pruned_view = replace(view, records=tuple(pruned_records))
+
+                # Relevance-gated anti-stuffing when unified TODO #1 is active:
+                # - Desert pool (max_logit <= -1.5): cap primary to <= 8 & block deep-negative refill (cuts fabrication!)
+                # - Normal pool: only let balanced_refill draw from Top-18 + non-deep-negative turns (>= -2.5),
+                #   never blindly stuffing 4,500 tokens with irrelevant tail; any high-signal undelivered hits
+                #   are cleanly rescued right after as compact matched-sentence-only blocks (<= 6 items).
+                eff_profile = view.profile
+                eff_r4_ids: tuple[str, ...] = tuple(handoff.keys())
+                if unified_todo1_on and sc_by_rid:
+                    max_logit = max(sc_by_rid.values())
+                    last_id = q0.get("preserve_last_id")
+                    if max_logit <= -1.5:
+                        eff_profile = replace(
+                            eff_profile,
+                            max_primary=min(8, int(eff_profile.max_primary)),
+                            dynamic_primary_k=False,
+                        )
+                        desert_r4 = [rid for rid in fused_order[: min(8, len(fused_order))] if rid in handoff]
+                        if last_id and last_id in handoff and last_id not in desert_r4:
+                            desert_r4.append(last_id)
+                        eff_r4_ids = tuple(desert_r4)
+                    else:
+                        rel_r4 = [
+                            rid
+                            for rk, rid in enumerate(fused_order[:120], 1)
+                            if rid in handoff and (rk <= top_k_val or rid == last_id or sc_by_rid.get(rid, -9.0) >= -2.5)
+                        ]
+                        if rel_r4:
+                            eff_r4_ids = tuple(rel_r4)
+                        n_rel = sum(1 for rid in fused_order[:120] if sc_by_rid.get(rid, -9.0) >= -2.5)
+                        eff_profile = replace(
+                            eff_profile,
+                            max_primary_cap=max(top_k_val, min(int(eff_profile.max_primary_cap), n_rel + 12)),
+                        )
+
+                pruned_view = replace(view, records=tuple(pruned_records), profile=eff_profile)
                 base_pipe = StenoV3Pipeline(pruned_view.profile, due_request=due_request)
                 receipt = base_pipe.run_multi_query_view(
                     pruned_view,
@@ -461,14 +614,23 @@ class StenoCompleteV16Engine:
                     original_query=view.query,
                     query_embeddings=[q0["q_vec"]],
                     external_rank_scores_list=[handoff],
-                    r4_ids=tuple(handoff.keys()),
+                    r4_ids=eff_r4_ids,
                     refill_vectors=refill_vectors,
+                )
+                receipt, todo1_added = self._attach_todo1_matched_sentences_unified(
+                    receipt,
+                    view,
+                    records,
+                    fused_order,
+                    ranked_by_rid,
+                    _is_auth,
                 )
                 receipt = self._attach_calendar_if_ok(receipt, view, records, enable_calendar)
                 return receipt, {
                     "complete_mode": "v17_single_view_unified",
                     "selected_turns": len(receipt.trace.delivered_spans),
                     "pruned_asst_turns": pruned_asst_cnt,
+                    "todo1_added": todo1_added,
                     "final_tokens": receipt.final_tokens,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                     "calendar_enabled": enable_calendar,

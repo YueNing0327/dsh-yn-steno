@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Sequence
 
-from .l4_renderer import ANTI_FABRICATION_CONTRACT, count_tokens
+from .l4_renderer import ANTI_FABRICATION_CONTRACT, _compact_iso_ts, _tc_pure_header_enabled, count_tokens
 from .v16_calendar import attach_english_calendar_clues
 
 
@@ -41,14 +41,17 @@ def prune_assistant_text_with_v17(
     *,
     rank: int,
     tau_sent: float = 0.35,
+    tail_min_chars: int = 180,
 ) -> str:
-    """Prune ONLY long bloated assistant prose using V17 sentence probabilities (for Notes/Due native StenoV3Pipeline path).
+    """Prune bloated assistant prose using V17/V18.1 sentence probabilities (for native StenoV3Pipeline path).
 
-    Protects short/medium assistant replies (<= 450 chars), keeps +-1 neighbor sentences around matched hits,
-    and NEVER blanks out a non-empty assistant reply. Never modifies User text.
+    Protects core Top-6 assistant replies up to 450 chars and tail replies (`rank > 6`) up to `tail_min_chars`
+    (default 180 chars), keeps +-1 neighbor sentences around matched hits, and NEVER blanks out a non-empty
+    assistant reply. Never modifies User text.
     """
     raw_a = str(item.get("assistant") or "").strip()
-    if not raw_a or len(raw_a) <= 450:
+    min_protect = 450 if rank <= 6 else max(100, int(tail_min_chars))
+    if not raw_a or len(raw_a) <= min_protect:
         return raw_a
     sents = item.get("sents") or []
     probs = item.get("sent_probs") or []
@@ -93,7 +96,8 @@ def render_v17_turn(
     max_sents_only: int = 2,
 ) -> tuple[str, int, int] | None:
     """Verbatim sentence-level turn renderer with +-1 coherence window & compact ironclad protection."""
-    ts = str(item.get("timestamp") or "")[:19].replace("T", " ")
+    raw_ts = str(item.get("timestamp") or "")
+    ts = _compact_iso_ts(raw_ts) if _tc_pure_header_enabled() else raw_ts[:19].replace("T", " ")
     sents = list(item.get("sents") or [])
     probs = list(item.get("sent_probs") or [])
     scored_mask = list(item.get("scored_mask") or [True] * len(sents))
@@ -206,7 +210,7 @@ def pack_v17_card(
     tau_sent: float = 0.35,
     total_budget: int = 4500,
     enable_todo1_sentence_fill: bool = True,
-    max_todo1_items: int = 5,
+    max_todo1_items: int = 6,
     todo1_min_score: float = 1.5,
     enable_sameday_neighbor_refill: bool = False,
     all_authorized_turns: Sequence[Mapping[str, Any]] | None = None,

@@ -247,8 +247,78 @@ def test_steno_354_final_invariants_h3_tc_fusion_and_capped_packer(monkeypatch):
         }
         for i in range(1, 25)
     ]
-    _, _, picked, stats = pack_v17_card("test query", ranked, total_budget=600, max_todo1_items=5, enable_calendar=False)
-    assert stats["todo1_added"] <= 5
+    _, _, picked, stats = pack_v17_card("test query", ranked, total_budget=600, max_todo1_items=6, enable_calendar=False)
+    assert stats["todo1_added"] <= 6
     assert stats["sameday_added"] == 0
     assert all(int(x["rid"][1:]) < 16 for x in picked)
+
+    # 6. Unified mainline pool=120 default, max_todo1_items=6 default, and _attach_todo1_matched_sentences_unified
+    import inspect
+    from types import SimpleNamespace as _NS
+    from dataclasses import dataclass as _dc
+    from reme.twinwake.steno_v3.contracts import BudgetLedger, DeliveredSpan, PackingPlan, PipelineProfile, RenderReceipt
+
+    @_dc(frozen=True)
+    class _StubTrace:
+        delivered_spans: tuple[DeliveredSpan, ...]
+
+    sig = inspect.signature(StenoCompleteV16Engine.run_authorized_view)
+    assert sig.parameters["top_n"].default == 120
+    eng_u = StenoCompleteV16Engine(backbone_dir=None, device="cpu_fallback")
+    assert eng_u._max_todo1_items == 6
+    assert env["STENO_354_V17_UNIFIED_TODO1"] == "1"
+
+    base_txt = "【相关记忆】\n[user @ 2026-03-10 10:00] 已有核心记忆\n\n" + ANTI_FABRICATION_CONTRACT
+    base_tok = count_tokens(base_txt)
+    dummy_rec = RenderReceipt(
+        text=base_txt,
+        final_tokens=base_tok,
+        commit_ok=True,
+        commit_reject_reason=None,
+        plan=PackingPlan(
+            p1_primary=(), p1_anchored=(), p2_verbatim=(), p2_date_clues=(),
+            p2_events=(), p2_broad=(), p3_neighbors=(), p3_recent=(),
+            text_overrides={}, dropped_reasons={},
+            ledger=BudgetLedger(4500, 0, base_tok, 0, 0, 0, 0, base_tok, 0, 0, 0, 0, 0, 0),
+        ),
+        trace=_StubTrace(delivered_spans=(DeliveredSpan("r0", "dialogue", "r0", "v1", 0, 0, True),)),
+    )
+    recs_map = {f"r{i}": _NS(source_version="v1") for i in range(1, 12)}
+    ranked_map = {
+        f"r{i}": (
+            i,
+            {
+                "rid": f"r{i}",
+                "timestamp": f"2026-03-{10 + i:02d}T10:00:00+08:00",
+                "doc_logit": 2.5,
+                "max_sent_prob": 0.85,
+                "user": f"命中关键事实编号{i}。无关废话。",
+                "assistant": "",
+                "text": "",
+                "sents": [
+                    {"role": "user", "text": f"命中关键事实编号{i}。", "char_len": 10},
+                    {"role": "user", "text": "无关废话。", "char_len": 5},
+                ],
+                "sent_probs": [0.85, 0.05],
+                "scored_mask": [True, True],
+                "was_cut": False,
+            },
+        )
+        for i in range(1, 12)
+    }
+    dummy_view = _NS(profile=PipelineProfile(total_budget=4500))
+    new_rec, n_added = eng_u._attach_todo1_matched_sentences_unified(
+        dummy_rec,
+        dummy_view,
+        recs_map,
+        [f"r{i}" for i in range(1, 12)],
+        ranked_map,
+        auth_check=lambda rid: rid != "r2",  # r2 revoked!
+    )
+    assert n_added == 6
+    assert "【补充命中句】" in new_rec.text
+    assert "编号2" not in new_rec.text  # Revoked turn NEVER leaks!
+    assert new_rec.text.endswith(ANTI_FABRICATION_CONTRACT)
+    assert new_rec.final_tokens == count_tokens(new_rec.text) <= 4500
+    assert len(new_rec.trace.delivered_spans) == 7
 
