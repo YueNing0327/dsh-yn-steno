@@ -2,19 +2,21 @@
 
 [中文说明](./README_ZH.md)
 
-> **3.5.1 is the current release.** See the [direct-write contract](../../reme/direct/README.md). Browsing does not rebind sessions. The Status tab previews rebuilds before confirmation. Only the owner can explicitly target other managed spaces. Batch rebuilds and snapshot restores run per space, not as one transaction.
+> **3.5.4 is the current release.** See the [direct-write contract](../../reme/direct/README.md). Browsing does not rebind sessions. The Status tab previews rebuilds before confirmation. Only the owner can explicitly target other managed spaces. Batch rebuilds and snapshot restores run per space, not as one transaction.
 
-**Steno** (`@yuening0327/dsh-steno-plugin` v3.5.1) is an independent, local-first long-term memory suite for **DeepSeek Harness (DSH)**, developed in [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno) on top of [AgentScope ReMe](https://github.com/agentscope-ai/ReMe).
+**Steno** (`@yuening0327/dsh-steno-plugin` v3.5.4) is an independent, local-first long-term memory suite for **DeepSeek Harness (DSH)**, developed in [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno) on top of [AgentScope ReMe](https://github.com/agentscope-ai/ReMe).
 
 A single installation from `integrations/dsh` (source checkout or prebuilt `.tgz` release tarball) delivers:
-- **6 unified `steno_*` agent tools**: `steno_search`, `steno_find`, `steno_list`, `steno_load`, `steno_write` (atomic create-only), and `steno_hot`.
+- **7 unified `steno_*` agent tools**: `steno_search`, `steno_find`, `steno_list`, `steno_load`, `steno_write` (atomic create-only), `steno_hot`, and `steno_hot_write`.
 - **Hot-layer system prompt attachment** (`order: 10300`, `interpolate: false`, `WeakMap` session snapshot, no fallback on failure).
 - **Merged read-only multi-space memory sidebar panel** (`remePanel/*` RPC gateway with strict read-only boundary — zero write, `auto_memory`, or `auto_dream` triggers from the panel).
 - **Zero-env out-of-the-box auto-discovery** and deterministic first-run bootstrap scripts (`scripts/bootstrap.ps1` and `scripts/bootstrap.sh`).
 
-### 3.5.1 retrieval, writes and upgrades
+### 3.5.4 retrieval, writes and upgrades
 
 The managed backend defaults to `STENO_35_GA_ENABLED=1`. The plugin includes the D2_H2 reranker weights; the 0.6B embedding model is a separate download. Retrieval can fall back to R4 if required vectors or dependencies are unavailable. Automatic memory uses direct five-field writes instead of the legacy write and distillation pipeline. Back up existing libraries before upgrading and check externally managed backends separately.
+
+The managed backend sets `STENO_354_ENABLED=1`. The sentence-pruning heads are bundled, not the separately fine-tuned V18.1 reranker. This is not the embedding model. GPU mode requires BF16-capable CUDA and the matching PyTorch build. Place the expected weights (model.safetensors SHA-256: 6307d6d4f05ff1abcb77daf262ca8be48aae4d70bed9b229251a2152aa75e558) in `~/.steno/models/qwen3-reranker-0.6b-v18.1` or set `STENO_354_BACKBONE_DIR`. Without them, retrieval runs without that reranker. Set `STENO_354_ENABLED=0` to disable the new path.
 
 ### 3.3.0 Balanced refill
 
@@ -55,7 +57,7 @@ By default, Steno v3 prepares local indexes in the background after the HTTP lis
 | Dimension | Upstream `@agentscope-ai/reme-dsh-plugin` | Steno v3 (`@yuening0327/dsh-steno-plugin`) |
 | --- | --- | --- |
 | **Package & Repository** | `@agentscope-ai/reme-dsh-plugin` (`agentscope-ai/ReMe`) | `@yuening0327/dsh-steno-plugin` (`YueNing0327/dsh-yn-steno`) |
-| **Agent Tools** | Single `reme_search` tool | 6 separated `steno_*` tools (`steno_search`, `steno_find`, `steno_list`, `steno_load`, `steno_write`, `steno_hot`); opt-in prefix replacement |
+| **Agent Tools** | Single `reme_search` tool | 7 separated `steno_*` tools (`steno_search`, `steno_find`, `steno_list`, `steno_load`, `steno_write`, `steno_hot`, `steno_hot_write`); opt-in prefix replacement |
 | **Retrieval & Budget** | Standard ReMe single-query search | Steno v3 four-cut architecture, true `asyncio.gather` multi-query concurrency (`query` + `queries[]`), source provenance + deduplication, strict 4,500-token evidence packing |
 | **Write Safety** | Backend `/save` / `/write` | Model tool `steno_write` is strictly OS-atomic create-only (`O_CREAT\|O_EXCL` via `/write_create_only`, 0 `/save` calls in model plugin) with correction-chain metadata (`supersedes_ids`, `event_type`, `date_clue_text`) |
 | **Hot Layer** | None (session guidance only) | Built-in hot-layer injector (`rules.json`, `persona.json`, `public.json`) + `steno_hot` inspection tool |
@@ -69,10 +71,10 @@ By default, Steno v3 prepares local indexes in the background after the HTTP lis
 
 Install a multi-space plugin tarball including the Python wheel into DSH. Earlier single-library builds do not include this feature. The plugin provisions one `default` space. No port, router script or manual bootstrap is required. First use needs Python 3.11+ with venv and pip and access to dependency and weight sources or suitable local caches.
 
-For a fresh install, download the [release tarball](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/yuening0327-dsh-steno-plugin-3.5.1.tgz), verify it against [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/SHA256SUMS.txt) and run the command below from the download directory. Before upgrading existing libraries, back them up and review [migration and rollback](docs/spaces-migration.md).
+For a fresh install, download the [release tarball](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/yuening0327-dsh-steno-plugin-3.5.4.tgz), verify it against [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/SHA256SUMS.txt) and run the command below from the download directory. Before upgrading existing libraries, back them up and review [migration and rollback](docs/spaces-migration.md).
 
 ```sh
-dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.1.tgz
+dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.4.tgz
 ```
 
 Open an existing workspace in DSH, then open the Steno component under Plugins. Turn on independent memory for that workspace; use its path to tell identical names apart. Rename workspaces in DSH. Automatic memory is a separate switch per library; dream status is read-only. The Steno sidebar panel shows the session's library separately from the one you are browsing.
@@ -99,12 +101,12 @@ A legacy top-level endpoint remains an external default. For existing servers us
 | `enableWriteTools` | `STENO_ENABLE_WRITE_TOOLS` | `true` | Register `steno_write` (atomic create-only). |
 | `enableHotTool` | `STENO_ENABLE_HOT_TOOL` | `true` | Register `steno_hot`. |
 | `enableMemoryPanel` | `STENO_ENABLE_MEMORY_PANEL` | `true` | Mount the merged read-only multi-space sidebar RPC gateway (`remePanel/*`). |
-| `enableLegacyRemeAlias` | `STENO_ENABLE_LEGACY_REME_ALIAS` | `false` | Switch all six names to the old prefix, never both. |
+| `enableLegacyRemeAlias` | `STENO_ENABLE_LEGACY_REME_ALIAS` | `false` | Switch all seven names to the old prefix, never both. |
 | `rootAgentsOnly` | `STENO_ROOT_AGENTS_ONLY` | `true` | Skip tool execution for subagent sessions when `true`. |
 
 ---
 
-## 4. The 6 `steno_*` Tools Reference
+## 4. The 7 `steno_*` Tools Reference
 
 | Tool | Role | Access | Backend Endpoint | Notes |
 | --- | --- | --- | --- | --- |
@@ -114,8 +116,9 @@ A legacy top-level endpoint remains an external default. For existing servers us
 | `steno_load` | Read full content of a memory file | Read-only | `/load` | Path-traversal guarded; bounded by host `loadMaxChars` (up to 524,288). |
 | `steno_write` | Create a new `.md` note. Only `daily/` and `digest/` are indexed by default; check `indexed` in the receipt. | Create-only | `/write_create_only` | Enforces OS-atomic `O_CREAT\|O_EXCL` on server (`409` on conflict, never overwrites); supports both write forms above; supports correction-chain metadata (`supersedes_ids`, `event_type`, `date_clue_text`, `status`). |
 | `steno_hot` | Inspect active hot-layer snapshot | Read-only | Local disk (`hotDir`) | Returns currently loaded `persona`, `rules`, and `public` hot-layer entries without modifying disk. Filter with optional `query`. |
+| `steno_hot_write` | Update the hot layer | Write | Local disk | Requires both hot and write tools. The current session keeps its snapshot. |
 
-> **Legacy Compatibility**: Set `enableLegacyRemeAlias: true` (or `STENO_ENABLE_LEGACY_REME_ALIAS=1`) if existing prompts/workflows still call `reme_search`. The switch applies to all six tools. Remove any conflicting registrations first. Explicit configuration overrides environment defaults.
+> **Legacy Compatibility**: Set `enableLegacyRemeAlias: true` (or `STENO_ENABLE_LEGACY_REME_ALIAS=1`) if existing prompts/workflows still call `reme_search`. The switch applies to all seven tools. Remove any conflicting registrations first. Explicit configuration overrides environment defaults.
 
 ---
 

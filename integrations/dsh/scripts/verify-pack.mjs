@@ -49,7 +49,7 @@ try {
   assert.equal([...files].filter(f => f.startsWith(bundle)).length, runtime.length);
   await execFileAsync(process.execPath, ['--input-type=module', '-e', [
     "import {PLUGIN_VERSION} from './index.mjs';",
-    "if (PLUGIN_VERSION !== '3.5.3') process.exit(1);",
+    "if (PLUGIN_VERSION !== '3.5.4') process.exit(1);",
   ].join(' ')], { cwd: unpacked, windowsHide: true });
   console.log('[PASS] offline import + byte-identical bundled client core: ' + runtime.length + ' files');
 
@@ -108,6 +108,9 @@ with zipfile.ZipFile(sys.argv[1]) as wheel:
     ]
     if pts != expected_pts:
         raise ValueError(f'Missing r5_d2 .pt weights in wheel: {pts}')
+    for required in ('production_354.py', 'v16_complete.py', 'weights/sent_pruner_v18_1_res.pt', 'weights/sent_pruner_v17_res.pt'):
+        if 'reme/twinwake/steno_v3/' + required not in names:
+            raise ValueError('Missing Steno 3.5.4 component: ' + required)
     if 'reme/direct/shared_embedding/server.py' not in names:
         raise ValueError('Missing reme/direct/shared_embedding/server.py in wheel')
     print(len(names))
@@ -116,7 +119,7 @@ with zipfile.ZipFile(sys.argv[1]) as wheel:
 
   const pkg = JSON.parse(await readFile(path.join(unpacked, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@yuening0327/dsh-steno-plugin');
-  assert.equal(pkg.version, '3.5.3');
+  assert.equal(pkg.version, '3.5.4');
   assert.equal(pkg.repository.url, 'git+https://github.com/YueNing0327/dsh-yn-steno.git');
   for (const file of files) {
     assert.doesNotMatch(file, /(?:^|\/)(?:instance-token|\.env|\.venv|__pycache__|node_modules)(?:$|\/)/);

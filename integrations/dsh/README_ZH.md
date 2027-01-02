@@ -2,19 +2,21 @@
 
 [English Guide](./README.md)
 
-> **3.5.1 正式版**：[五字段写入契约](../../reme/direct/README.md)与新版状态、笔记页使用真实插件接口。切换浏览空间不会改变会话归属。需要重整时，在「状态」选择当前空间或全部空间，先预览再确认；全部空间按库执行，跳过原因逐库显示。仅所有者可显式选择其他受管库，回滚按可恢复快照逐库执行，不是跨库原子操作。
+> **3.5.4 正式版**：[五字段写入契约](../../reme/direct/README.md)与新版状态、笔记页使用真实插件接口。切换浏览空间不会改变会话归属。需要重整时，在「状态」选择当前空间或全部空间，先预览再确认；全部空间按库执行，跳过原因逐库显示。仅所有者可显式选择其他受管库，回滚按可恢复快照逐库执行，不是跨库原子操作。
 
-**Steno**（`@yuening0327/dsh-steno-plugin`，v3.5.1）是面向 **DeepSeek Harness（DSH）** 的独立、本地优先长期记忆套件，托管于 [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno)，基于上游 [AgentScope ReMe](https://github.com/agentscope-ai/ReMe) 深度扩展。
+**Steno**（`@yuening0327/dsh-steno-plugin`，v3.5.4）是面向 **DeepSeek Harness（DSH）** 的独立、本地优先长期记忆套件，托管于 [YueNing0327/dsh-yn-steno](https://github.com/YueNing0327/dsh-yn-steno)，基于上游 [AgentScope ReMe](https://github.com/agentscope-ai/ReMe) 深度扩展。
 
 从 `integrations/dsh`（源码目录或预构建 `.tgz` 发布包）一次安装，即可获得完整的 Steno v3 套件：
-- **6 个统一 `steno_*` 工具**：`steno_search`、`steno_find`、`steno_list`、`steno_load`、`steno_write`（原子只新建）、`steno_hot`。
+- **7 个统一 `steno_*` 工具**：`steno_search`、`steno_find`、`steno_list`、`steno_load`、`steno_write`（原子只新建）、`steno_hot`、`steno_hot_write`。
 - **热层系统提示注入**（`order: 10300`、`interpolate: false`、`WeakMap` 会话快照、鉴权失败不注入）。
 - **合并版只读多空间记忆侧栏**（`remePanel/*` 只读 RPC 网关，严格白名单隔离，零写入、零自动记忆/梦境触发）。
 - **零环境变量自动发现**与确定性首次引导脚本（`scripts/bootstrap.ps1` / `scripts/bootstrap.sh`），适配干净的 Windows Sandbox 环境。
 
-### 3.5.1 读写与升级
+### 3.5.4 读写与升级
 
 托管后端默认开启 `STENO_35_GA_ENABLED=1`。D2_H2 重排权重随插件提供，0.6B 向量模型另行下载。缺少必要向量或依赖时，检索可能回退到 R4。自动记忆使用五字段直写；旧版写入和二次蒸馏流程已移除。升级前请先备份，外接服务需单独核对后端版本。
+
+默认启用 `STENO_354_ENABLED=1`。插件含句级剪枝头，不含单独微调的 V18.1 重排底座。该底座不同于向量模型。启用 GPU 需支持 BF16 的 CUDA 环境及匹配的 PyTorch。已有指定权重（model.safetensors 的 SHA-256 为 6307d6d4f05ff1abcb77daf262ca8be48aae4d70bed9b229251a2152aa75e558）时，放在 `~/.steno/models/qwen3-reranker-0.6b-v18.1`，或设置 `STENO_354_BACKBONE_DIR`。没有该底座时走纯检索；设置 `STENO_354_ENABLED=0` 可关闭新版读取路径。
 
 ### 3.3.0 均衡回填
 
@@ -55,7 +57,7 @@ Steno v3 HTTP 开始监听后默认在后台准备本地索引，批量计算 BM
 | 维度 | 上游 `@agentscope-ai/reme-dsh-plugin` | Steno v3（`@yuening0327/dsh-steno-plugin`） |
 | --- | --- | --- |
 | **包名与仓库** | `@agentscope-ai/reme-dsh-plugin`（`agentscope-ai/ReMe`） | `@yuening0327/dsh-steno-plugin`（`YueNing0327/dsh-yn-steno`） |
-| **Agent 工具** | 仅 1 个 `reme_search` | 6 个职责分离的 `steno_*` 工具（记忆召回、原文关键词定位、列举、读取、原子新建、热层查看），可选旧前缀 |
+| **Agent 工具** | 仅 1 个 `reme_search` | 7 个职责分离的 `steno_*` 工具（记忆召回、原文关键词定位、列举、读取、原子新建、热层查看与写入），可选旧前缀 |
 | **检索与预算** | 单路基础搜索 | Steno v3 四刀架构、真 `asyncio.gather` 多路并发（`query` + `queries[]`）、来源去重、严格 **4,500 Token** 原文装箱上限 |
 | **写入安全** | 后端 `/save` / `/write` | 模型侧 `steno_write` 严格 OS 原子只新建（`O_CREAT\|O_EXCL` 经 `/write_create_only`，模型插件零 `/save` 调用），支持修正链元数据（`supersedes_ids`、`event_type`、`date_clue_text`） |
 | **热层能力** | 无（仅会话使用指引） | 内置热层注入器（`rules.json`、`persona.json`、`public.json`）与 `steno_hot` 只读查看工具 |
@@ -69,10 +71,10 @@ Steno v3 HTTP 开始监听后默认在后台准备本地索引，批量计算 BM
 
 在 DSH 安装包含 Python wheel 的多空间发布包。默认创建独立的 `default` 空间，不必手动引导、选端口或写 `router.cjs`。先前发布的单库包不含本功能。
 
-新装时下载[发布包](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/yuening0327-dsh-steno-plugin-3.5.1.tgz)，对照 [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/SHA256SUMS.txt) 核对后，在下载目录执行下方命令。升级现有多库前先备份并查看[外接和回滚说明](docs/spaces-migration.md)。
+新装时下载[发布包](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/yuening0327-dsh-steno-plugin-3.5.4.tgz)，对照 [SHA256SUMS.txt](https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/SHA256SUMS.txt) 核对后，在下载目录执行下方命令。升级现有多库前先备份并查看[外接和回滚说明](docs/spaces-migration.md)。
 
 ```sh
-dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.1.tgz
+dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.4.tgz
 ```
 
 先在 DSH 打开工作区，再从「插件」进入 Steno 的组件配置。在「工作区独立记忆」中按路径确认工作区，打开对应开关。工作区改名请在 DSH 中操作。开关只改变新会话归属，关闭后原库和队列保留，重开继续。侧栏「Steno」会分开显示本会话使用的库和正在只读浏览的库。
@@ -102,7 +104,7 @@ dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.1.tgz
 
 ---
 
-## 4. 6 个 `steno_*` 工具参考
+## 4. 7 个 `steno_*` 工具参考
 
 | 工具名 | 职责定位 | 读写权限 | 后端接口 | 核心特性 |
 | --- | --- | --- | --- | --- |
@@ -112,6 +114,7 @@ dsh plugin --profile desktop add ./yuening0327-dsh-steno-plugin-3.5.1.tgz
 | `steno_load` | 按路径读取完整记忆正文 | 只读 | `/load` | 严格路径穿越校验；受宿主 `loadMaxChars` 限制（最高 524,288 字符）。 |
 | `steno_write` | 仅新建 `.md` 笔记，默认仅索引 `daily/` 和 `digest/`，请查看回执的 `indexed` 字段。 | 仅新建 | `/write_create_only` | 服务端 OS 原子 `O_CREAT\|O_EXCL`（同名返回 `409`，绝不覆盖）；支持以上两种写法，支持修正链元数据（`supersedes_ids`、`event_type`、`date_clue_text`、`status`）。 |
 | `steno_hot` | 查看当前生效热层快照 | 只读 | 本地磁盘（`hotDir`） | 只读展示当前加载的 `persona`、`rules`、`public` 热层内容；可传 `query` 过滤，不写盘。 |
+| `steno_hot_write` | 原子更新热层 | 写入 | 本地磁盘 | 需同时开启热层和写入工具；保留当前会话快照。 |
 
 > **旧调用兼容**：如需兼容历史工作流中的 `reme_search`，可在配置中开启 `enableLegacyRemeAlias: true`（或设置 `STENO_ENABLE_LEGACY_REME_ALIAS=1`）。六工具统一切换前缀；先停用旧插件，遇同名注册拒绝加载。配置显式值优先于环境变量。
 

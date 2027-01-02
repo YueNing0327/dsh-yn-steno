@@ -28,3 +28,7 @@ Steno（`dsh-yn-steno`）基于 [AgentScope 的 ReMe](https://github.com/agentsc
 - **Ornn 上游代码**（不含自研推理参数，`integrations/dsh/d12p/d12p_vectors/reader/t11/`）：沿用 [MIT 许可证](./integrations/dsh/d12p/d12p_vectors/reader/t11/Ornn-LICENSE.txt)（Copyright (c) 2026 Ornn8）。
 - **lunar-python 日历数据与 tiktoken 正则片段**：沿用 MIT 许可证，详见 [integrations/dsh/d12p/d12p_full_date/NOTICE](./integrations/dsh/d12p/d12p_full_date/NOTICE)。
 - 上游 ReMe 自带插件与子模块的原有许可证保持不变。
+
+## Steno 3.5.4 可选重排模型 / Optional reranking model
+
+V18.1 使用 [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) 的微调版本，并非直接加载原始底座。插件随附句级剪枝头，不含完整微调底座和训练语料。训练来源包括 [多语相关性数据集](https://huggingface.co/datasets/hotchpotch/qa-context-relevance-multilingual-140k) 的 MS MARCO 子集。请核对[上游数据使用条款](https://github.com/microsoft/msmarco/blob/master/README.md)；本仓库不授予第三方训练数据的使用权。

@@ -446,8 +446,10 @@ export async function startBackend(space, {
     dreamCron: space.dreamCron || '0 23 * * *',
     llmConfigured: Boolean(env.LLM_API_KEY?.trim() || env.LLM_BASE_URL?.trim() || env.LLM_BACKEND === 'ollama'),
   };
+  const use354 = (env.STENO_354_ENABLED ?? '1') === '1' && (env.STENO_35_GA_ENABLED ?? '1') === '1';
   const childEnv = {
     ...shared,
+    STENO_354_ENABLED: env.STENO_354_ENABLED ?? '1',
     REME_API_TOKEN: token, REME_DESKTOP_HOME: space.dataDir,
     REME_STENO_V3: env.REME_STENO_V3 ?? '1', REME_STENO_V3_R4: env.REME_STENO_V3_R4 ?? '1',
     REME_STENO_DIRECT: env.REME_STENO_DIRECT ?? '1',
@@ -456,7 +458,7 @@ export async function startBackend(space, {
     STENO_DUE_INDEX_ENABLED: env.STENO_DUE_INDEX_ENABLED ?? '1',
     STENO_351_L2_ISOLATE_UNRANKED_NOTES: env.STENO_351_L2_ISOLATE_UNRANKED_NOTES ?? '1',
     STENO_351_L2_TAIL_MODE: env.STENO_351_L2_TAIL_MODE ?? 'hc_mmr',
-    STENO_351_TAIL_MMR_LAMBDA: env.STENO_351_TAIL_MMR_LAMBDA ?? '0.50',
+    STENO_351_TAIL_MMR_LAMBDA: env.STENO_351_TAIL_MMR_LAMBDA ?? (use354 ? '0.78' : '0.50'),
     STENO_351_ASSISTANT_GUARD: env.STENO_351_ASSISTANT_GUARD ?? 'residual',
     STENO_353_LAST1_UNSIGNED_FIX: env.STENO_353_LAST1_UNSIGNED_FIX ?? '1',
     STENO_353_NARROW_ENV: env.STENO_353_NARROW_ENV ?? '1',

@@ -1,6 +1,6 @@
 {
   "name": "steno",
-  "version": "3.5.3",
+  "version": "3.5.4",
   "description": "Steno: workspace-bound memory, automatic hot-layer injection, literal source checks and protected notes for Google Antigravity.",
   "author": {
     "name": "Steno"

@@ -1,5 +1,5 @@
 /**
- * Unified top-level acceptance test for @yuening0327/dsh-steno-plugin (Steno v3.5.3).
+ * Unified top-level acceptance test for @yuening0327/dsh-steno-plugin (Steno v3.5.4).
  * Verifies product identity, UTF-8 no-BOM, zero hardcoded host paths, 7 steno_ tools,
  * read-only 5-space memory panel mounting, opt-in legacy reme_search alias (no duplicate),
  * and browser client.js module loader ID.
@@ -24,11 +24,11 @@ async function runCheck(label, fn) {
   console.log(`[PASS] ${label}`);
 }
 
-await runCheck('identity: package.json and cordis.patch.yml use @yuening0327/dsh-steno-plugin@3.5.3', async () => {
+await runCheck('identity: package.json and cordis.patch.yml use @yuening0327/dsh-steno-plugin@3.5.4', async () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
   const patch = readFileSync(path.join(root, 'cordis.patch.yml'), 'utf8');
   assert.equal(pkg.name, '@yuening0327/dsh-steno-plugin');
-  assert.equal(pkg.version, '3.5.3');
+  assert.equal(pkg.version, '3.5.4');
   assert.equal(pkg.main, './index.mjs');
   assert.equal(pkg.exports['.'].import, './index.mjs');
   assert.equal(pkg.exports['./client'].default, './client.js');

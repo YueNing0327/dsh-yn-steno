@@ -1,5 +1,13 @@
 # Steno
 
+## [3.5.4](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.4) · 2027-01-02
+
+- 读取：统一候选池，调整重排融合和尾部填充，限制补充匹配句。独立的 V18.1 重排底座可选，未随插件打包。
+- 写入：新增到期与事件元数据，限制实体和事件膨胀。支持 `steno_hot_write`，磁盘更新不刷新当前会话的热层快照。
+- 升级：请备份现有库，安装[完整发布包](integrations/dsh/README_ZH.md)。ReMe 仍为 0.4.3，请按附件校验和区分构建。
+- Retrieval: unified candidate selection, rerank score alignment and bounded sentence refill. The optional fine-tuned V18.1 backbone is not bundled.
+- Writing: due/event metadata, entity guards and atomic hot-layer updates. See the [upgrade guide](integrations/dsh/README.md).
+
 ## [3.5.1](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.1) · 2026-12-28
 
 - DSH 托管后端默认启用新版检索，包含 D2_H2 重排权重，调整证据装入顺序与到期提示。

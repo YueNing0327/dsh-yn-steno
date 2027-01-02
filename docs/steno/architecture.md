@@ -1,8 +1,8 @@
 # Steno v3 架构手册：一条记忆怎样走到回答里
 
-适用范围：[Steno v3.5.1](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.1) 的 DSH 桌面插件和检索核心。上游 Python 包仍为 `reme-ai 0.4.3`，请按发行附件的 SHA-256 区分构建，并核实运行中服务实际加载的代码。
+适用范围：[Steno v3.5.4](https://github.com/YueNing0327/dsh-yn-steno/tree/v3.5.4) 的 DSH 桌面插件和检索核心。上游 Python 包仍为 `reme-ai 0.4.3`，请按发行附件的 SHA-256 区分构建，并核实运行中服务实际加载的代码。
 
-**3.5.1 的默认路径**：DSH 托管后端默认打开 `STENO_35_GA_ENABLED`，配合[五字段直写](../../reme/direct/README.md)与[共享向量服务](../../reme/direct/shared_embedding/README.md)。[检索适配器](../../reme/twinwake/steno_v3/reme_adapter.py)在满足依赖、权重及向量条件时调用 D2_H2，否则可回退 R4。下文的 R4 说明仍适用于回退路径；核查实际运行请看 `runtime_trace.r4_model_version` 及有效打分数，不能只看开关。
+**3.5.4 的默认路径**：托管后端默认启用 `STENO_354_ENABLED=1`。参见[可选重排底座与回退说明](../../integrations/dsh/README_ZH.md)。以下是基础检索路径：DSH 托管后端默认打开 `STENO_35_GA_ENABLED`，配合[五字段直写](../../reme/direct/README.md)与[共享向量服务](../../reme/direct/shared_embedding/README.md)。[检索适配器](../../reme/twinwake/steno_v3/reme_adapter.py)在满足依赖、权重及向量条件时调用 D2_H2，否则可回退 R4。下文的 R4 说明仍适用于回退路径；核查实际运行请看 `runtime_trace.r4_model_version` 及有效打分数，不能只看开关。
 
 [安装与配置](../../integrations/dsh/README_ZH.md) · [设计取舍与评测方法](methodology.md) · [追踪一条证据](#trace) · [故障排查](#debug)
 
@@ -296,7 +296,7 @@ R4 给适配层的是排序信号，头部条目会按名次重新编码，所�
 
 ### 3.4.1 无损扩容、补充召回与召回侧修复
 
-在 3.3.0 均衡回填的基础上，3.4.1 默认启用三项环境开关受控的增量能力（均受 `STENO_34_ENABLED=1` 总开关控制，仅描述历史版本，不是 3.5.1 的整版回滚开关）：
+在 3.3.0 均衡回填的基础上，3.4.1 默认启用三项环境开关受控的增量能力（均受 `STENO_34_ENABLED=1` 总开关控制，仅描述历史版本，不是 3.5.4 的整版回滚开关）：
 
 - **严格双射 L1A/L1B 头压缩**（`STENO_34_L1_MODE=bijective`）：在原话、来源、偏移与 L4 `(timestamp, turn, item_id)` 时序锚点零失真的前提下压缩重复时间戳前缀与冗余标签。
 - **P2 严格单调软门控**（`STENO_34_P2_MONOTONE=1`）：消除 3.3.0 阶跃门控在候选数 `17..offers-1` 处的断崖，平滑回收余量。

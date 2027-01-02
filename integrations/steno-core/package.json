@@ -1,6 +1,6 @@
 {
   "name": "@steno/client-core",
-  "version": "3.5.3",
+  "version": "3.5.4",
   "type": "module",
   "private": true,
   "exports": {".": "./index.mjs", "./stdio": "./stdio.mjs"},

@@ -478,8 +478,8 @@ function createDiskBackedSpace(def) {
 test('M1: hygiene, version freeze, embed-space-settings & read-only boundary across repo/integrations', async () => {
   const pkg = JSON.parse(readFileSync(join(DSH_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@yuening0327/dsh-steno-plugin');
-  assert.equal(pkg.version, '3.5.3', 'Unified plugin version matches 3.5.3 release');
-  assert.equal(rootPlugin.PLUGIN_VERSION, '3.5.3');
+  assert.equal(pkg.version, '3.5.4', 'Unified plugin version matches 3.5.4 release');
+  assert.equal(rootPlugin.PLUGIN_VERSION, '3.5.4');
   assert.equal(panelVersion, '0.3.2', 'Do not bump memory panel version');
 
   const hasStandalonePanel = existsSync(join(STANDALONE_PANEL_ROOT, 'package.json'));

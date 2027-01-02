@@ -109,7 +109,7 @@ test('auth failure, unhealthy response and cancelled startup reap only the owned
   assert.equal(existsSync(join(a.dataDir, 'steno-managed.pid')), false);
 });
 
-test('3.5.3 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side switches, and respects explicit overrides', async t => {
+test('3.5.4 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side switches, and respects explicit overrides', async t => {
   const { a, b, deps, calls } = fixture(t);
   const hDefault = await startBackend(a, deps);
   t.after(() => hDefault.dispose());
@@ -121,7 +121,8 @@ test('3.5.3 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side swit
   assert.equal(envDefault.STENO_REEXTRACT_JOINT_06B, '1');
   assert.equal(envDefault.STENO_351_L2_ISOLATE_UNRANKED_NOTES, '1');
   assert.equal(envDefault.STENO_351_L2_TAIL_MODE, 'hc_mmr');
-  assert.equal(envDefault.STENO_351_TAIL_MMR_LAMBDA, '0.50');
+  assert.equal(envDefault.STENO_354_ENABLED, '1');
+  assert.equal(envDefault.STENO_351_TAIL_MMR_LAMBDA, '0.78');
   assert.equal(envDefault.STENO_351_ASSISTANT_GUARD, 'residual');
   assert.equal(envDefault.STENO_353_LAST1_UNSIGNED_FIX, '1');
   assert.equal(envDefault.STENO_353_NARROW_ENV, '1');
@@ -135,6 +136,7 @@ test('3.5.3 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side swit
     ...deps,
     env: {
       ...deps.env,
+      STENO_354_ENABLED: '0',
       STENO_35_GA_ENABLED: '0',
       STENO_REEXTRACT_JOINT_06B: '0',
       REME_STENO_DIRECT: '0',
@@ -151,6 +153,8 @@ test('3.5.3 managed backend defaults STENO_35_GA_ENABLED=1, v2_RF read-side swit
   });
   t.after(() => hOverride.dispose());
   const envOverride = calls[1].options.env;
+  assert.equal(envOverride.STENO_354_ENABLED, '0');
+  assert.equal(envOverride.STENO_351_TAIL_MMR_LAMBDA, '0.50');
   assert.equal(envOverride.STENO_35_GA_ENABLED, '0');
   assert.equal(envOverride.STENO_REEXTRACT_JOINT_06B, '0');
   assert.equal(envOverride.REME_STENO_DIRECT, '0');

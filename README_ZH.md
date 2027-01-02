@@ -6,9 +6,9 @@
 
 **Steno 是 DeepSeek Harness 桌面端的长期记忆插件。** 跨会话查找过去的约定、决定和原话，也可以在只读侧栏查看来源。记忆以 Markdown 文件保存在本地，你可以直接打开、编辑和备份。
 
-[下载 Steno v3.5.1](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.1) · [安装与配置](./integrations/dsh/README_ZH.md) · [架构手册](docs/steno/architecture.md) · [读取方法论](docs/steno/methodology.md) · [评测与复现指南](docs/steno/reproduction.md)
+[下载 Steno v3.5.4](https://github.com/YueNing0327/dsh-yn-steno/releases/tag/v3.5.4) · [安装与配置](./integrations/dsh/README_ZH.md) · [架构手册](docs/steno/architecture.md) · [读取方法论](docs/steno/methodology.md) · [评测与复现指南](docs/steno/reproduction.md)
 
-**3.5.1** 将五字段记忆直写、0.6B 检索和 D2_H2 重排整合到同一版本。DSH 托管后端默认开启新版检索；本地模型和依赖要求见[安装指南](./integrations/dsh/README_ZH.md)。[查看更新记录](./CHANGELOG.md)
+**3.5.4** 更新了候选检索、上下文压缩和到期信息处理，并支持将热层变更写入磁盘而不刷新当前会话。DSH 托管后端默认开启新版检索；本地模型和依赖要求见[安装指南](./integrations/dsh/README_ZH.md)。[查看更新记录](./CHANGELOG.md)
 
 <details>
 <summary>历史版本说明（仅适用于对应版本）</summary>
@@ -26,7 +26,7 @@
 新装 DSH Desktop 后，在终端运行以下命令。已有多库请先备份并核对[外接与回退步骤](./integrations/dsh/docs/spaces-migration.md)，不要用默认库替换原有映射。
 
 ```powershell
-dsh plugin --profile desktop add https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.1/yuening0327-dsh-steno-plugin-3.5.1.tgz
+dsh plugin --profile desktop add https://github.com/YueNing0327/dsh-yn-steno/releases/download/v3.5.4/yuening0327-dsh-steno-plugin-3.5.4.tgz
 ```
 
 安装插件无需登录 npm。首次配置本地向量检索时需联网下载依赖和约 1.2 GB 的[蒸馏模型](https://github.com/YueNing0327/steno-qwen3-embedding-0.6b-v2-mrl/releases/tag/v2.0.0)。模型可在 CPU 上运行，也可关闭向量检索，仅用关键词搜索。

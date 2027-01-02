@@ -152,7 +152,8 @@ test("Cordis loader updates the running plugin and routes a live DSH session", a
       registry.list().map((item) => item.id),
       ["default"],
     );
-    assert.equal(ctx.tools.schemas().length, 6);
+    assert.equal(ctx.tools.schemas().length, 7);
+    assert.ok(ctx.tools.get("steno_hot_write"));
     const search = ctx.tools.get("steno_search");
     assert.equal(search.parameters.type, "object");
     assert.equal(search.parameters.additionalProperties, false);
