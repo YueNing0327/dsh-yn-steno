@@ -45,14 +45,17 @@ async def test_urgent_delivery_can_reach_an_active_foreground_turn(tmp_path, mon
                 **options["injected_job_kwargs"],
             )
 
-        monkeypatch.setattr(wrapper, "reply", reply)
+        async def reject_foreground_wait():
+            pytest.fail("Notification processing tried to acquire the active foreground lease")
+
         try:
-            response = await asyncio.wait_for(
-                ProcessChatNotificationsStep(app_context=context, agent_runtime="Remy")(
-                    priority=priority,
-                    msg_ids=[ref.id],
-                ),
-                1,
+            monkeypatch.setattr(wrapper, "reply", reply)
+            # Check lock independence directly, not the speed of durable inbox/outbox writes.
+            assert chat.execution_lock.locked()
+            monkeypatch.setattr(chat.execution_lock, "acquire", reject_foreground_wait)
+            response = await ProcessChatNotificationsStep(app_context=context, agent_runtime="Remy")(
+                priority=priority,
+                msg_ids=[ref.id],
             )
             if priority == "P0":
                 assert response.answer["sent"] and len(wrapper.messages[session]) == 1

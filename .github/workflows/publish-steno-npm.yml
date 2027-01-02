@@ -89,6 +89,7 @@ jobs:
                 exit 0
               fi
             fi
+            echo "Waiting for npm to confirm $PACKAGE@$VERSION (attempt $attempt/48)."
             sleep 20
           done
           echo "::error::Registry has not confirmed latest. Check npm before retrying."
