@@ -165,6 +165,80 @@ def _compute_conf_boost_fusion(
     return fused, fused_order
 
 
+def _median_sorted(sorted_vals: Sequence[float]) -> float:
+    m = len(sorted_vals)
+    mid = m // 2
+    if m % 2 == 1:
+        return float(sorted_vals[mid])
+    return 0.5 * (float(sorted_vals[mid - 1]) + float(sorted_vals[mid]))
+
+
+def compute_lowscore_pool_prominence(sc_by_rid: Mapping[str, float]) -> dict[str, float]:
+    """Compute robust within-pool relative prominence for an all-negative score pool.
+
+    Uses tail median (`bg`) starting at `min(18, n // 2)` (compatible with short histories
+    such as 15-30 turn chats) and MAD floored at `1.0` (`scale = max(mad, 1.0)`) to avoid
+    flat-floor division-by-zero instability.
+    """
+    vals = sorted((float(v) for v in sc_by_rid.values() if math.isfinite(float(v))), reverse=True)
+    n = len(vals)
+    if n < 4:
+        s1 = vals[0] if vals else float("-inf")
+        return {
+            "n": float(n),
+            "s1": s1,
+            "bg": s1,
+            "mad": 0.0,
+            "scale": 1.0,
+            "prom1": 0.0,
+            "prom3": 0.0,
+            "z1": 0.0,
+        }
+    tail_start = min(18, n // 2)
+    tail_asc = sorted(vals[tail_start:])
+    bg = _median_sorted(tail_asc)
+    abs_devs = sorted(abs(v - bg) for v in tail_asc)
+    mad = _median_sorted(abs_devs)
+    scale = max(mad, 1.0)
+    s1 = vals[0]
+    s3 = sum(vals[:3]) / 3.0
+    prom1 = s1 - bg
+    prom3 = s3 - bg
+    z1 = prom1 / scale
+    return {
+        "n": float(n),
+        "s1": s1,
+        "bg": bg,
+        "mad": mad,
+        "scale": scale,
+        "prom1": prom1,
+        "prom3": prom3,
+        "z1": z1,
+    }
+
+
+def is_lowscore_head_prominent(
+    sc_by_rid: Mapping[str, float],
+    *,
+    min_prom1: float = 3.5,
+    min_prom3: float = 3.0,
+    min_z1: float = 3.5,
+) -> bool:
+    """Return True iff an all-negative score pool still shows a clear multi-item head peak above its tail.
+
+    Requires BOTH top-1 prominence (`prom1`, `z1`) and top-3 mean prominence (`prom3`) so a
+    single noisy outlier cannot disable the lean 8-slot anti-fabrication cap on flat pools.
+    """
+    stats = compute_lowscore_pool_prominence(sc_by_rid)
+    if stats["n"] < 4:
+        return False
+    return (
+        stats["prom1"] >= min_prom1
+        and stats["prom3"] >= min_prom3
+        and stats["z1"] >= min_z1
+    )
+
+
 def _map_fused_order_to_d2_scale(
     fused_order: Sequence[str],
     d2_sc: Mapping[str, float],
@@ -588,19 +662,32 @@ class StenoCompleteV16Engine:
                         pruned_records.append(r)
 
                 # Relevance-gated anti-stuffing when unified TODO #1 is active:
-                # - Desert pool (max_logit <= -1.5): cap primary to <= 8 & block deep-negative refill (cuts fabrication!)
+                # - Low-score pool (max_logit <= -1.5): distinguish truly flat/desert pools from
+                #   all-negative pools with a strong within-pool head peak above the tail median:
+                #   * Flat/desert pool: cap primary to <= 8, disable dynamic K, block deep-negative refill
+                #     (Layer-1 L2 cliff-window fix ensures Top-8 order is preserved without AdaGReS eviction).
+                #   * Head-prominent all-negative pool: preserve up to Top-18 primary slots while keeping
+                #     dynamic K disabled and the lean low-score refill list (never blindly stuffing 4,500t tail).
                 # - Normal pool: only let balanced_refill draw from Top-18 + non-deep-negative turns (>= -2.5),
                 #   never blindly stuffing 4,500 tokens with irrelevant tail; any high-signal undelivered hits
                 #   are cleanly rescued right after as compact matched-sentence-only blocks (<= 6 items).
                 eff_profile = view.profile
                 eff_r4_ids: tuple[str, ...] = tuple(handoff.keys())
+                lowscore_regime = "normal"
                 if unified_todo1_on and sc_by_rid:
                     max_logit = max(sc_by_rid.values())
                     last_id = q0.get("preserve_last_id")
                     if max_logit <= -1.5:
+                        head_prominent = is_lowscore_head_prominent(sc_by_rid)
+                        low_max_primary = (
+                            min(top_k_val, int(eff_profile.max_primary))
+                            if head_prominent
+                            else min(8, int(eff_profile.max_primary))
+                        )
+                        lowscore_regime = "lowscore_prominent_18" if head_prominent else "lowscore_flat_8"
                         eff_profile = replace(
                             eff_profile,
-                            max_primary=min(8, int(eff_profile.max_primary)),
+                            max_primary=low_max_primary,
                             dynamic_primary_k=False,
                         )
                         desert_r4 = [rid for rid in fused_order[: min(8, len(fused_order))] if rid in handoff]
@@ -651,6 +738,7 @@ class StenoCompleteV16Engine:
                     receipt = restore_event_text(before_event_calendar, receipt, view, fused_order)
                 return receipt, {
                     "complete_mode": "v17_single_view_unified",
+                    "lowscore_regime": lowscore_regime,
                     "selected_turns": len(receipt.trace.delivered_spans),
                     "pruned_asst_turns": pruned_asst_cnt,
                     "todo1_added": todo1_added,

@@ -42,6 +42,7 @@ ENV_ADAGRES_CROSS_DAY_SCALE = "STENO_354_ADAGRES_CROSS_DAY_SCALE"
 ENV_ADAGRES_AGG_ONLY = "STENO_354_ADAGRES_AGG_ONLY"
 DEFAULT_ADAGRES_CROSS_DAY_SCALE = 0.35
 _HEAD_CLIFF_GAP = 50.0
+_UPSTREAM_HANDOFF_HEAD_K = 18
 _ISO_DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 _AGG_INTENT_QUERY_RE = re.compile(
     r"(?:所有|全部|一共|总共|合计|总计|几次|多少次|多少|哪些|分别|汇总|总结|列出|清单|盘点|"
@@ -789,7 +790,7 @@ def adjudicate(
             cliff_k = _detect_head_cliff(
                 ordered_single,
                 adj_scores,
-                search_limit=max(eff_top_k, profile.max_primary) + 6,
+                search_limit=max(eff_top_k, profile.max_primary, _UPSTREAM_HANDOFF_HEAD_K) + 6,
             )
             if cliff_k is not None:
                 head_n = min(eff_top_k, cliff_k)
